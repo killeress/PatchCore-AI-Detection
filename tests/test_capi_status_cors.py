@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 from capi_web import CAPIWebHandler
 
 
@@ -57,3 +59,27 @@ def test_api_status_error_keeps_cors_header():
     assert captured["payload"] == {
         "error": "Cannot get server status: status unavailable"
     }
+
+
+def test_first_inference_route_distinguishes_no_records_from_database_failure():
+    handler, captured = _handler_with_capture(None)
+    handler.path = "/api/first-inference"
+    handler.db = Mock()
+    for timestamp in ("2026-07-02 09:00:00.540", None):
+        handler.db.get_first_inference_request_time.return_value = timestamp
+        handler.do_GET()
+        assert captured == {
+            "payload": {"first_request_time": timestamp},
+            "status": 200,
+            "headers": {"Access-Control-Allow-Origin": "*"},
+        }
+
+    handler.db.get_first_inference_request_time.side_effect = RuntimeError("unavailable")
+    handler.do_GET()
+    assert captured["status"] == 500
+    assert captured["headers"]["Access-Control-Allow-Origin"] == "*"
+
+    handler.db = None
+    handler.do_GET()
+    assert captured["status"] == 503
+    assert captured["headers"]["Access-Control-Allow-Origin"] == "*"

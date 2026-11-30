@@ -80,7 +80,7 @@
 
     <main>
         <div id="process-tabs" class="process-tabs" role="group" aria-label="製程類別與看板模式">
-            <span class="process-tabs-label">製程類別</span>
+            <span id="process-scope-label" class="process-tabs-label">製程類別</span>
             <div class="process-tab-list" id="process-tab-list" hidden>
                 <button class="process-tab" type="button" data-process-zone="capi">CAPI</button>
                 <button class="process-tab" type="button" data-process-zone="aapi">AAPI</button>
@@ -89,6 +89,7 @@
                 <span class="process-tabs-label">看板模式</span>
                 <button class="mode-tab" type="button" data-mode="realtime" aria-pressed="true">即時</button>
                 <button class="mode-tab" type="button" data-mode="history" aria-pressed="false">歷史班報</button>
+                <button class="mode-tab" type="button" data-mode="milestones" aria-pressed="false" aria-controls="milestones-section">測試與上線總覽</button>
             </div>
         </div>
 
@@ -235,6 +236,28 @@
             </div>
         </section>
 
+        <section id="milestones-section" aria-labelledby="milestones-title" hidden>
+            <div class="section-heading">
+                <h2 id="milestones-title">測試與上線總覽</h2>
+                <p class="milestone-sort-note">取首次測試與正式上線中較近的時間，由近到遠排列</p>
+            </div>
+            <div class="overview-table-wrap">
+                <table class="milestone-table" aria-labelledby="milestones-title">
+                    <thead>
+                        <tr>
+                            <th scope="col">線體／設備</th>
+                            <th scope="col">廠別</th>
+                            <th scope="col">製程</th>
+                            <th scope="col">首次測試時間</th>
+                            <th scope="col">正式上線日期</th>
+                        </tr>
+                    </thead>
+                    <tbody id="milestone-rows" aria-live="polite"></tbody>
+                </table>
+            </div>
+            <p class="milestone-note">首次測試取自設備推論歷史中最早的請求時間。若啟用歷史紀錄前曾清除明細，實際測試可能更早。</p>
+        </section>
+
         <section id="alert-panel" class="alert-panel" aria-labelledby="alert-title" hidden>
             <div>
                 <p class="eyebrow">SYSTEM ALERT</p>
@@ -255,6 +278,16 @@
             <div id="factory-sections" aria-live="polite"></div>
         </section>
     </main>
+
+    <template id="milestone-row-template">
+        <tr>
+            <td><strong data-field="line"></strong><small data-field="device"></small></td>
+            <td data-label="廠別" data-field="factory"></td>
+            <td data-label="製程" data-field="process"></td>
+            <td data-label="首次測試時間" data-field="first-test">查詢中…</td>
+            <td data-label="正式上線日期"><span data-field="production-date"></span><small data-field="production-note"></small></td>
+        </tr>
+    </template>
 
     <dialog id="ram-history-dialog" class="ram-history-dialog" aria-labelledby="ram-history-title">
         <div class="ram-history-heading">

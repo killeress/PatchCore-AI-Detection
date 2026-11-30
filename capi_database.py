@@ -4710,6 +4710,23 @@ class CAPIDatabase:
             "details": comparisons,
         }
 
+    def get_first_inference_request_time(self) -> Optional[str]:
+        """取得這台 PC 推論歷史中最早的請求時間，包含毫秒。"""
+        conn = self._get_conn()
+        try:
+            # 有效時間的範圍查詢沿用 datetime(request_time) 索引，只需比較最早一秒內的毫秒。
+            row = conn.execute("""
+                SELECT strftime('%Y-%m-%d %H:%M:%f', request_time)
+                FROM inference_statistics_history
+                WHERE datetime(request_time) > ''
+                  AND request_time GLOB '????-??-??*'
+                ORDER BY datetime(request_time), julianday(request_time)
+                LIMIT 1
+            """).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
     def get_inference_stats(self, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict:
         """
         取得獨立保存的歷史推論統計（不受推論明細保留期限影響）。

@@ -403,7 +403,7 @@ main {
     display: none;
 }
 
-/* 「即時／歷史班報」模式切換：併入製程類別列右側 */
+/* 看板模式切換位於製程類別列右側。 */
 .mode-tab-list {
     display: flex;
     align-items: center;
@@ -472,12 +472,8 @@ main {
     border-color: transparent;
 }
 
-/* 歷史班報模式：隱藏即時專屬區塊（保留製程類別頁籤，結果表跟著過濾） */
-body[data-mode="history"] .summary-grid,
-body[data-mode="history"] .overview-section,
-body[data-mode="history"] .alert-panel,
-body[data-mode="history"] .line-section,
-body[data-mode="history"] .refresh-block {
+body:is([data-mode="history"], [data-mode="milestones"]) :is(.summary-grid, .overview-section, .alert-panel, .line-section, .refresh-block),
+body[data-mode="milestones"] #process-tab-list {
     display: none;
 }
 
@@ -745,12 +741,14 @@ body[data-mode="history"] .refresh-block {
     box-shadow: var(--shadow-strong);
 }
 
-.overview-table {
+.overview-table,
+.milestone-table {
     width: 100%;
     border-collapse: collapse;
 }
 
-.overview-table th {
+.overview-table th,
+.milestone-table th {
     padding: 11px 16px;
     color: var(--muted);
     background: var(--surface-blue);
@@ -766,14 +764,40 @@ body[data-mode="history"] .refresh-block {
     text-align: right;
 }
 
-.overview-table td {
+.overview-table td,
+.milestone-table td {
     padding: 13px 16px;
     border-bottom: 1px solid var(--line);
     vertical-align: middle;
 }
 
-.overview-table tbody tr:last-child td {
+.overview-table tbody tr:last-child td,
+.milestone-table tbody tr:last-child td {
     border-bottom: 0;
+}
+
+.milestone-sort-note,
+.milestone-note,
+.milestone-table small {
+    color: var(--muted);
+    font-size: 0.78rem;
+}
+
+.milestone-sort-note {
+    margin: 0;
+}
+
+.milestone-note {
+    margin: 10px 2px 0;
+}
+
+.milestone-table {
+    font-variant-numeric: tabular-nums;
+}
+
+.milestone-table small:not(:empty) {
+    display: block;
+    margin-top: 3px;
 }
 
 .overview-table tbody tr {
@@ -1981,6 +2005,58 @@ body[data-mode="history"] .refresh-block {
 }
 
 @media (max-width: 560px) {
+    .milestone-table thead {
+        display: none;
+    }
+
+    .milestone-table tbody {
+        display: grid;
+    }
+
+    .milestone-table tr {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        padding: 12px 14px;
+        gap: 10px 14px;
+        border-bottom: 1px solid var(--line);
+    }
+
+    .milestone-table tr:last-child {
+        border: 0;
+    }
+
+    .milestone-table td {
+        padding: 0;
+        border: 0;
+    }
+
+    .milestone-table td:first-child {
+        grid-column: 1 / -1;
+    }
+
+    .milestone-table td[data-label]::before {
+        content: attr(data-label);
+        display: block;
+        margin-bottom: 3px;
+        color: var(--muted);
+        font-size: 0.72rem;
+    }
+
+    .mode-tab-list {
+        flex-wrap: wrap;
+        margin-left: 0;
+    }
+
+    .mode-tab-list .process-tabs-label {
+        flex-basis: 100%;
+    }
+
+    .mode-tab {
+        flex: 1;
+        padding: 0 8px;
+        white-space: nowrap;
+    }
+
     .topbar {
         padding-top: 18px;
     }
@@ -1993,6 +2069,7 @@ body[data-mode="history"] .refresh-block {
 
     .topbar-action-group {
         grid-column: 1 / -1;
+        flex-wrap: wrap;
         justify-content: space-between;
         padding-bottom: 6px;
         border-bottom: 1px solid var(--line);

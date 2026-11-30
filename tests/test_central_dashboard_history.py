@@ -74,7 +74,8 @@ def test_history_table_uses_realtime_overview_default_spacing():
     assert ".history-table td" not in styles
     assert ".history-table .history-state-chip" not in styles
     assert ".history-table-wrap" not in styles
-    assert "history-table-wrap" not in index_html
+    history_section = index_html.split('id="history-section"', 1)[1].split("</section>", 1)[0]
+    assert "history-table-wrap" not in history_section
 
 
 def test_history_keeps_process_tabs_and_filters_lines_by_zone():

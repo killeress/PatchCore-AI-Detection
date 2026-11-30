@@ -42,6 +42,7 @@ import threading
 import logging
 from jinja2 import Environment, FileSystemLoader
 import shutil
+import capi_local_llm
 from capi_dataset_export import (
     DatasetExporter, JobSummary,
     JOB_STATE_IDLE, JOB_STATE_RUNNING, JOB_STATE_COMPLETED,
@@ -4466,6 +4467,8 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 self._handle_api_stats(query)
             elif path == "/api/status":
                 self._handle_api_status()
+            elif path == "/api/first-inference":
+                self._handle_api_first_inference()
             elif path == "/api/ram-capacity/history":
                 self._handle_api_ram_capacity_history(query)
             elif path == "/api/shift_report":
@@ -4585,6 +4588,12 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             elif path == "/api/retrain-pool/file":
                 self._handle_retrain_pool_file(query)
                 return
+            elif path == "/debug/llm":
+                template = self.jinja_env.get_template("debug_llm.html")
+                self._send_response(200, template.render(
+                    request_path=path, endpoint=capi_local_llm.CHAT_COMPLETIONS_URL,
+                    probe=capi_local_llm.PROBE_REQUEST,
+                ))
             elif path == "/debug/scratch-batch":
                 self._handle_scratch_batch_page(path, query)
                 return
@@ -4656,6 +4665,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 self._handle_scratch_model_receive()
             elif path == "/api/scratch/distribute":
                 self._handle_scratch_distribute()
+            elif path == "/api/debug/llm/probe":
+                result, status = capi_local_llm.probe_local_llm()
+                self._send_json(result, status=status)
             elif path == "/api/debug/inference":
                 self._handle_debug_inference_run()
             elif path == "/api/debug/side-white":
@@ -6277,6 +6289,19 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
     def _handle_api_version(self):
         """API: deployed release version."""
         self._send_json(get_version_info())
+
+    def _handle_api_first_inference(self):
+        headers = {"Access-Control-Allow-Origin": "*"}
+        if self.db is None:
+            self._send_json({"error": "資料庫未初始化"}, status=503, headers=headers)
+            return
+        try:
+            first = self.db.get_first_inference_request_time()
+        except Exception:
+            logger.exception("Failed to read first inference request time")
+            self._send_json({"error": "無法讀取推論歷史"}, status=500, headers=headers)
+            return
+        self._send_json({"first_request_time": first}, headers=headers)
 
     def _handle_api_shift_report(self, query: Dict[str, Any]):
         """API: 歷史班報（指定日期＋班別的統計），供中控看板跨來源唯讀查詢。"""

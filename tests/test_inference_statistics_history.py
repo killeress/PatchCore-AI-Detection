@@ -78,6 +78,20 @@ def _remove_history_feature(path):
         conn.execute("DROP TABLE inference_statistics_metadata")
 
 
+def test_first_request_time_uses_history_and_orders_mixed_timestamp_formats(tmp_path):
+    db = CAPIDatabase(tmp_path / "first-request.db")
+    assert db.get_first_inference_request_time() is None
+
+    for timestamp in ("", "09:00:00", "invalid", "2026-07-02 11:00:00",
+                      "2026-07-02T09:00:00.540", "2026-07-02 09:00:00.820"):
+        record_id = _save_record(db, "PANEL", request_time=timestamp)
+        _set_age(db, record_id, 120)
+
+    assert db.get_first_inference_request_time() == "2026-07-02 09:00:00.540"
+    assert _cleanup(db)["inference_records_deleted"] == 6
+    assert db.get_first_inference_request_time() == "2026-07-02 09:00:00.540"
+
+
 def test_differential_retention_preserves_every_inference_report_section(tmp_path):
     db = CAPIDatabase(tmp_path / "history.db")
     cases = [

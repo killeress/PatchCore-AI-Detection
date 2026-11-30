@@ -188,13 +188,15 @@
         return lineGrid;
     }
 
+    function lineProcessZone(line) {
+        return String(line.line || "").trim().toUpperCase().startsWith("AAPI") ? "aapi" : "capi";
+    }
+
     function createLineCard(line, lineGrid) {
         const template = document.getElementById("line-card-template");
         const card = template.content.firstElementChild.cloneNode(true);
         const overviewRow = createOverviewRow(line);
-        const processZone = String(line.line || "").trim().toUpperCase().startsWith("AAPI")
-            ? "aapi"
-            : "capi";
+        const processZone = lineProcessZone(line);
 
         card.dataset.lineId = line.id;
         card.dataset.processZone = processZone;
@@ -227,7 +229,7 @@
         activeProcessZone = availableZones.has("capi")
             ? "capi"
             : (availableZones.values().next().value || "capi");
-        // 列永遠顯示（右側有「即時／歷史班報」模式切換）；
+        // 列永遠顯示（右側有看板模式切換）；
         // 僅類別按鈕組維持既有行為：單一製程類別時隱藏
         tabs.hidden = false;
         const zoneList = document.getElementById("process-tab-list");
@@ -281,7 +283,7 @@
     }
 
     function selectMode(mode) {
-        if (mode !== "history") {
+        if (mode !== "history" && mode !== "milestones") {
             mode = "realtime";
         }
         if (mode === activeMode) {
@@ -296,18 +298,97 @@
         if (historySection) {
             historySection.hidden = mode !== "history";
         }
-        if (mode === "history") {
-            clearTimeout(refreshTimer);
-            refreshTimer = null;
-            nextRefreshAt = null;
+        document.getElementById("milestones-section").hidden = mode !== "milestones";
+        setText(document.getElementById("process-scope-label"),
+            mode === "milestones" ? "CAPI / AAPI 全部線體" : "製程類別");
+        if (mode === "realtime") {
+            refreshAllLines();
+            return;
+        }
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+        nextRefreshAt = null;
+        if (mode === "milestones") {
+            refreshMilestones();
+        } else {
             initializeHistoryMode();
             refreshHistoryReport();
             initializeTrend();
             initializeTrendLines();
             refreshTrend();
-        } else {
-            refreshAllLines();
         }
+    }
+
+    async function fetchFirstInference(line) {
+        const baseUrl = deriveBaseUrl(line.apiUrl);
+        if (!baseUrl) return { message: "設備網址無效" };
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), config.requestTimeoutSeconds * 1000);
+        try {
+            const response = await fetch(`${baseUrl}api/first-inference`, {
+                headers: { Accept: "application/json" },
+                credentials: "omit",
+                cache: "no-store",
+                signal: controller.signal
+            });
+            if (response.status === 404) return { message: "線體版本未支援" };
+            if (!response.ok) return { message: "查詢失敗" };
+            const { first_request_time: time } = await response.json();
+            if (time === null) return { message: "尚無推論紀錄" };
+            if (typeof time !== "string" || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(time)) {
+                return { message: "設備回應格式異常" };
+            }
+            return { time };
+        } catch (error) {
+            // 舊版線體的 404 不帶 CORS 標頭，瀏覽器也會視為連線失敗。
+            return { message: error.name === "AbortError" ? "連線逾時" : "無法查詢（離線或版本未支援）" };
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+
+    function placeMilestoneRow(tbody, row) {
+        // 相同時間沿用設備設定順序，避免排序受到各台回應先後影響。
+        const next = Array.from(tbody.rows).find((other) =>
+            row.dataset.latest > other.dataset.latest ||
+            (row.dataset.latest === other.dataset.latest && Number(row.dataset.order) < Number(other.dataset.order))
+        );
+        tbody.insertBefore(row, next || null);
+    }
+
+    async function refreshMilestones() {
+        const tbody = document.getElementById("milestone-rows");
+        const template = document.getElementById("milestone-row-template");
+        tbody.replaceChildren();
+        if (!config.lines.length) {
+            const cell = tbody.insertRow().insertCell();
+            cell.colSpan = 5;
+            cell.textContent = "此廠區尚未設定線體。";
+            return;
+        }
+        await Promise.all(config.lines.map(async (line, index) => {
+            const row = template.content.firstElementChild.cloneNode(true);
+            const date = line.productionDate || "";
+            const production = line.isProduction === true;
+            const device = extractHostname(line.apiUrl) || line.pcName || line.id;
+            setField(row, "line", line.line || line.id);
+            setField(row, "device", line.enabled === false ? `${device} · 已停用` : device);
+            setField(row, "factory", line.factory || "—");
+            setField(row, "process", lineProcessZone(line).toUpperCase());
+            setField(row, "production-date", production ? (date || "已上線，日期未填") : "未標記上線");
+            if (!production && date) setField(row, "production-note", `已填日期 ${date}`);
+            row.dataset.order = String(index);
+            row.dataset.latest = production ? date : "";
+            placeMilestoneRow(tbody, row);
+
+            const { time, message } = await fetchFirstInference(line);
+            if (row.parentNode !== tbody) return;
+            setField(row, "first-test", time ? time.replace(/\.000$/, "") : message);
+            if (time && time > row.dataset.latest) {
+                row.dataset.latest = time;
+                placeMilestoneRow(tbody, row);
+            }
+        }));
     }
 
     function initializeHistoryMode() {
@@ -475,12 +556,7 @@
     }
 
     function historyLinesForActiveZone() {
-        return config.lines.filter((line) => {
-            const zone = String(line.line || "").trim().toUpperCase().startsWith("AAPI")
-                ? "aapi"
-                : "capi";
-            return zone === activeProcessZone;
-        });
+        return config.lines.filter((line) => lineProcessZone(line) === activeProcessZone);
     }
 
     function appendHistoryPlaceholderCell(row, text, className) {
