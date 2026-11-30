@@ -776,15 +776,142 @@ body[data-mode="milestones"] #process-tab-list {
     border-bottom: 0;
 }
 
-.milestone-sort-note,
 .milestone-note,
 .milestone-table small {
     color: var(--muted);
     font-size: 0.78rem;
 }
 
-.milestone-sort-note {
+.milestone-report {
     margin: 0;
+    overflow: hidden;
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+}
+
+.milestone-report-heading,
+.milestone-chart-key {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px 24px;
+    padding: 0 24px;
+}
+
+.milestone-report-heading {
+    justify-content: space-between;
+    padding-top: 22px;
+}
+
+.milestone-report-heading h2 {
+    font-size: clamp(1.3rem, 2vw, 1.65rem);
+}
+
+#milestone-period {
+    margin: 5px 0 0;
+    font-size: 0.88rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+#milestone-download {
+    padding: 9px 14px;
+    color: var(--primary-dark);
+    background: var(--surface-blue);
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    font-size: 0.84rem;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+#milestone-download:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+.milestone-chart-key {
+    margin-top: 16px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--line);
+    font-size: 0.82rem;
+}
+
+.milestone-chart-key span {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.milestone-chart-key small {
+    margin-left: auto;
+    color: var(--muted);
+}
+
+.milestone-test-symbol,
+.milestone-live-symbol {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+}
+
+.milestone-test-symbol {
+    border: 2px solid var(--primary);
+    border-radius: 50%;
+}
+
+.milestone-live-symbol {
+    width: 9px;
+    height: 9px;
+    margin: 0 2px;
+    background: var(--green);
+    transform: rotate(45deg);
+}
+
+.milestone-chart-scroll {
+    overflow-x: auto;
+}
+
+.milestone-chart-stage {
+    position: relative;
+    min-width: 660px;
+}
+
+.milestone-empty {
+    margin: 0;
+    padding: 32px 24px;
+    text-align: center;
+    color: var(--muted);
+}
+
+.milestone-caption {
+    margin: 0;
+    padding: 10px 24px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 0.77rem;
+}
+
+.milestone-caption:empty {
+    display: none;
+}
+
+.milestone-details {
+    margin-top: 16px;
+}
+
+.milestone-details summary {
+    width: fit-content;
+    padding: 6px 2px;
+    color: var(--primary-dark);
+    cursor: pointer;
+    font-weight: 700;
+}
+
+.milestone-details[open] summary {
+    margin-bottom: 8px;
 }
 
 .milestone-note {

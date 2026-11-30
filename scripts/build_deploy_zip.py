@@ -143,6 +143,7 @@ CODE_FILES = [
     "central_dashboard/inference-errors.js",
     "central_dashboard/banner.png",
     "central_dashboard/chart.umd.min.js",
+    "central_dashboard/milestone-timeline.js",
     "central_dashboard/config.js",
     "central_dashboard/index.html",
     "central_dashboard/ok-s.html",

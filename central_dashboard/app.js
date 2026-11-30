@@ -30,6 +30,7 @@
     let historyInitialized = false;
     let historyShift = "day";
     let ramHistorySession = null;
+    let milestoneEntries = null;
 
     document.addEventListener("DOMContentLoaded", initialize);
 
@@ -289,6 +290,10 @@
         if (mode === activeMode) {
             return;
         }
+        if (activeMode === "milestones") {
+            milestoneEntries = null;
+            window.CAPIMilestoneTimeline?.clear();
+        }
         activeMode = mode;
         document.body.dataset.mode = mode;
         for (const tab of document.querySelectorAll("#mode-tabs [data-mode]")) {
@@ -347,15 +352,6 @@
         }
     }
 
-    function placeMilestoneRow(tbody, row) {
-        // 相同時間沿用設備設定順序，避免排序受到各台回應先後影響。
-        const next = Array.from(tbody.rows).find((other) =>
-            row.dataset.latest > other.dataset.latest ||
-            (row.dataset.latest === other.dataset.latest && Number(row.dataset.order) < Number(other.dataset.order))
-        );
-        tbody.insertBefore(row, next || null);
-    }
-
     async function refreshMilestones() {
         const tbody = document.getElementById("milestone-rows");
         const template = document.getElementById("milestone-row-template");
@@ -364,30 +360,51 @@
             const cell = tbody.insertRow().insertCell();
             cell.colSpan = 5;
             cell.textContent = "此廠區尚未設定線體。";
-            return;
         }
-        await Promise.all(config.lines.map(async (line, index) => {
+        const entries = config.lines.map((line) => {
             const row = template.content.firstElementChild.cloneNode(true);
-            const date = line.productionDate || "";
+            const date = typeof line.productionDate === "string" ? line.productionDate.trim() : "";
             const production = line.isProduction === true;
             const device = extractHostname(line.apiUrl) || line.pcName || line.id;
+            const process = lineProcessZone(line).toUpperCase();
             setField(row, "line", line.line || line.id);
             setField(row, "device", line.enabled === false ? `${device} · 已停用` : device);
             setField(row, "factory", line.factory || "—");
-            setField(row, "process", lineProcessZone(line).toUpperCase());
+            setField(row, "process", process);
             setField(row, "production-date", production ? (date || "已上線，日期未填") : "未標記上線");
             if (!production && date) setField(row, "production-note", `已填日期 ${date}`);
-            row.dataset.order = String(index);
-            row.dataset.latest = production ? date : "";
-            placeMilestoneRow(tbody, row);
-
-            const { time, message } = await fetchFirstInference(line);
-            if (row.parentNode !== tbody) return;
-            setField(row, "first-test", time ? time.replace(/\.000$/, "") : message);
-            if (time && time > row.dataset.latest) {
-                row.dataset.latest = time;
-                placeMilestoneRow(tbody, row);
+            const productionDate = production ? date : "";
+            return { line, row, device, process, productionDate, testTime: "", latest: productionDate };
+        });
+        milestoneEntries = entries;
+        let pending = entries.length;
+        let frame = 0;
+        let datesChanged = true;
+        function render() {
+            frame = 0;
+            if (milestoneEntries !== entries) return;
+            const sorted = entries.slice().sort((a, b) => b.latest.localeCompare(a.latest));
+            if (sorted.length && datesChanged) tbody.replaceChildren(...sorted.map((entry) => entry.row));
+            if (window.CAPIMilestoneTimeline) {
+                window.CAPIMilestoneTimeline.render(sorted, config.title, pending, datesChanged);
+            } else {
+                document.getElementById("milestone-empty").textContent = "圖表元件無法載入，可查看下方時間明細。";
+                document.getElementById("milestone-details").open = true;
             }
+            datesChanged = false;
+        }
+        render();
+        await Promise.all(entries.map(async (entry) => {
+            const { time, message } = await fetchFirstInference(entry.line);
+            if (milestoneEntries !== entries) return;
+            setField(entry.row, "first-test", time ? time.replace(/\.000$/, "") : message);
+            if (time) {
+                entry.testTime = time;
+                if (time > entry.latest) entry.latest = time;
+                datesChanged = true;
+            }
+            pending--;
+            if (!frame) frame = window.requestAnimationFrame(render);
         }));
     }
 
@@ -2505,6 +2522,7 @@
         if (themeColor) {
             themeColor.content = isDark ? "#08111c" : "#eef3f7";
         }
+        if (activeMode === "milestones") window.CAPIMilestoneTimeline?.redraw();
     }
 
     function setField(root, name, value) {

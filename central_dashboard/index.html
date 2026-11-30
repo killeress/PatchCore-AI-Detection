@@ -26,6 +26,7 @@
     <link rel="stylesheet" href="./styles.css">
     <script defer src="./config.js"></script>
     <script defer src="./chart.umd.min.js"></script>
+    <script defer src="./milestone-timeline.js"></script>
     <script defer src="./inference-errors.js"></script>
     <script defer src="./app.js"></script>
 </head>
@@ -237,25 +238,45 @@
         </section>
 
         <section id="milestones-section" aria-labelledby="milestones-title" hidden>
-            <div class="section-heading">
-                <h2 id="milestones-title">測試與上線總覽</h2>
-                <p class="milestone-sort-note">取首次測試與正式上線中較近的時間，由近到遠排列</p>
-            </div>
-            <div class="overview-table-wrap">
-                <table class="milestone-table" aria-labelledby="milestones-title">
-                    <thead>
-                        <tr>
-                            <th scope="col">線體／設備</th>
-                            <th scope="col">廠別</th>
-                            <th scope="col">製程</th>
-                            <th scope="col">首次測試時間</th>
-                            <th scope="col">正式上線日期</th>
-                        </tr>
-                    </thead>
-                    <tbody id="milestone-rows" aria-live="polite"></tbody>
-                </table>
-            </div>
-            <p class="milestone-note">首次測試取自設備推論歷史中最早的請求時間。若啟用歷史紀錄前曾清除明細，實際測試可能更早。</p>
+            <figure class="milestone-report" aria-labelledby="milestones-title">
+                <div class="milestone-report-heading">
+                    <div>
+                        <h2 id="milestones-title">線體測試與上線時程</h2>
+                        <p id="milestone-period"></p>
+                    </div>
+                    <button type="button" id="milestone-download" disabled>下載圖表 PNG</button>
+                </div>
+                <div class="milestone-chart-key">
+                    <span><i class="milestone-test-symbol" aria-hidden="true"></i> 首次測試 <strong id="milestone-test-count">0</strong></span>
+                    <span><i class="milestone-live-symbol" aria-hidden="true"></i> 正式上線 <strong id="milestone-live-count">0</strong></span>
+                    <small>線體依最近日期由近到遠排列</small>
+                </div>
+                <div id="milestone-scroll" class="milestone-chart-scroll" hidden>
+                    <div id="milestone-stage" class="milestone-chart-stage">
+                        <canvas id="milestone-chart" role="img" aria-label="各線體首次測試與正式上線的時間軸，完整日期見下方時間明細"></canvas>
+                    </div>
+                </div>
+                <p id="milestone-empty" class="milestone-empty" role="status">正在查詢線體日期…</p>
+                <figcaption id="milestone-caption" class="milestone-caption" aria-live="polite"></figcaption>
+            </figure>
+            <details id="milestone-details" class="milestone-details">
+                <summary>查看時間明細</summary>
+                <div class="overview-table-wrap">
+                    <table class="milestone-table" aria-label="線體測試與上線時間明細">
+                        <thead>
+                            <tr>
+                                <th scope="col">線體／設備</th>
+                                <th scope="col">廠別</th>
+                                <th scope="col">製程</th>
+                                <th scope="col">首次測試時間</th>
+                                <th scope="col">正式上線日期</th>
+                            </tr>
+                        </thead>
+                        <tbody id="milestone-rows" aria-live="polite"></tbody>
+                    </table>
+                </div>
+                <p class="milestone-note">首次測試取自設備推論歷史中最早的請求時間。若啟用歷史紀錄前曾清除明細，實際測試可能更早。</p>
+            </details>
         </section>
 
         <section id="alert-panel" class="alert-panel" aria-labelledby="alert-title" hidden>
