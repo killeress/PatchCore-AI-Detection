@@ -699,6 +699,7 @@ def inspect_aoi_edge_light_leak(
     config: EdgeInspectionConfig,
     generate_debug: bool = False,
     evaluation_mask: Optional[np.ndarray] = None,
+    tile_to_image: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """檢查 AOI 附近是否有連續的四邊亮帶（泛白）。
 
@@ -769,11 +770,9 @@ def inspect_aoi_edge_light_leak(
         result["reason"] = "invalid_panel_geometry"
         return result
 
-    tile_x, tile_y = int(tile_origin[0]), int(tile_origin[1])
-    tile_to_image = np.array(
-        [[1.0, 0.0, float(tile_x)], [0.0, 1.0, float(tile_y)], [0.0, 0.0, 1.0]],
-        dtype=np.float64,
-    )
+    if tile_to_image is None:
+        tile_to_image = np.eye(3)
+        tile_to_image[:2, 2] = tile_origin
     tile_to_product = image_to_product.astype(np.float64) @ tile_to_image
 
     tile_array = np.asarray(tile_image)

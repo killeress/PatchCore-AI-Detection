@@ -2,6 +2,7 @@
 import json
 import math
 import re
+from capi_aoi_alignment import tile_image_pixel
 
 
 _NUMBER = r"\d+(?:\.\d+)?"
@@ -142,8 +143,8 @@ def tile_decision_context(tile):
             for feature in features:
                 if not feature["is_dust"]:
                     x, y = feature["abs_pos"]
-                    peaks.append((tile.x + min(tile.width - 1, round(x * tile.width / width)),
-                                  tile.y + min(tile.height - 1, round(y * tile.height / height))))
+                    peaks.append(tile_image_pixel(tile, min(tile.width - 1, round(x * tile.width / width)),
+                                                  min(tile.height - 1, round(y * tile.height / height))))
             count = len(peaks)
         else:
             height, width = core.shape[:2]
@@ -154,7 +155,7 @@ def tile_decision_context(tile):
                 peak = region.get("real_feature_peak_yx") or region.get("peak_yx")
                 if peak is not None:
                     py, px = peak
-                    peaks.append((tile.x + int(px * tile.width / width), tile.y + int(py * tile.height / height)))
+                    peaks.append(tile_image_pixel(tile, px * tile.width / width, py * tile.height / height))
         context["aoi_real_regions"] = {"count": count, "peaks_image_xy": [[int(x), int(y)] for x, y in peaks]}
     context["aoi_bomb_priority_applied"] = bool(bomb_diagnostics.get("priority_applied"))
     if context["aoi_bomb_priority_applied"]:

@@ -2309,6 +2309,7 @@
         'bomb_area_force_detection_enabled',
         'aoi_judgment_roi_enabled',
         'aoi_judgment_radius_px',
+        'edge_aoi_min_tilt_deg',
         'aoi_report_path_replace_from', 'aoi_report_path_replace_to',
         'aoi_edge_inspector', 'aoi_edge_boundary_band_px',
         'aoi_edge_pc_roi_inward_shift_enabled', 'aoi_edge_aoi_margin_px',
@@ -4582,7 +4583,9 @@
             renderWithinSpecDotNumberField('max area', 'max_area_px', d.max_area_px, 50000, { min: 0, step: 1 }),
             renderWithinSpecDotNumberField('open', 'morph_open', d.morph_open, 0, { min: 0, step: 1 }),
             renderWithinSpecDotNumberField('aspect', 'min_aspect_ratio', d.min_aspect_ratio, 0.45, { min: 0, max: 1, step: 0.05 }),
-            renderWithinSpecDotNumberField('edge margin', 'edge_margin_px', d.edge_margin_px, 4, { min: 0, step: 1 }),
+            renderWithinSpecDotNumberField('edge margin', 'edge_margin_px', d.edge_margin_px, 4, {
+                min: 0, step: 1, title: '面板輪廓內的黑點會回原圖量測，此邊帶只排除沿邊細紋。白點或缺少面板輪廓時，依邊帶寬度排除。'
+            }),
             renderWithinSpecDotNumberField('灰塵遮罩重疊門檻 (%)', 'dust_mask_overlap_threshold_percent',
                 d.dust_mask_overlap_threshold_percent, 25, { min: 0, max: 100, step: 'any' }),
             renderWithinSpecDotNumberField('熱圖峰值重疊容差 (px)', 'aoi_peak_tolerance_px',
@@ -5095,6 +5098,7 @@
         'bomb_area_force_detection_enabled': '炸彈區域強制偵測：AOI 未給 Client 炸彈座標時補切 tile',
         'aoi_judgment_roi_enabled': 'AOI 限定範圍判定：只判定 AOI 產品座標附近區域；框外不參與判定',
         'aoi_judgment_radius_px': 'AOI 判定半徑：產品座標 X、Y 各 ±此值；預設 25 px，與炸彈容忍度獨立',
+        'edge_aoi_min_tilt_deg': 'CAPI v2 邊緣 AOI 歪斜校正門檻（度），預設 0.2°',
         // Scratch classifier
         'scratch_classifier_enabled': '啟用刮痕分類器',
         'scratch_safety_multiplier': '刮痕判定安全倍率',

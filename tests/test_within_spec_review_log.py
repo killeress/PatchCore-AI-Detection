@@ -2,6 +2,28 @@ from capi_database import CAPIDatabase
 from jinja2 import Environment, FileSystemLoader
 
 
+def test_panel_polygon_roundtrips_for_review_and_rerun(tmp_path):
+    import numpy as np
+    from capi_inference import ImageResult
+    from capi_server import results_to_db_data
+
+    db = CAPIDatabase(str(tmp_path / "capi.db"))
+    polygon = [[11, 10], [89, 12], [90, 88], [10, 86]]
+    inference = ImageResult(image_path=tmp_path / "measured.tif", image_size=(100, 100), otsu_bounds=(0, 0, 100, 100),
+                            exclusion_regions=[], tiles=[], excluded_tile_count=0, processed_tile_count=0, processing_time=0,
+                            panel_polygon=np.asarray(polygon, np.float32))
+    images = [{"image_name": "old"}, {"image_name": "unavailable", "panel_polygon": None},
+              *results_to_db_data([inference], {})]
+    record = db.save_inference_record("glass", "model", "machine", (100, 100), "NG", "NG", "",
+                                      3, 1, "", "2026-11-30 10:00:00", "2026-11-30 10:00:01", 1,
+                                      image_results_data=images)
+    stored = db.get_record_detail(record)["images"]
+    assert "panel_polygon" not in stored[0] and stored[1]["panel_polygon"] is None
+    assert stored[2]["panel_polygon"] == polygon
+    db.update_record_for_rerun(record, "NG", 1, 1, "", 1, image_results_data=[images[2]])
+    assert db.get_record_detail(record)["images"][0]["panel_polygon"] == polygon
+
+
 def test_within_spec_review_log_persists_and_joins_latest_summary(tmp_path):
     db = CAPIDatabase(str(tmp_path / "capi.db"))
     db.save_client_accuracy_records([

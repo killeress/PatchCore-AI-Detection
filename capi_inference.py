@@ -85,6 +85,9 @@ except Exception as _e:
     )
 
 from capi_config import CAPIConfig, ExclusionZone, BombDefect
+from capi_aoi_alignment import (
+    AlignedCrop, TiltedPanel, crop_tile_image, tile_camera_grid, tile_image_pixel, tile_local_points, tile_outline,
+)
 from capi_dog import detect_black_mura, filter_components
 from capi_edge_cv import (
     CVEdgeInspector, EdgeInspectionConfig, EdgeDefect, clamp_median_kernel,
@@ -335,10 +338,11 @@ class TileInfo:
     anomaly_peak_source: str = ""           # heatmap_argmax | aoi_real_region | aoi_report_fallback | bomb_region
     edge_light_leak_result: Optional[dict] = field(default=None, repr=False)
     edge_light_leak_debug_image: Optional[np.ndarray] = field(default=None, repr=False)
+    alignment: Optional[AlignedCrop] = field(default=None, repr=False)
 
     @property
     def center(self) -> Tuple[int, int]:
-        return (self.x + self.width // 2, self.y + self.height // 2)
+        return tile_image_pixel(self, self.width // 2, self.height // 2)
     
     @property
     def valid_ratio(self) -> float:
@@ -346,6 +350,69 @@ class TileInfo:
         if self.mask is None:
             return 1.0
         return np.sum(self.mask > 0) / self.mask.size
+
+
+def sample_aoi_tile(raw_image, processed_image, pre_cfg, raw_bounds, panel_polygon,
+                    image_xy, product_xy, panel, *, tile_id=0, source_prefix="", defect_code="",
+                    coordinate_space="product", is_skip_file=False) -> TileInfo:
+    """Build the same native AOI crop and camera geometry for inference and coordinate debug."""
+    from capi_preprocess import (
+        MAX_EDGE_RESIDUAL_P95_RATIO, MIN_EDGE_RESIDUAL_P95_PX,
+        classify_anchor_zone, classify_tile_zone, resolve_inward_polygon_tile,
+    )
+
+    size = pre_cfg.tile_size
+    half = size // 2
+    h, w = raw_image.shape[:2]
+    polygon = panel_polygon if panel_polygon is not None else rect_polygon_from_bounds(raw_bounds)
+    tolerance = max(MIN_EDGE_RESIDUAL_P95_PX, size * MAX_EDGE_RESIDUAL_P95_RATIO) if panel_polygon is not None else 0
+    zone = "bright_spot" if is_skip_file else classify_anchor_zone(image_xy, polygon, half + tolerance)[0]
+    ax, ay = image_xy
+    alignment = None
+    if zone == "edge" and panel is not None and str(coordinate_space or "product").lower() == "product":
+        alignment = panel.crop_at(product_xy, size)
+        ax, ay = (int(round(v)) for v in panel.product_to_image(product_xy))
+
+    if polygon is not None and cv2.pointPolygonTest(np.asarray(polygon, np.float32), (float(ax), float(ay)), True) < -1:
+        raise RuntimeError(f"[v2] AOI 座標映射到 panel 外: {defect_code} image=({ax},{ay})")
+
+    context = None
+    if alignment is not None:
+        quad = alignment.footprint()
+        x, y = (int(round(v)) for v in quad[0])
+        raw_crop = alignment.sample(raw_image)
+        crop = raw_crop if processed_image is raw_image else alignment.sample(processed_image)
+        mask = None  # Plane origin is clamped to the glass, including its outermost row/column.
+        context = {"edge_aoi_alignment": {
+            "tilt_deg": panel.angle_deg, "threshold_deg": panel.threshold_deg,
+            "source_quad": quad.tolist(), "aoi_tile_xy": alignment.product_to_local(product_xy).tolist(),
+        }}
+    else:
+        x, y = max(0, min(ax - half, w - size)), max(0, min(ay - half, h - size))
+        if not is_skip_file and polygon is not None:
+            x, y, _, _ = resolve_inward_polygon_tile(
+                anchor_xy=(ax, ay), polygon=polygon, image_shape=(h, w), tile_size=size,
+                initial_origin=(x, y), keep_anchor_inside=True,
+                shift_axes=resolve_aoi_inward_shift_axes(ax, ay, raw_bounds, size),
+            )
+        x2, y2 = min(w, x + size), min(h, y + size)
+        crop = processed_image[y:y2, x:x2].copy()
+        raw_crop = raw_image[y:y2, x:x2].copy()
+        _, _, _, mask = classify_tile_zone((x, y, x2, y2), polygon, pre_cfg)
+        if mask is not None and not np.any(mask):
+            raise RuntimeError(f"[v2] AOI tile 與 panel 無有效重疊: {defect_code} image=({ax},{ay})")
+
+    left, top, right, bottom = raw_bounds
+    return TileInfo(
+        tile_id=tile_id, x=x, y=y, width=crop.shape[1], height=crop.shape[0], image=crop,
+        original_image=raw_crop, mask=mask, is_aoi_coord_tile=True, zone=zone,
+        aoi_source_prefix=source_prefix, aoi_defect_code=defect_code,
+        aoi_product_x=product_xy[0], aoi_product_y=product_xy[1], aoi_image_x=ax, aoi_image_y=ay,
+        aoi_tile_shift_dx=x - (ax - half), aoi_tile_shift_dy=y - (ay - half),
+        is_top_edge=ay - top < half, is_bottom_edge=bottom - ay < half,
+        is_left_edge=ax - left < half, is_right_edge=right - ax < half,
+        alignment=alignment, decision_context=context,
+    )
 
 
 @dataclass
@@ -2188,8 +2255,6 @@ class CAPIInferencer:
         if amap.ndim < 2 or amap.size == 0:
             return anomaly_map, False
 
-        tile_x = int(getattr(tile, "x", 0))
-        tile_y = int(getattr(tile, "y", 0))
         tile_w = max(1, int(getattr(tile, "width", 0) or 1))
         tile_h = max(1, int(getattr(tile, "height", 0) or 1))
         amap_h, amap_w = amap.shape[:2]
@@ -2219,23 +2284,17 @@ class CAPIInferencer:
             influence_x2 = core_x2 + soft_decay_px
             influence_y2 = core_y2 + soft_decay_px
 
-            ox1 = max(tile_x, influence_x1)
-            oy1 = max(tile_y, influence_y1)
-            ox2 = min(tile_x + tile_w, influence_x2)
-            oy2 = min(tile_y + tile_h, influence_y2)
-            if ox2 <= ox1 or oy2 <= oy1:
-                continue
-
-            mx1 = max(0, min(amap_w, int(np.floor((ox1 - tile_x) * amap_w / tile_w))))
-            my1 = max(0, min(amap_h, int(np.floor((oy1 - tile_y) * amap_h / tile_h))))
-            mx2 = max(0, min(amap_w, int(np.ceil((ox2 - tile_x) * amap_w / tile_w))))
-            my2 = max(0, min(amap_h, int(np.ceil((oy2 - tile_y) * amap_h / tile_h))))
+            # Bound the work in tile space, then evaluate the exclusion in camera space.
+            corners = tile_local_points(tile, ((influence_x1, influence_y1), (influence_x2, influence_y1),
+                                               (influence_x2, influence_y2), (influence_x1, influence_y2)))
+            mx1, my1 = np.maximum(0, np.floor(corners.min(axis=0) * [amap_w / tile_w, amap_h / tile_h])).astype(int)
+            mx2, my2 = np.minimum([amap_w, amap_h], np.ceil(corners.max(axis=0) * [amap_w / tile_w, amap_h / tile_h])).astype(int)
             if mx2 <= mx1 or my2 <= my1:
                 continue
 
             yy, xx = np.mgrid[my1:my2, mx1:mx2]
-            abs_x = tile_x + (xx.astype(np.float32) + 0.5) * tile_w / amap_w
-            abs_y = tile_y + (yy.astype(np.float32) + 0.5) * tile_h / amap_h
+            abs_x, abs_y = tile_camera_grid(tile, (xx.astype(np.float32) + 0.5) * tile_w / amap_w,
+                                            (yy.astype(np.float32) + 0.5) * tile_h / amap_h)
 
             inside_core = (
                 (abs_x >= core_x1) & (abs_x < core_x2) &
@@ -2293,8 +2352,7 @@ class CAPIInferencer:
 
         tile_w = max(1, int(getattr(tile, "width", 0) or 1))
         tile_h = max(1, int(getattr(tile, "height", 0) or 1))
-        local_x = ax - int(getattr(tile, "x", 0))
-        local_y = ay - int(getattr(tile, "y", 0))
+        local_x, local_y = np.rint(tile_local_points(tile, (ax, ay))).astype(int)
         if local_x < 0 or local_y < 0 or local_x >= tile_w or local_y >= tile_h:
             return
 
@@ -2303,11 +2361,12 @@ class CAPIInferencer:
         seed_y = int(round(local_y * (h - 1) / max(tile_h - 1, 1)))
         radius_tile_px = float(getattr(self.config, "aoi_heatmap_center_seed_radius_px", 12.0))
         radius = max(1, int(round(radius_tile_px * min(w / tile_w, h / tile_h))))
-        yy, xx = np.ogrid[:h, :w]
-        seed_mask = (yy - seed_y) ** 2 + (xx - seed_x) ** 2 <= radius ** 2
-        grid_y, grid_x = np.mgrid[:h, :w]
-        abs_x = int(getattr(tile, "x", 0)) + (grid_x.astype(np.float32) + 0.5) * tile_w / w
-        abs_y = int(getattr(tile, "y", 0)) + (grid_y.astype(np.float32) + 0.5) * tile_h / h
+        x1, x2 = max(0, seed_x - radius), min(w, seed_x + radius + 1)
+        y1, y2 = max(0, seed_y - radius), min(h, seed_y + radius + 1)
+        grid_y, grid_x = np.mgrid[y1:y2, x1:x2]
+        seed_mask = (grid_y - seed_y) ** 2 + (grid_x - seed_x) ** 2 <= radius ** 2
+        abs_x, abs_y = tile_camera_grid(tile, (grid_x.astype(np.float32) + 0.5) * tile_w / w,
+                                        (grid_y.astype(np.float32) + 0.5) * tile_h / h)
         for region in regions:
             rx1 = int(getattr(region, "x1", getattr(region, "x", 0)))
             ry1 = int(getattr(region, "y1", getattr(region, "y", 0)))
@@ -2321,7 +2380,7 @@ class CAPIInferencer:
                 (abs_x >= core_x1) & (abs_x < core_x2) &
                 (abs_y >= core_y1) & (abs_y < core_y2)
             )
-        weight[seed_mask] = 1.0
+        weight[y1:y2, x1:x2][seed_mask] = 1.0
 
     @staticmethod
     def _fix_legacy_precision(inferencer) -> None:
@@ -2492,6 +2551,10 @@ class CAPIInferencer:
         tx1, ty1 = int(tile.x), int(tile.y)
         tx2 = tx1 + max(1, int(tile.width))
         ty2 = ty1 + max(1, int(tile.height))
+        if tile.alignment is not None:
+            quad = tile.alignment.footprint()
+            tx1, ty1 = quad.min(axis=0)
+            tx2, ty2 = quad.max(axis=0) + 1
         for region in regions:
             base_x1 = int(getattr(region, "x1", getattr(region, "x", 0)))
             base_y1 = int(getattr(region, "y1", getattr(region, "y", 0)))
@@ -2709,16 +2772,14 @@ class CAPIInferencer:
                     soft_decay_px=0, core_weight=0.0,
                 )
                 peak_row, peak_col = divmod(peak_index, grid_size)
+                peak_x, peak_y = tile_camera_grid(tile, (peak_col + 0.5) * tile.width / grid_size,
+                                                   (peak_row + 0.5) * tile.height / grid_size)
                 detail.update({
                     "applied": True,
                     "reason": "applied",
                     "raw_score": mark_free_score.detach(),
-                    "peak_x": int(round(
-                        tile.x + (peak_col + 0.5) * tile.width / grid_size
-                    )),
-                    "peak_y": int(round(
-                        tile.y + (peak_row + 0.5) * tile.height / grid_size
-                    )),
+                    "peak_x": int(round(peak_x)),
+                    "peak_y": int(round(peak_y)),
                     "elapsed_ms": (time.perf_counter() - started) * 1000.0,
                 })
                 if np.any(core_weight < 1.0 - 1e-6):
@@ -3722,9 +3783,7 @@ class CAPIInferencer:
         
         # Tile 網格：所有 tiles 都用綠色（排除區域的 tiles 已被完全跳過）
         for tile in result.tiles:
-            cv2.rectangle(vis, (tile.x, tile.y), 
-                         (tile.x + tile.width, tile.y + tile.height), 
-                         (0, 255, 0), 3)  # 綠色
+            cv2.polylines(vis, [tile_outline(tile)], True, (0, 255, 0), 3)
         
         # 圖片資訊
         info_text = f"Total Tiles: {result.processed_tile_count} | Excluded: {result.excluded_tile_count}"
@@ -4573,6 +4632,7 @@ class CAPIInferencer:
         focus_x: Optional[int] = None,
         product_resolution: Optional[Tuple[int, int]] = None,
         preserve_small_cores: bool = False,
+        alignment: Optional[AlignedCrop] = None,
     ) -> tuple:
         """Supplement boundary-clipped bubbles from horizontally shifted tiles."""
         core_kwargs = {"preserve_small_cores": True} if preserve_small_cores else {}
@@ -4609,32 +4669,12 @@ class CAPIInferencer:
                 return is_dust, dust_mask, bright_ratio, detail_text
 
         context_bubble_mask = np.zeros((tile_height, tile_width), dtype=np.uint8)
-        oh, ow = omit_image.shape[:2]
         extension = self.config.dust_extension \
             if extension_override is None else extension_override
         for offset_x in context_offsets:
             shifted_x = tile_x + offset_x
-            if omit_image.ndim == 3:
-                shifted_crop = np.zeros(
-                    (tile_height, tile_width, omit_image.shape[2]),
-                    dtype=omit_image.dtype,
-                )
-            else:
-                shifted_crop = np.zeros((tile_height, tile_width), dtype=omit_image.dtype)
-
-            src_x1 = max(0, shifted_x)
-            src_y1 = max(0, tile_y)
-            src_x2 = min(ow, shifted_x + tile_width)
-            src_y2 = min(oh, tile_y + tile_height)
-            if src_x2 <= src_x1 or src_y2 <= src_y1:
-                continue
-
-            dst_x1 = src_x1 - shifted_x
-            dst_y1 = src_y1 - tile_y
-            dst_x2 = dst_x1 + (src_x2 - src_x1)
-            dst_y2 = dst_y1 + (src_y2 - src_y1)
-            shifted_crop[dst_y1:dst_y2, dst_x1:dst_x2] = \
-                omit_image[src_y1:src_y2, src_x1:src_x2]
+            shifted_crop = crop_tile_image(omit_image, tile_x, tile_y, tile_width, tile_height,
+                                           alignment, offset_x)
             if shifted_crop.ndim == 3:
                 shifted_gray = cv2.cvtColor(shifted_crop, cv2.COLOR_BGR2GRAY)
             else:
@@ -4941,11 +4981,11 @@ class CAPIInferencer:
         center_img_x = int(getattr(tile_info, "aoi_image_x", -1))
         center_img_y = int(getattr(tile_info, "aoi_image_y", -1))
         if center_img_x < 0 or center_img_y < 0:
-            center_img_x = int(getattr(tile_info, "x", 0)) + tile_w // 2
-            center_img_y = int(getattr(tile_info, "y", 0)) + tile_h // 2
-
-        local_x = min(max(center_img_x - int(getattr(tile_info, "x", 0)), 0), tile_w - 1)
-        local_y = min(max(center_img_y - int(getattr(tile_info, "y", 0)), 0), tile_h - 1)
+            local_x, local_y = tile_w // 2, tile_h // 2
+        else:
+            local_x, local_y = tile_local_points(tile_info, (center_img_x, center_img_y))
+            local_x = min(max(local_x, 0), tile_w - 1)
+            local_y = min(max(local_y, 0), tile_h - 1)
         seed_x = int(round(local_x * (amap_w - 1) / max(tile_w - 1, 1)))
         seed_y = int(round(local_y * (amap_h - 1) / max(tile_h - 1, 1)))
 
@@ -5048,6 +5088,7 @@ class CAPIInferencer:
             _, precise, _, _ = self._check_dust_or_scratch_feature_with_context(
                 omit_image, tile.x, tile.y, tile.width, tile.height, omit_crop,
                 extension_override=0, focus_x=focus_x, product_resolution=product_resolution,
+                **({"alignment": tile.alignment} if tile.alignment is not None else {}),
             )
             precise = self._limit_aoi_roi_mask(tile, precise) if precise is not None else tile.dust_mask
             has_real, peak, features, note = self.check_dust_two_stage(
@@ -5067,8 +5108,9 @@ class CAPIInferencer:
         tile.is_suspected_dust_or_scratch = not has_real
         if has_real and peak is not None:
             h, w = anomaly_map.shape[:2]
-            tile.anomaly_peak_y = tile.y + int(peak[0] * tile.height / h)
-            tile.anomaly_peak_x = tile.x + int(peak[1] * tile.width / w)
+            tile.anomaly_peak_x, tile.anomaly_peak_y = tile_image_pixel(
+                tile, peak[1] * tile.width / w, peak[0] * tile.height / h,
+            )
         return detail, labels
 
     def _render_patchcore_dust_result(self, tile, anomaly_map, region_labels):
@@ -5348,10 +5390,8 @@ class CAPIInferencer:
                     region["feature_reviewed"] = True
                     if peak_image is not None and tile.dust_heatmap_binary is not None:
                         mh, mw = tile.dust_heatmap_binary.shape[:2]
-                        region["real_feature_peak_yx"] = (
-                            int((peak_image[1] - tile.y) * mh / tile.height),
-                            int((peak_image[0] - tile.x) * mw / tile.width),
-                        )
+                        lx, ly = tile_local_points(tile, peak_image)
+                        region["real_feature_peak_yx"] = (int(ly * mh / tile.height), int(lx * mw / tile.width))
             outcome = "DUST" if status == "clear" else "KEEP_NG"
             if grid:
                 return (f" GRID_ORIGINAL_ROI: {status} {reason}"
@@ -5367,6 +5407,7 @@ class CAPIInferencer:
                     omit_image, tile.x, tile.y, tile.width, tile.height, omit_crop,
                     extension_override=0, focus_x=focus_x, product_resolution=product_resolution,
                     preserve_small_cores=True,
+                    **({"alignment": tile.alignment} if tile.alignment is not None else {}),
                 )
             if grid:
                 from capi_dust_review import review_grid_dust_original
@@ -5406,8 +5447,8 @@ class CAPIInferencer:
                 small_core_mask=small_cores,
                 omit_crop=omit_crop,
                 high_coverage_fallback=high_cov_fallback,
-                panel_polygon=result.panel_polygon,
-                tile_origin=(tile.x, tile.y),
+                panel_polygon=tile_local_points(tile, result.panel_polygon) if result.panel_polygon is not None else None,
+                tile_origin=(0, 0),
             )
             tile.dust_low_coverage_features = features
             if edit_mask is None:
@@ -5415,7 +5456,7 @@ class CAPIInferencer:
                 if unmatched:
                     feature = max(unmatched, key=lambda f: f["contrast"])
                     fx, fy = feature["real_pos"]
-                    return finish("remaining", reason, (tile.x + fx, tile.y + fy))
+                    return finish("remaining", reason, tile_image_pixel(tile, fx, fy))
                 return finish("unconfirmed", reason)
             if tile.image.shape[:2] != edit_mask.shape:
                 return finish("unconfirmed", "image_geometry_mismatch")
@@ -5466,8 +5507,8 @@ class CAPIInferencer:
                 check.update(roi_score=roi_score, status="clear" if roi_score < threshold else "remaining")
                 if roi_score >= threshold:
                     py, px = np.unravel_index(np.argmax(roi_values), roi_values.shape)
-                    peak_image = (tile.x + int(px * tile.width / values.shape[1]),
-                                  tile.y + int(py * tile.height / values.shape[0]))
+                    peak_image = tile_image_pixel(tile, px * tile.width / values.shape[1],
+                                                  py * tile.height / values.shape[0])
                     # Still run the second fill, so disagreement is recorded.
                     snapshot.setdefault("remaining_image_xy", list(peak_image))
             if any(check["status"] != "clear" for check in snapshot["checks"]):
@@ -7355,8 +7396,8 @@ class CAPIInferencer:
     ) -> int:
         """v2 新架構：以 AOI 機檢座標為 anchor 建 512x512 tile。
 
-        若 AOI 靠近 panel polygon 邊，ROI 以最小必要位移往產品內側修正，
-        保留 AOI 四周 32px；無法兼顧完整內縮時，優先保留缺陷範圍。
+        CAPI 產品座標的邊緣 AOI 達歪斜門檻時，依玻璃四角擷取原生解析度的局部切圖。
+        其餘 AOI 沿用軸對齊切圖與 32px 缺陷保留範圍。
 
         差異重點：
           - 邊緣不 bail 到 CV，每筆 AOI 座標都建立 PatchCore tile
@@ -7374,20 +7415,11 @@ class CAPIInferencer:
 
         Returns: 新建立的 tile 數
         """
-        from capi_preprocess import (
-            MAX_EDGE_RESIDUAL_P95_RATIO,
-            MIN_EDGE_RESIDUAL_P95_PX,
-            classify_anchor_zone,
-            classify_tile_zone,
-            resolve_inward_polygon_tile,
-        )
-
         if result.raw_bounds is None:
             logger.warning("[v2] AOI Coord: raw_bounds 為 None，無法建立切塊")
             return 0
 
         tile_size = self.config.tile_size
-        half = tile_size // 2
         raw_image = image
         cached_processed = getattr(result, "processed_image", None)
         if (
@@ -7424,18 +7456,16 @@ class CAPIInferencer:
         if preprocess_steps:
             result.preprocess_steps.extend(preprocess_steps)
             result.preprocess_total_ms += preprocess_total_ms
-        img_h, img_w = processed_image.shape[:2]
         polygon = result.panel_polygon
         if polygon is None:
             polygon = self._rect_polygon_from_bounds(result.raw_bounds)
-        polygon_fit_tolerance = 0.0
-        if result.panel_polygon is not None:
-            polygon_fit_tolerance = max(
-                MIN_EDGE_RESIDUAL_P95_PX,
-                float(tile_size) * MAX_EDGE_RESIDUAL_P95_RATIO,
+        panel = None
+        if not is_skip_file and self.station_adapter.profile == "capi":
+            panel = TiltedPanel.from_polygon(
+                result.panel_polygon, raw_image.shape, product_resolution or DEFAULT_PRODUCT_RESOLUTION,
+                tile_size, self.config.edge_aoi_min_tilt_deg,
             )
         next_tile_id = max((t.tile_id for t in result.tiles), default=-1) + 1
-        otsu_x1, otsu_y1, otsu_x2, otsu_y2 = result.raw_bounds
         created = 0
 
         for defect in defects:
@@ -7446,119 +7476,34 @@ class CAPIInferencer:
                 panel_polygon=polygon,
             )
 
-            if polygon is not None:
-                polygon_distance = float(cv2.pointPolygonTest(
-                    np.asarray(polygon, dtype=np.float32),
-                    (float(img_x), float(img_y)),
-                    True,
-                ))
-                if polygon_distance < -1.0:
-                    raise RuntimeError(
-                        f"[v2] AOI 座標映射到 panel 外: "
-                        f"{defect.defect_code} source={defect.coordinate_space}"
-                        f"({defect.product_x},{defect.product_y}) "
-                        f"image=({img_x},{img_y}) distance={polygon_distance:.1f}px"
-                    )
-
-            # Inference/training aligned inward ROI：先用 AOI-centered origin，
-            # 跨出 polygon 時採最小必要位移，並保留 AOI 周圍的缺陷範圍。
-            centered_tx = img_x - half
-            centered_ty = img_y - half
-            tx = max(0, centered_tx)
-            ty = max(0, centered_ty)
-            tx2 = tx + tile_size
-            ty2 = ty + tile_size
-            if tx2 > img_w:
-                tx2 = img_w
-                tx = max(0, tx2 - tile_size)
-            if ty2 > img_h:
-                ty2 = img_h
-                ty = max(0, ty2 - tile_size)
-
-            shift_axes = self._resolve_aoi_inward_shift_axes(
-                img_x, img_y, result.raw_bounds, tile_size,
+            tile = sample_aoi_tile(
+                raw_image, processed_image, pre_cfg, result.raw_bounds, result.panel_polygon,
+                (img_x, img_y), (product_x, product_y), panel, is_skip_file=is_skip_file,
+                tile_id=next_tile_id, source_prefix=defect.image_prefix, defect_code=defect.defect_code,
+                coordinate_space=defect.coordinate_space,
             )
-            if not is_skip_file and polygon is not None:
-                tx, ty, _cov, _shifted = resolve_inward_polygon_tile(
-                    anchor_xy=(img_x, img_y),
-                    polygon=polygon,
-                    image_shape=(img_h, img_w),
-                    tile_size=tile_size,
-                    initial_origin=(tx, ty),
-                    keep_anchor_inside=True,
-                    shift_axes=shift_axes,
-                )
-
-            tx2 = min(img_w, tx + tile_size)
-            ty2 = min(img_h, ty + tile_size)
-            crop_w = tx2 - tx
-            crop_h = ty2 - ty
-            tile_img = processed_image[ty:ty2, tx:tx2].copy()
-            original_tile = raw_image[ty:ty2, tx:tx2].copy()
-            _tile_zone, _cov, _dist, tile_mask = classify_tile_zone(
-                (tx, ty, tx2, ty2), polygon, pre_cfg,
-            )
-            if tile_mask is not None and not np.any(tile_mask):
-                raise RuntimeError(
-                    f"[v2] AOI tile 與 panel 無有效重疊: "
-                    f"{defect.defect_code} image=({img_x},{img_y}) "
-                    f"tile=({tx},{ty},{tx2},{ty2})"
-                )
-
-            if is_skip_file:
-                zone = "bright_spot"
-            else:
-                # A fitted boundary can legitimately deviate by this amount;
-                # keep near-touching tiles on the edge model instead of letting
-                # polygon fit noise flip them to inner.
-                zone, _anchor_distance = classify_anchor_zone(
-                    (img_x, img_y), polygon, half + polygon_fit_tolerance,
-                )
+            defect.resolved_image_x, defect.resolved_image_y = tile.aoi_image_x, tile.aoi_image_y
 
             if not is_skip_file and getattr(pre_cfg, "preprocess_after_tiling", False):
                 from capi_preprocess import image_preprocess_pipeline_for_zone
-                tile_pipeline = image_preprocess_pipeline_for_zone(pre_cfg, zone)
+                tile_pipeline = image_preprocess_pipeline_for_zone(pre_cfg, tile.zone)
                 if tile_pipeline:
                     from capi_image_preprocess_lab import apply_preprocess_pipeline
                     pipeline_result = apply_preprocess_pipeline(
-                        tile_img,
+                        tile.image,
                         tile_pipeline,
-                        mask=tile_mask,
+                        mask=tile.mask,
                     )
-                    tile_img = pipeline_result["image"]
+                    tile.image = pipeline_result["image"]
                     result.preprocess_steps.extend(pipeline_result["steps"])
                     result.preprocess_total_ms += float(
                         pipeline_result.get("total_elapsed_ms") or 0.0
                     )
 
-            # 邊緣旗標以 AOI 中心相對 otsu_bounds 判定（與 tile 位置無關）
-            is_top = img_y - otsu_y1 < half
-            is_bottom = otsu_y2 - img_y < half
-            is_left = img_x - otsu_x1 < half
-            is_right = otsu_x2 - img_x < half
-
-            tile = TileInfo(
-                tile_id=next_tile_id,
-                x=tx, y=ty,
-                width=crop_w, height=crop_h,
-                image=tile_img,
-                original_image=original_tile,
-                mask=tile_mask,
-                is_aoi_coord_tile=True,
-                aoi_source_prefix=defect.image_prefix,
-                aoi_defect_code=defect.defect_code,
-                aoi_product_x=product_x,
-                aoi_product_y=product_y,
-                aoi_image_x=img_x,
-                aoi_image_y=img_y,
-                aoi_tile_shift_dx=tx - centered_tx,
-                aoi_tile_shift_dy=ty - centered_ty,
-                zone=zone,
-                is_top_edge=is_top,
-                is_bottom_edge=is_bottom,
-                is_left_edge=is_left,
-                is_right_edge=is_right,
-            )
+            if tile.alignment is not None:
+                logger.info("[EDGE_AOI_ALIGN] image=%s tile=%d tilt=%.3f deg aoi=(%d,%d) camera=(%d,%d)",
+                            result.image_path.name, tile.tile_id, panel.angle_deg, product_x, product_y,
+                            tile.aoi_image_x, tile.aoi_image_y)
             if is_skip_file:
                 self._prepare_black_mura_tile(
                     tile, raw_image, image_prefix=self._get_image_prefix(result.image_path.name),
@@ -7569,8 +7514,8 @@ class CAPIInferencer:
             created += 1
 
             logger.debug(
-                f"  🎯 [v2] AOI Coord ({defect.defect_code}) @ ({img_x},{img_y}) "
-                f"→ Tile ({tx},{ty}) zone={zone} "
+                f"  🎯 [v2] AOI Coord ({defect.defect_code}) @ ({tile.aoi_image_x},{tile.aoi_image_y}) "
+                f"→ Tile ({tile.x},{tile.y}) zone={tile.zone} "
                 f"shift=({tile.aoi_tile_shift_dx},{tile.aoi_tile_shift_dy})"
             )
 
@@ -9336,6 +9281,7 @@ class CAPIInferencer:
                 tile_image=raw_tile,
                 tile_origin=(int(tile.x), int(tile.y)),
                 panel_polygon=panel_polygon,
+                **({"tile_to_image": tile.alignment.to_camera} if tile.alignment is not None else {}),
                 raw_bounds=raw_bounds,
                 aoi_product_xy=(product_x, product_y),
                 product_resolution=(int(resolution[0]), int(resolution[1])),
@@ -9635,30 +9581,24 @@ class CAPIInferencer:
                     )
                 return
 
-            oh, ow = omit_image.shape[:2]
             for tile_index, (tile, score, anomaly_map) in enumerate(result.anomaly_tiles):
                 if binary_only and not tile.is_bright_spot_detection:
                     continue
                 tx, ty, tw, th = tile.x, tile.y, tile.width, tile.height
-                # AOI centered tile 可能在影像外 (tx<0 或 ty<0)，必須用零填補
-                # 對齊 cv2.copyMakeBorder 切 tile.image 的行為，否則 omit_crop 會
-                # 變成空陣列導致下游 cv2.resize 在 save_tile_heatmap 拋例外，heatmap 不會被寫出。
-                sx1, sy1 = max(0, tx), max(0, ty)
-                sx2 = min(ow, tx + tw)
-                sy2 = min(oh, ty + th)
-                if omit_image.ndim == 3:
-                    omit_crop = np.zeros((th, tw, omit_image.shape[2]), dtype=omit_image.dtype)
-                else:
-                    omit_crop = np.zeros((th, tw), dtype=omit_image.dtype)
-                if sx2 > sx1 and sy2 > sy1:
-                    omit_crop[sy1 - ty:sy2 - ty, sx1 - tx:sx2 - tx] = omit_image[sy1:sy2, sx1:sx2]
-                tile.omit_crop_image = omit_crop.copy()
-                focus_image_x = int(getattr(tile, 'aoi_image_x', -1))
-                if focus_image_x < 0:
-                    focus_image_x = int(getattr(tile, 'anomaly_peak_x', -1))
-                context_focus_x = focus_image_x - tx if focus_image_x >= 0 else None
+                if tile.alignment is not None and omit_image.shape[:2] != tile.alignment.panel.camera_shape:
+                    tile.dust_detail_text = "OMIT_GEOMETRY_MISMATCH: dust check skipped"
+                    logger.warning("%s tile=%d %s", result.image_path.name, tile.tile_id, tile.dust_detail_text)
+                    continue
+                omit_crop = crop_tile_image(omit_image, tx, ty, tw, th, tile.alignment)
+                tile.omit_crop_image = omit_crop
+                focus_xy = (tile.aoi_image_x, tile.aoi_image_y)
+                if focus_xy[0] < 0:
+                    focus_xy = (tile.anomaly_peak_x, tile.anomaly_peak_y)
+                context_focus_x = tile_local_points(tile, focus_xy)[0] if focus_xy[0] >= 0 else None
 
                 dust_options = {"extension_override": 0} if tile.is_bright_spot_detection else {}
+                if tile.alignment is not None:
+                    dust_options["alignment"] = tile.alignment
                 is_dust, dust_mask, bright_ratio, detail_text = \
                     self._check_dust_or_scratch_feature_with_context(
                         omit_image,
@@ -9794,12 +9734,14 @@ class CAPIInferencer:
                 ax, ay = tile.aoi_product_x, tile.aoi_product_y
                 x1, y1 = max(0, ax - radius), max(0, ay - radius)
                 x2, y2 = min(resolution[0], ax + radius), min(resolution[1], ay + radius)
-                polygon = np.array([
-                    self._map_aoi_coords(x, y, result.raw_bounds, resolution, result.panel_polygon)
-                    for x, y in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
-                ], dtype=np.float32)
+                corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+                if tile.alignment is not None:
+                    local_polygon = tile.alignment.product_to_local(corners)
+                else:
+                    polygon = [self._map_aoi_coords(x, y, result.raw_bounds, resolution, result.panel_polygon)
+                               for x, y in corners]
+                    local_polygon = tile_local_points(tile, polygon)
                 h, w = amap.shape
-                local_polygon = polygon - np.array([tile.x, tile.y], dtype=np.float32)
                 contour = np.rint(local_polygon * [w / tile.width, h / tile.height]).astype(np.int32)
                 mask = np.zeros(amap.shape, dtype=np.uint8)
                 cv2.fillConvexPoly(mask, cv2.convexHull(contour), 1)
@@ -9840,8 +9782,9 @@ class CAPIInferencer:
                 tile.is_aoi_coord_below_threshold = roi_score < threshold or np.max(limited) <= 0
                 if np.max(limited) > 0:
                     py, px = np.unravel_index(np.argmax(limited), limited.shape)
-                    tile.anomaly_peak_x = tile.x + int(px * tile.width / w)
-                    tile.anomaly_peak_y = tile.y + int(py * tile.height / h)
+                    tile.anomaly_peak_x, tile.anomaly_peak_y = tile_image_pixel(
+                        tile, px * tile.width / w, py * tile.height / h,
+                    )
                     tile.anomaly_peak_source = "aoi_roi"
                 else:
                     tile.anomaly_peak_x, tile.anomaly_peak_y = tile.aoi_image_x, tile.aoi_image_y
@@ -9958,9 +9901,8 @@ class CAPIInferencer:
                     if candidates:
                         distance, _neg_score, peak_x, peak_y = min(candidates)
                         if distance <= max_center_distance:
-                            selected_peak = (
-                                tile.x + int(peak_x * tile.width / max(1, amap_w)),
-                                tile.y + int(peak_y * tile.height / max(1, amap_h)),
+                            selected_peak = tile_image_pixel(
+                                tile, peak_x * tile.width / amap_w, peak_y * tile.height / amap_h,
                             )
                             selected_distance = distance
 
@@ -10159,7 +10101,8 @@ class CAPIInferencer:
         if not np.any(real_core):
             return None
 
-        if img_prefix not in geometry_cache:
+        cache_key = (img_prefix, tile.alignment is not None)
+        if cache_key not in geometry_cache:
             product_w, product_h = product_resolution or DEFAULT_PRODUCT_RESOLUTION
             tolerance = self.config.bomb_match_tolerance
             geometry = []
@@ -10170,23 +10113,23 @@ class CAPIInferencer:
                     y1, y2 = max(0, by - tolerance), min(product_h, by + tolerance)
                     if x1 > x2 or y1 > y2:
                         continue
-                    polygons.append(np.array([
-                        self._map_aoi_coords(x, y, result.raw_bounds, product_resolution,
-                                             panel_polygon=result.panel_polygon)
-                        for x, y in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
-                    ], dtype=np.float32))
+                    corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+                    if tile.alignment is not None:
+                        polygons.append(tile.alignment.panel.product_to_image(corners))
+                    else:
+                        polygons.append([self._map_aoi_coords(x, y, result.raw_bounds, product_resolution,
+                                                              panel_polygon=result.panel_polygon) for x, y in corners])
                 geometry.append((bomb.defect_code, polygons))
-            geometry_cache[img_prefix] = geometry
+            geometry_cache[cache_key] = geometry
 
         map_h, map_w = amap.shape
         scale = np.array([map_w / tile.width, map_h / tile.height], dtype=np.float32)
-        origin = np.array([tile.x, tile.y], dtype=np.float32)
         bomb_core = np.zeros(amap.shape, dtype=np.uint8)
         code_masks = []
-        for code, polygons in geometry_cache[img_prefix]:
+        for code, polygons in geometry_cache[cache_key]:
             mask = np.zeros(amap.shape, dtype=np.uint8)
             for polygon in polygons:
-                contour = np.rint((polygon - origin) * scale).astype(np.int32)
+                contour = np.rint(tile_local_points(tile, polygon) * scale).astype(np.int32)
                 cv2.fillConvexPoly(mask, cv2.convexHull(contour), 1)
             bomb_core |= mask
             code_masks.append((code, mask))
@@ -10222,8 +10165,7 @@ class CAPIInferencer:
             py, px = np.unravel_index(np.argmax(np.where(region, amap, -np.inf)), amap.shape)
             remaining_points.append((
                 -float(amap[py, px]),
-                tile.x + int(px * tile.width / map_w),
-                tile.y + int(py * tile.height / map_h),
+                *tile_image_pixel(tile, px * tile.width / map_w, py * tile.height / map_h),
             ))
         tile.bomb_remaining_points = [(x, y) for _score, x, y in sorted(remaining_points)]
         is_bomb = not np.any(remaining)
@@ -10241,8 +10183,8 @@ class CAPIInferencer:
             tile.bomb_region_diagnostics["aoi_coordinate_retained"] = True
             return False, ""
         selected_core = real_core if is_bomb else remaining
-        current_x = int((tile.anomaly_peak_x - tile.x) * map_w / tile.width)
-        current_y = int((tile.anomaly_peak_y - tile.y) * map_h / tile.height)
+        lx, ly = tile_local_points(tile, (tile.anomaly_peak_x, tile.anomaly_peak_y))
+        current_x, current_y = int(lx * map_w / tile.width), int(ly * map_h / tile.height)
         keep_current = (
             not is_bomb
             and 0 <= current_x < map_w and 0 <= current_y < map_h
@@ -10250,8 +10192,9 @@ class CAPIInferencer:
         )
         if not keep_current:
             py, px = np.unravel_index(np.argmax(np.where(selected_core, amap, -np.inf)), amap.shape)
-            tile.anomaly_peak_x = tile.x + int(px * tile.width / map_w)
-            tile.anomaly_peak_y = tile.y + int(py * tile.height / map_h)
+            tile.anomaly_peak_x, tile.anomaly_peak_y = tile_image_pixel(
+                tile, px * tile.width / map_w, py * tile.height / map_h,
+            )
             tile.anomaly_peak_source = "bomb_region" if is_bomb else "aoi_real_region"
         else:
             py, px = current_y, current_x
@@ -10353,8 +10296,9 @@ class CAPIInferencer:
                         try:
                             amap_h, amap_w = anomaly_map.shape[:2]
                             peak_local = np.unravel_index(np.argmax(anomaly_map), anomaly_map.shape)
-                            tile.anomaly_peak_y = tile.y + int(peak_local[0] * tile.height / amap_h)
-                            tile.anomaly_peak_x = tile.x + int(peak_local[1] * tile.width / amap_w)
+                            tile.anomaly_peak_x, tile.anomaly_peak_y = tile_image_pixel(
+                                tile, peak_local[1] * tile.width / amap_w, peak_local[0] * tile.height / amap_h,
+                            )
                         except Exception:
                             tile.anomaly_peak_x, tile.anomaly_peak_y = tile.center
                     else:
@@ -10368,6 +10312,8 @@ class CAPIInferencer:
                         anomaly_map=anomaly_map,
                         product_resolution=product_resolution,
                         bomb_list=active_bombs,
+                        product_coords=(tile.alignment.panel.image_to_product((tile.anomaly_peak_x, tile.anomaly_peak_y))
+                                        if tile.alignment is not None else None),
                     )
                     # AOI fallback 優先用原始產品座標，避開 Polygon 校正及向內平移的誤差。
                     if not is_bomb and tile.is_aoi_coord_tile:
@@ -11257,8 +11203,13 @@ class CAPIInferencer:
                         ah, aw = anomaly_map.shape[:2]
                         peak_y_rel = peak_idx // aw
                         peak_x_rel = peak_idx % aw
-                        ti.anomaly_peak_x = ti.x + peak_x_rel
-                        ti.anomaly_peak_y = ti.y + peak_y_rel
+                        if ti.alignment is not None:
+                            ti.anomaly_peak_x, ti.anomaly_peak_y = tile_image_pixel(
+                                ti, peak_x_rel * ti.width / aw, peak_y_rel * ti.height / ah,
+                            )
+                        else:
+                            ti.anomaly_peak_x = ti.x + peak_x_rel
+                            ti.anomaly_peak_y = ti.y + peak_y_rel
                     anomaly_tiles.append((ti, score, anomaly_map))
                 elif ti.is_aoi_coord_tile:
                     # AOI 座標 tile 即使低於閾值也保留，供紀錄頁追蹤查看。
@@ -11504,6 +11455,9 @@ class CAPIInferencer:
         v_lines = set()  # 垂直線 x 座標
         otsu_x1, otsu_y1, otsu_x2, otsu_y2 = result.otsu_bounds
         for tile in result.tiles:
+            if tile.alignment is not None:
+                cv2.polylines(vis, [tile_outline(tile)], True, (0, 255, 0), 2)
+                continue
             # 對齊到最近的 tile step (通常是 512 的倍數)
             # 只取 Otsu 邊界內的線條
             if otsu_y1 <= tile.y <= otsu_y2:
@@ -11574,13 +11528,20 @@ class CAPIInferencer:
             y2_clip = max(0, min(tile.y + tile.height, h))
             
             try:
-                cv2.rectangle(vis, (x1_clip, y1_clip), (x2_clip, y2_clip), color, thickness)
-                
-                # 在 tile 中心畫一個大圓作為額外標記
-                center_x = (x1_clip + x2_clip) // 2
-                center_y = (y1_clip + y2_clip) // 2
-                cv2.circle(vis, (center_x, center_y), 80, color, 10)
-                
+                cv2.polylines(vis, [tile_outline(tile)], True, color, thickness)
+                if tile.alignment is not None:
+                    roi = (tile.decision_context or {}).get("aoi_judgment_roi")
+                    if roi:
+                        local = np.asarray(roi["tile_polygon"], dtype=np.float64).reshape(-1, 1, 2)
+                        camera = cv2.perspectiveTransform(local, tile.alignment.to_camera)
+                        cv2.polylines(vis, [np.rint(camera).astype(np.int32)], True, (255, 255, 0), 5)
+                    cv2.drawMarker(vis, (tile.aoi_image_x, tile.aoi_image_y), (0, 220, 255),
+                                   cv2.MARKER_CROSS, 65, 7)
+                else:
+                    center_x = (x1_clip + x2_clip) // 2
+                    center_y = (y1_clip + y2_clip) // 2
+                    cv2.circle(vis, (center_x, center_y), 80, color, 10)
+
                 # 文字位置也要在邊界內
                 text_x = max(10, min(x1_clip + 10, w - 200))
                 text_y = max(50, min(y1_clip + 50, h - 10))
@@ -11733,13 +11694,10 @@ class CAPIInferencer:
                 if tile.anomaly_peak_x >= 0 and tile.anomaly_peak_y >= 0:
                     px, py = tile.anomaly_peak_x, tile.anomaly_peak_y
                 else:
-                    px, py = tile.x + tile.width // 2, tile.y + tile.height // 2
+                    px, py = tile.center
                 ad_tiles_info.append((px, py, tile, score))
                 
-                # 畫 tile 框 (半透明)
-                cv2.rectangle(vis, (tile.x, tile.y), 
-                              (tile.x + tile.width, tile.y + tile.height), 
-                              AD_COLOR, 3)
+                cv2.polylines(vis, [tile_outline(tile)], True, AD_COLOR, 3)
                 # 畫峰值點 (實心圓 = 精確缺陷位置)
                 cv2.circle(vis, (px, py), 20, AD_COLOR, -1)
                 # 從峰值到 tile 框畫十字準星

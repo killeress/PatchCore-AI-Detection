@@ -127,7 +127,7 @@ def normalize_grid_canonicalization(
     }
 
 
-def _panel_rectified_size(polygon: np.ndarray) -> Tuple[int, int]:
+def panel_rectified_size(polygon: np.ndarray) -> Tuple[int, int]:
     tl, tr, br, bl = polygon
     width = max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl))
     height = max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr))
@@ -136,6 +136,9 @@ def _panel_rectified_size(polygon: np.ndarray) -> Tuple[int, int]:
     rectified_width = max(2, int(round(float(width))) + 1)
     rectified_height = max(2, int(round(float(height))) + 1)
     return rectified_width, rectified_height
+
+
+_panel_rectified_size = panel_rectified_size  # Older offline inspection scripts.
 
 
 def canonicalize_panel_grid(
@@ -174,7 +177,7 @@ def canonicalize_panel_grid(
             f"{MAX_CANONICAL_PIXELS} pixels"
         )
 
-    rectified_width, rectified_height = _panel_rectified_size(polygon)
+    rectified_width, rectified_height = panel_rectified_size(polygon)
     rectified_corners = np.array(
         [
             [0, 0],

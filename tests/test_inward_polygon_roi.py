@@ -698,8 +698,10 @@ def test_v2_aoi_zone_uses_defect_center_for_logged_w0f_case():
     assert [tile.zone for tile in result.tiles] == ["inner", "inner"]
 
 
-def test_v2_aoi_near_polygon_fit_boundary_routes_to_edge():
+@pytest.mark.parametrize("tilt_threshold,expected_origin", [(.3, (1724, 1389)), (.2, (1733, 1391))])
+def test_v2_aoi_near_polygon_fit_boundary_routes_to_edge(tilt_threshold, expected_origin):
     cfg = CAPIConfig()
+    cfg.edge_aoi_min_tilt_deg = tilt_threshold
     cfg.is_new_architecture = True
     cfg.tile_size = 512
     cfg.enable_panel_polygon = True
@@ -748,7 +750,7 @@ def test_v2_aoi_near_polygon_fit_boundary_routes_to_edge():
 
     assert created == 1
     tile = result.tiles[0]
-    assert (tile.x, tile.y) == (1724, 1389)
+    assert (tile.x, tile.y) == expected_origin
     assert tile.zone == "edge"
 
 

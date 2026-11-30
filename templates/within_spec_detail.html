@@ -420,7 +420,9 @@
         沒有可加總的有效點。OpenCV 初步抓到 {{ raw_candidates }} 個點候選，
         其中灰塵遮罩排除 {{ dust_filtered }} 個、MARK/不檢測區排除 {{ no_detect_filtered }} 個，
         最後有效點 {{ final_candidates }} 個。
-        {% if summary.missed_dot_tile_count and not final_candidates %}
+        {% if summary.incomplete_black_tile_count %}
+        黑點已檢出，尺寸未能完整量測，保留 NG。
+        {% elif summary.missed_dot_tile_count and not final_candidates %}
         因 AOI tile 最後沒有有效點，仍判定為點偵測未命中。
         {% endif %}
     </div>
@@ -478,7 +480,7 @@
             {% set height = box[3] - box[1] %}
             {% set top = roi_header_px if visual.aoi_judgment_roi else 0 %}
             {% set font_px = [width / 32, 16] | min %}
-            {% set statuses = {"kept": "過濾後保留", "dust_mask_overlap": "灰塵排除", "no_detect_mask_overlap": "不檢測區排除"} %}
+            {% set statuses = {"kept": "過濾後保留", "dust_mask_overlap": "灰塵排除", "no_detect_mask_overlap": "不檢測區排除", "source_image_incomplete": "原圖尺寸不完整", "size_calibration_missing": "缺少尺寸校正"} %}
             <div class="ws-visual-head">
                 <strong>{{ visual.image_name | e }} / Tile {{ visual.tile_id }} / 黑點、白點</strong>
                 {% if visual.urls.dust_mask_url or visual.urls.no_detect_mask_url %}
@@ -496,11 +498,11 @@
                         {% for point in layer.dots %}
                         {% set right = point.x > width / 2 %}
                         {% set label_y = point.y - 3 if kind == 'black_dot' else point.y + point.h + font_px %}
-                        <g class="ws-dot-{{ kind }} {{ 'ws-excluded' if point.status != 'kept' }}">
-                            <title>{{ dot_labels[kind] }} · {{ statuses[point.status] }}{% if point.size_mm is not none %} · {{ '%.4f'|format(point.size_mm) }} mm{% endif %}</title>
+                        <g class="ws-dot-{{ kind }} {{ 'ws-excluded' if point.status in ('dust_mask_overlap', 'no_detect_mask_overlap') }}">
+                            <title>{{ dot_labels[kind] }} · {{ statuses[point.status] }}{% if point.measurement_source == 'original_image' %} · 原圖量測{% endif %}{% if point.size_mm is not none %} · {{ '%.4f'|format(point.size_mm) }} mm{% endif %}</title>
                             <rect x="{{ point.x }}" y="{{ point.y }}" width="{{ point.w }}" height="{{ point.h }}"/>
                             <text x="{{ point.x + point.w if right else point.x }}" y="{{ [[label_y, font_px]|max, height - 2]|min }}"
-                                  font-size="{{ font_px }}" text-anchor="{{ 'end' if right else 'start' }}">{{ dot_labels[kind] }}{% if point.size_mm is not none %} {{ '%.4f'|format(point.size_mm) }} mm{% endif %}</text>
+                                  font-size="{{ font_px }}" text-anchor="{{ 'end' if right else 'start' }}">{{ dot_labels[kind] }}{% if point.status in ('source_image_incomplete', 'size_calibration_missing') %} {{ statuses[point.status] }}{% elif point.size_mm is not none %} {{ '%.4f'|format(point.size_mm) }} mm{% endif %}</text>
                         </g>
                         {% endfor %}
                     {% endfor %}
@@ -509,7 +511,7 @@
             </button>
             <div class="ws-dot-counts">
                 {% for kind, layer in tile.types.items() %}
-                <div><strong class="ws-dot-{{ kind }}">{{ dot_labels[kind] }}</strong>偵測 {{ layer.detected }} 點，灰塵排除 {{ layer.dust }}，不檢測區排除 {{ layer.no_detect }}，過濾後保留 {{ layer.kept }} 點{% if tile.panel_dot_type %}，計入 Panel {{ layer.kept if tile.panel_dot_type == kind else 0 }} 點{% endif %}</div>
+                <div><strong class="ws-dot-{{ kind }}">{{ dot_labels[kind] }}</strong>偵測 {{ layer.detected }} 點，灰塵排除 {{ layer.dust }}，不檢測區排除 {{ layer.no_detect }}，過濾後保留 {{ layer.kept }} 點{% if tile.panel_dot_type %}，計入 Panel {{ layer.panel_count|default(layer.kept) if tile.panel_dot_type == kind else 0 }} 點{% endif %}</div>
                 {% if layer.dots|length < layer.detected %}
                 <div class="ws-rule-reason">{{ dot_labels[kind] }}有 {{ layer.detected - layer.dots|length }} 點未保存座標。</div>
                 {% endif %}

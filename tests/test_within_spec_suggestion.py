@@ -141,6 +141,105 @@ def _write_white_dot_image(path, centers):
     cv2.imwrite(str(path), image)
 
 
+def _panel_edge_detail(path, image, boxes):
+    assert cv2.imwrite(str(path), image)
+    h, w = image.shape[:2]
+    detail = _detail(path)
+    record = detail["images"][0]
+    record["panel_polygon"] = [[0, 0], [w-1, 0], [w-1, h-1], [0, h-1]]
+    tile = record["tiles"][0]
+    record["tiles"] = [dict(tile, tile_id=i, x=x, y=y, width=tw, height=th)
+                       for i, (x, y, tw, th) in enumerate(boxes)]
+    return detail
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_panel_black_dot_across_tiles_uses_one_full_measurement(tmp_path, deferred):
+    image = np.full((160, 240, 3), 160, np.uint8)
+    cv2.circle(image, (111, 72), 8, (30, 30, 30), -1)
+    # This dot is visible in the enlarged window but does not intersect either target tile.
+    cv2.circle(image, (122, 120), 3, (30, 30, 30), -1)
+    path = tmp_path / "W0F00000.png"
+    detail = _panel_edge_detail(path, image, [(32, 32, 80, 80), (112, 32, 80, 80)])
+    rules = _rules(threshold_mm=0.23)
+    jobs = [] if deferred else None
+    result = _evaluate_within_spec_suggestion_detail(detail, rules, visual_output_dir=tmp_path,
+        visual_url_prefix="/test", deferred_visual_jobs=jobs)
+    if deferred:
+        _flush_within_spec_visual_jobs(jobs)
+    full_tile = _panel_edge_detail(path, image, [(48, 16, 128, 96)])
+    reference = _evaluate_within_spec_suggestion_detail(full_tile, rules)["panel_totals"][0]
+    panel, = result["panel_totals"]
+    assert panel["total_count"] == 1 and panel["max_tile_count"] == 1
+    assert panel["max_size_mm"] == reference["max_size_mm"] > 0.23
+    assert not panel["within"] and result["suggestion"] is None
+    assert not result["missed_dot_tiles"]
+    first, second = [v["candidates"][0] for v in result["visuals"]]
+    assert first["image_bbox"] == second["image_bbox"]
+    assert first["image_bbox"][0] < 112 < first["image_bbox"][2]
+    assert first["size_px"] > max(first["w"], second["w"])
+    assert [t["types"]["black_dot"]["panel_count"] for t in result["dot_evidence"]] == [1, 0]
+    json.dumps(result)
+
+
+def test_panel_black_dot_keeps_compact_spot_but_filters_corner_stripe(tmp_path):
+    image = np.full((160, 190, 3), 160, np.uint8)
+    cv2.circle(image, (114, 57), 3, (40, 40, 40), -1)
+    cv2.line(image, (118, 82), (118, 118), (40, 40, 40), 2)
+    cv2.line(image, (118, 118), (83, 118), (40, 40, 40), 2)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(40, 40, 80, 80)])
+    rules = _rules(threshold_mm=1)
+    rules["default"]["dot_detection"].update(edge_margin_px=8, min_aspect_ratio=0.1)
+    result = _evaluate_within_spec_suggestion_detail(detail, rules)
+    assert result["panel_totals"][0]["total_count"] == 1
+    rejected = next(step["rejected"]["black_dot"] for step in result["steps"] if "rejected" in step)
+    assert any(dot["reason"] == "edge_aligned_stripe" for dot in rejected)
+    assert result["suggestion"]
+
+
+def test_panel_black_dot_requires_the_actual_polygon(tmp_path):
+    image = np.full((150, 180, 3), 160, np.uint8)
+    cv2.circle(image, (117, 43), 5, (40, 40, 40), -1)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(40, 30, 80, 80)])
+    # The dot is inside this quadrilateral's bounding box but outside its sloping side.
+    detail["images"][0]["panel_polygon"] = [[20, 20], [90, 20], [148, 125], [20, 125]]
+    result = _evaluate_within_spec_suggestion_detail(detail, _rules())
+    assert not result["panel_totals"] and result["suggestion"] is None
+    assert any(dot["reason"] == "outside_panel_polygon" for step in result["steps"]
+               for dot in step.get("rejected", {}).get("black_dot", []))
+
+
+def test_panel_black_dot_at_source_boundary_is_visible_but_unmeasured(tmp_path):
+    image = np.full((128, 128, 3), 160, np.uint8)
+    for xy in [(100, 64), (127, 86)]:
+        cv2.circle(image, xy, 5, (30, 30, 30), -1)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(64, 32, 64, 80)])
+    result = _evaluate_within_spec_suggestion_detail(detail, _rules(threshold_mm=1, screen_limit=5))
+    layer = result["dot_evidence"][0]["types"]["black_dot"]
+    assert layer["detected"] == 2 and layer["kept"] == 1
+    clipped, = [p for p in layer["dots"] if p["status"] == "source_image_incomplete"]
+    assert clipped["size_mm"] is None
+    assert result["panel_totals"][0]["total_count"] == 1
+    assert result["suggestion"] is None
+    assert "原圖邊界處尺寸不完整" in _format_within_spec_panel_summary(result)
+
+
+def test_panel_edge_black_dot_restores_legacy_geometry_only_when_missing(tmp_path):
+    image = np.full((130, 160, 3), 160, np.uint8)
+    cv2.circle(image, (99, 65), 5, (30, 30, 30), -1)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(20, 20, 80, 80)])
+    polygon = detail["images"][0].pop("panel_polygon")
+    calls = []
+    def boundary(image_bgr, path):
+        calls.append(path)
+        return None, polygon
+    result = _evaluate_within_spec_suggestion_detail(detail, _rules(), legacy_panel_boundary=boundary)
+    assert result["panel_totals"][0]["total_count"] == 1 and len(calls) == 1
+    detail["images"][0]["panel_polygon"] = None
+    result = _evaluate_within_spec_suggestion_detail(detail, _rules(), legacy_panel_boundary=boundary)
+    assert not result["panel_totals"] and len(calls) == 1
+
+
 def _with_aoi_roi(detail, bounds=(38, 38, 58, 58), *, enabled=True):
     x1, y1, x2, y2 = bounds
     detail["images"][0]["tiles"][0]["decision_context"] = json.dumps({
@@ -148,6 +247,86 @@ def _with_aoi_roi(detail, bounds=(38, 38, 58, 58), *, enabled=True):
                              "tile_polygon": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]}
     })
     return detail
+
+
+def test_panel_black_dot_joins_two_tile_fragments_and_matches_both_aoi_peaks(tmp_path):
+    image = np.full((150, 170, 3), 160, np.uint8)
+    for a, b in [((94, 52), (111, 52)), ((111, 52), (111, 70)), ((111, 70), (94, 70))]:
+        cv2.line(image, a, b, (35, 35, 35), 3)
+    cv2.circle(image, (70, 45), 4, (35, 35, 35), -1)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(40, 30, 60, 80)])
+    _with_aoi_roi(detail, (52, 18, 59, 44))
+    tile = detail["images"][0]["tiles"][0]
+    context = json.loads(tile["decision_context"])
+    context["aoi_real_regions"] = {"count": 2, "peaks_image_xy": [[98, 52], [98, 70]]}
+    tile["decision_context"] = json.dumps(context)
+    result = _evaluate_within_spec_suggestion_detail(detail, _rules(threshold_mm=1))
+    assert result["suggestion"] and not result["missed_dot_tiles"]
+    dot, = result["dot_evidence"][0]["types"]["black_dot"]["dots"]
+    assert dot["image_bbox"][2] > 110 and dot["size_mm"] > .35
+
+
+@pytest.mark.parametrize("mask_type", ["dust", "mark"])
+def test_panel_black_dot_uses_complete_geometry_for_exclusions(tmp_path, mask_type):
+    image = np.full((150, 170, 3), 160, np.uint8)
+    cv2.circle(image, (104, 72), 8, (30, 30, 30), -1)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(40, 32, 60, 80)])
+    record = detail["images"][0]
+    if mask_type == "mark":
+        record["mark_bbox"] = "100,55,20,35"  # Contains the dot center, entirely outside the tile.
+    else:
+        record["tiles"][0]["_runtime_dust_mask"] = np.ones((80, 60), np.uint8)
+    result = _evaluate_within_spec_suggestion_detail(detail, _rules(threshold_mm=1))
+    layer = result["dot_evidence"][0]["types"]["black_dot"]
+    if mask_type == "mark":
+        assert layer["no_detect"] == 1 and layer["kept"] == 0
+    else:
+        assert layer["dust"] == 0 and layer["kept"] == 1
+
+
+@pytest.mark.parametrize("method", ["background_diff", "adaptive_mean", "hysteresis", "morph_hat", "auto"])
+def test_panel_black_dot_recovers_sliver_before_minimum_area(tmp_path, method):
+    image = np.full((160, 160, 3), 160, np.uint8)
+    cv2.circle(image, (102, 70), 6, (30, 30, 30), -1)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(40, 30, 60, 80)])
+    rules = _rules(threshold_mm=1, segmentation_method=method)
+    rules["default"]["dot_detection"].update(min_area_px=40, edge_margin_px=8)
+    result = _evaluate_within_spec_suggestion_detail(detail, rules)
+    dot, = result["dot_evidence"][0]["types"]["black_dot"]["dots"]
+    assert dot["image_bbox"][2] > 104 and dot["size_mm"] > 0.2
+
+
+def test_panel_black_dot_grows_source_window_and_keeps_perpendicular_stroke(tmp_path):
+    image = np.full((180, 360, 3), 160, np.uint8)
+    cv2.line(image, (96, 72), (230, 72), (30, 30, 30), 3)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(40, 30, 60, 80)])
+    rules = _rules(threshold_mm=1)
+    rules["default"]["dot_detection"].update(max_area_px=5000, min_aspect_ratio=.45)
+    result = _evaluate_within_spec_suggestion_detail(detail, rules)
+    dot, = result["dot_evidence"][0]["types"]["black_dot"]["dots"]
+    assert dot["image_bbox"][2] >= 230 and dot["size_mm"] > 2.6
+
+
+def test_panel_black_dot_hysteresis_keeps_panel_edge_seeds_for_source_measurement(tmp_path):
+    image = np.full((140, 170, 3), 160, np.uint8)
+    cv2.circle(image, (99, 72), 5, (35, 35, 35), -1)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(40, 30, 60, 80)])
+    rules = _rules(threshold_mm=1, segmentation_method="hysteresis")
+    rules["default"]["dot_detection"].update(edge_margin_px=8, hysteresis_edge_suppress_percent=18)
+    result = _evaluate_within_spec_suggestion_detail(detail, rules)
+    dot, = result["dot_evidence"][0]["types"]["black_dot"]["dots"]
+    assert dot["image_bbox"][2] > 100
+
+
+def test_panel_black_dot_without_calibration_cannot_release(tmp_path):
+    image = np.full((140, 170, 3), 160, np.uint8)
+    cv2.circle(image, (99, 72), 5, (35, 35, 35), -1)
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", image, [(40, 30, 60, 80)])
+    rules = _rules()
+    rules["default"]["dot_detection"]["unit_per_px"] = 0
+    result = _evaluate_within_spec_suggestion_detail(detail, rules)
+    dot, = result["dot_evidence"][0]["types"]["black_dot"]["dots"]
+    assert dot["status"] == "size_calibration_missing" and result["suggestion"] is None
 
 
 @pytest.mark.parametrize("mode", ["background_diff", "hysteresis", "morph_hat", "adaptive_mean", "auto"])

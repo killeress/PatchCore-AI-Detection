@@ -57,6 +57,7 @@ from typing import Callable, Dict, Optional, Tuple, List, Any
 sys.path.insert(0, str(Path(__file__).parent))
 
 from capi_config import BombDefect, CAPIConfig
+from capi_aoi_alignment import AlignedCrop, tile_image_pixel
 from capi_carux_report import resolve_carux_report_dir, uses_carux_report
 from capi_image_orientation import (
     read_detection_image, panel_image_cache, use_capi_aoi_fast_path,
@@ -1185,14 +1186,13 @@ def _format_qjpg_defect_record(
     raw_bounds: Optional[Tuple[int, int, int, int]],
     product_resolution: Optional[Tuple[int, int]],
     panel_polygon: Optional[np.ndarray] = None,
+    alignment: Optional[AlignedCrop] = None,
 ) -> str:
-    product_x, product_y = _image_to_product_coords(
-        image_x,
-        image_y,
-        raw_bounds,
-        product_resolution,
-        panel_polygon,
-    )
+    if alignment is not None:
+        product_x, product_y = alignment.panel.image_to_product((image_x, image_y))
+        product_x, product_y = (int(round(v)) for v in (product_x, product_y))
+    else:
+        product_x, product_y = _image_to_product_coords(image_x, image_y, raw_bounds, product_resolution, panel_polygon)
     return _format_qjpg_product_defect_record(
         defect_code,
         product_x,
@@ -1254,7 +1254,7 @@ def _tile_real_defect_points(tile: TileInfo) -> List[Tuple[int, int]]:
         local_x = max(0, min(tile_w - 1, local_x))
         local_y = max(0, min(tile_h - 1, local_y))
         ranked_points.append(
-            (rank, index, int(tile.x) + local_x, int(tile.y) + local_y)
+            (rank, index, *tile_image_pixel(tile, local_x, local_y))
         )
 
     points = []
@@ -1355,6 +1355,7 @@ def _iter_qjpg_defect_records(
                         raw_bounds,
                         product_resolution,
                         panel_polygon,
+                        getattr(tile, "alignment", None),
                     )
                     for image_x, image_y in real_feature_points
                 )
@@ -1396,6 +1397,7 @@ def _iter_qjpg_defect_records(
                         raw_bounds,
                         product_resolution,
                         panel_polygon,
+                        getattr(tile, "alignment", None),
                     )
                 )
 
@@ -1638,7 +1640,7 @@ def aggregate_judgment(results: List[ImageResult]) -> Tuple[str, str]:
             if tile.anomaly_peak_x >= 0 and tile.anomaly_peak_y >= 0:
                 px, py = tile.anomaly_peak_x, tile.anomaly_peak_y
             else:
-                px, py = tile.x + tile.width // 2, tile.y + tile.height // 2
+                px, py = tile_image_pixel(tile, tile.width // 2, tile.height // 2)
 
             ng_details.append({
                 "image": image_name,
@@ -1763,6 +1765,8 @@ def results_to_db_data(
             "image_name": result.image_path.name,
             "image_width": result.image_size[0],
             "image_height": result.image_size[1],
+            "panel_polygon": (np.asarray(result.panel_polygon).reshape(-1, 2).tolist()
+                              if getattr(result, "panel_polygon", None) is not None else None),
             "otsu_bounds": f"{result.otsu_bounds[0]},{result.otsu_bounds[1]},{result.otsu_bounds[2]},{result.otsu_bounds[3]}",
             "tile_count": result.processed_tile_count,
             "excluded_tiles": result.excluded_tile_count,

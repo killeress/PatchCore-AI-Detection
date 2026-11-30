@@ -254,6 +254,7 @@ class CAPIDatabase:
                     image_width INTEGER DEFAULT 0,
                     image_height INTEGER DEFAULT 0,
                     otsu_bounds TEXT DEFAULT '',
+                    panel_polygon TEXT,
                     tile_count INTEGER DEFAULT 0,
                     excluded_tiles INTEGER DEFAULT 0,
                     anomaly_count INTEGER DEFAULT 0,
@@ -1156,6 +1157,7 @@ class CAPIDatabase:
             add_column_if_not_exists("image_results", "mark_text", "TEXT DEFAULT ''")
             add_column_if_not_exists("image_results", "mark_confidence", "REAL DEFAULT 0.0")
             add_column_if_not_exists("image_results", "mark_bbox", "TEXT DEFAULT ''")
+            add_column_if_not_exists("image_results", "panel_polygon", "TEXT")
             add_column_if_not_exists("image_results", "mark_roi", "TEXT DEFAULT ''")
             add_column_if_not_exists("image_results", "mark_orientation", "TEXT DEFAULT ''")
             add_column_if_not_exists("image_results", "mark_source_image", "TEXT DEFAULT ''")
@@ -1427,8 +1429,8 @@ class CAPIDatabase:
                                 max_score, is_ng, is_dust_only, is_bomb, inference_time_ms,
                                 heatmap_path, scratch_filter_count,
                                 mark_text, mark_confidence, mark_bbox, mark_roi,
-                                mark_orientation, mark_source_image, white_frame_result)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                mark_orientation, mark_source_image, white_frame_result, panel_polygon)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             (record_id,
                              img_data.get("image_path", ""),
                              img_data.get("image_name", ""),
@@ -1451,7 +1453,8 @@ class CAPIDatabase:
                              img_data.get("mark_roi", ""),
                              img_data.get("mark_orientation", ""),
                              img_data.get("mark_source_image", ""),
-                             img_data.get("white_frame_result", ""))
+                             img_data.get("white_frame_result", ""),
+                             json.dumps(img_data["panel_polygon"]) if "panel_polygon" in img_data else None)
                         )
                         image_result_id = img_cursor.lastrowid
 
@@ -1648,8 +1651,8 @@ class CAPIDatabase:
                                 max_score, is_ng, is_dust_only, is_bomb, inference_time_ms,
                                 heatmap_path, scratch_filter_count,
                                 mark_text, mark_confidence, mark_bbox, mark_roi,
-                                mark_orientation, mark_source_image, white_frame_result)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                mark_orientation, mark_source_image, white_frame_result, panel_polygon)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             (record_id,
                              img_data.get("image_path", ""),
                              img_data.get("image_name", ""),
@@ -1672,7 +1675,8 @@ class CAPIDatabase:
                              img_data.get("mark_roi", ""),
                              img_data.get("mark_orientation", ""),
                              img_data.get("mark_source_image", ""),
-                             img_data.get("white_frame_result", ""))
+                             img_data.get("white_frame_result", ""),
+                             json.dumps(img_data["panel_polygon"]) if "panel_polygon" in img_data else None)
                         )
                         image_result_id = img_cursor.lastrowid
 
@@ -2442,6 +2446,13 @@ class CAPIDatabase:
             result["images"] = []
             for img in images:
                 img_dict = dict(img)
+                # SQL NULL predates geometry capture. JSON null means inference had no polygon.
+                stored_polygon = img_dict.pop("panel_polygon", None)
+                if stored_polygon is not None:
+                    try:
+                        img_dict["panel_polygon"] = json.loads(stored_polygon)
+                    except (TypeError, ValueError):
+                        img_dict["panel_polygon"] = None
                 raw_white_frame = img_dict.get("white_frame_result") or ""
                 if raw_white_frame:
                     try:
@@ -7524,6 +7535,7 @@ class CAPIDatabase:
             ("bomb_area_force_detection_enabled", config.bomb_area_force_detection_enabled, "bool", "炸彈區域強制偵測：AOI Report 未給 Client 炸彈座標時補切 tile 偵測"),
             ("aoi_judgment_roi_enabled", config.aoi_judgment_roi_enabled, "bool", "AOI 限定範圍判定：只使用 AOI 產品座標判定範圍內的熱區；範圍外不參與判定。預設關閉。"),
             ("aoi_judgment_radius_px", config.aoi_judgment_radius_px, "int", "AOI 判定半徑：產品座標 X、Y 各 ±此數值（px），預設 25；與炸彈匹配容忍度分開設定。"),
+            ("edge_aoi_min_tilt_deg", config.edge_aoi_min_tilt_deg, "float", "CAPI v2 邊緣 AOI 歪斜校正門檻（度）。玻璃向任一方向傾斜達此值時，沿玻璃邊線切圖。"),
             ("aoi_report_path_replace_from", "yuantu", "string", "報告路徑替換來源字串"),
             ("aoi_report_path_replace_to", "Report", "string", "報告路徑替換目標字串"),
         ]

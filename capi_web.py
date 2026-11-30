@@ -30,6 +30,7 @@ import time
 import urllib.parse
 import mimetypes
 from dataclasses import replace
+from capi_aoi_alignment import TiltedPanel, crop_tile_image, tile_image_pixel, tile_local_points, tile_outline
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
@@ -216,8 +217,7 @@ def _coord_debug_point_payload(
     map_y: int,
     map_width: int,
     map_height: int,
-    tile_x: int,
-    tile_y: int,
+    tile,
     tile_width: int,
     tile_height: int,
 ) -> Dict[str, List[int]]:
@@ -231,7 +231,7 @@ def _coord_debug_point_payload(
     return {
         "map_coord": [int(map_x), int(map_y)],
         "tile_coord": [local_x, local_y],
-        "image_coord": [int(tile_x) + local_x, int(tile_y) + local_y],
+        "image_coord": list(tile_image_pixel(tile, local_x, local_y)),
     }
 
 
@@ -268,8 +268,7 @@ def _coord_debug_region_payload(
             map_y=peak_y,
             map_width=map_width,
             map_height=map_height,
-            tile_x=int(getattr(tile_info, "x", 0)),
-            tile_y=int(getattr(tile_info, "y", 0)),
+            tile=tile_info,
             tile_width=int(getattr(tile_info, "width", map_width)),
             tile_height=int(getattr(tile_info, "height", map_height)),
         )
@@ -336,10 +335,7 @@ def _coord_debug_two_stage_payload(
         serialized.append({
             "rank": index,
             "tile_coord": [local_x, local_y],
-            "image_coord": [
-                int(getattr(tile_info, "x", 0)) + local_x,
-                int(getattr(tile_info, "y", 0)) + local_y,
-            ],
+            "image_coord": list(tile_image_pixel(tile_info, local_x, local_y)),
             "type": str(feature.get("type") or ""),
             "type_zh": "暗點" if feature.get("type") == "dark" else "亮點",
             "area": int(feature.get("area") or 0),
@@ -990,6 +986,8 @@ def _detect_dot_components(
     hysteresis_edge_suppress_percent: float = 0.0,
     include_visuals: bool = True,
     evaluation_mask=None,
+    source_tile_shape=None,
+    edge_panel_mask=None,
 ) -> dict:
     """Detect dot-like dark/bright components and measure their visible size."""
     import cv2
@@ -1055,7 +1053,23 @@ def _detect_dot_components(
         hysteresis_second_max_count = max(0, int(hysteresis_second_max_count or 0))
         hysteresis_edge_suppress_percent = max(0.0, float(hysteresis_edge_suppress_percent or 0.0))
 
-        min_dim = max(1, min(gray.shape[:2]))
+        suppressed = None
+        tile_height, tile_width = gray.shape[:2]
+        if hysteresis_edge_suppress_percent > 0:
+            border_x = int(tile_width * hysteresis_edge_suppress_percent / 100.0)
+            border_y = int(tile_height * hysteresis_edge_suppress_percent / 100.0)
+            suppressed = np.zeros(gray.shape, dtype=bool)
+            if border_x:
+                suppressed[:, :border_x] = suppressed[:, -border_x:] = True
+            if border_y:
+                suppressed[:border_y] = suppressed[-border_y:] = True
+            if edge_panel_mask is not None:
+                # Retain seeds for source remeasurement only in the inspected tile-edge band.
+                band = max(1, edge_margin)
+                for strip in (np.s_[:band, :], np.s_[-band:, :], np.s_[:, :band], np.s_[:, -band:]):
+                    suppressed[strip] &= ~edge_panel_mask[strip]
+
+        min_dim = max(1, min(source_tile_shape or gray.shape[:2]))
         sigma_bg = max(2.0, float(min_dim) / 25.0)
         bg_kernel = max(3, int(math.ceil(sigma_bg * 6.0 + 1.0)))
         if bg_kernel % 2 == 0:
@@ -1108,16 +1122,8 @@ def _detect_dot_components(
             if open_size > 1:
                 open_kernel = np.ones((open_size, open_size), dtype=np.uint8)
                 count_mask = cv2.morphologyEx(count_mask, cv2.MORPH_OPEN, open_kernel)
-            if hysteresis_edge_suppress_percent > 0:
-                h, w = gray.shape[:2]
-                border_x = int(w * hysteresis_edge_suppress_percent / 100.0)
-                border_y = int(h * hysteresis_edge_suppress_percent / 100.0)
-                if border_x > 0:
-                    count_mask[:, :border_x] = 0
-                    count_mask[:, w - border_x:] = 0
-                if border_y > 0:
-                    count_mask[:border_y, :] = 0
-                    count_mask[h - border_y:, :] = 0
+            if suppressed is not None:
+                count_mask[suppressed] = 0
             return _components_intersecting_roi(count_mask, evaluation_mask)
 
         def count_mask_components(mask_to_count):
@@ -1139,18 +1145,19 @@ def _detect_dot_components(
                     continue
                 bbox_max = float(max(w, h))
                 aspect_ratio = float(min(w, h) / bbox_max) if bbox_max > 0 else 0.0
-                if min_aspect_for_count > 0 and aspect_ratio < min_aspect_for_count:
-                    continue
-                if edge_margin_for_count > 0:
-                    if (
-                        x < edge_margin_for_count
-                        or y < edge_margin_for_count
-                        or x + w > gray.shape[1] - edge_margin_for_count
-                        or y + h > gray.shape[0] - edge_margin_for_count
-                    ):
-                        continue
                 component_labels = labels_to_count[y:y + h, x:x + w]
                 component_mask = component_labels == idx
+                near_edge = (x < edge_margin_for_count or y < edge_margin_for_count
+                             or x + w > tile_width - edge_margin_for_count
+                             or y + h > tile_height - edge_margin_for_count)
+                if near_edge:
+                    if edge_panel_mask is None or not np.all(edge_panel_mask[y:y+h, x:x+w][component_mask]):
+                        continue
+                    from capi_within_spec_edges import is_tile_edge_stripe
+                    if is_tile_edge_stripe(component_mask, x, y, (0, 0, tile_width, tile_height), edge_margin_for_count):
+                        continue
+                elif min_aspect_for_count > 0 and aspect_ratio < min_aspect_for_count:
+                    continue
                 component_values = gray[y:y + h, x:x + w][component_mask]
                 if component_values.size:
                     component_polarity = "black" if float(component_values.mean()) < background_gray_for_count else "white"
@@ -1194,16 +1201,8 @@ def _detect_dot_components(
             else:
                 group2_reject_reason = "group2_count_above_max2"
 
-        if hysteresis_edge_suppress_percent > 0:
-            h, w = gray.shape[:2]
-            border_x = int(w * hysteresis_edge_suppress_percent / 100.0)
-            border_y = int(h * hysteresis_edge_suppress_percent / 100.0)
-            if border_x > 0:
-                mask[:, :border_x] = 0
-                mask[:, w - border_x:] = 0
-            if border_y > 0:
-                mask[:border_y, :] = 0
-                mask[h - border_y:, :] = 0
+        if suppressed is not None:
+            mask[suppressed] = 0
     elif segmentation_method == "morph_hat":
         high_threshold = diff_threshold if hysteresis_high_threshold is None else int(hysteresis_high_threshold)
         low_threshold = diff_threshold if hysteresis_low_threshold is None else int(hysteresis_low_threshold)
@@ -1280,7 +1279,7 @@ def _detect_dot_components(
         x, y, w, h, area = [int(v) for v in stats[label]]
         bbox_max = float(max(w, h))
         aspect_ratio = float(min(w, h) / bbox_max) if bbox_max > 0 else 0.0
-        if evaluation_mask is not None and (
+        if evaluation_mask is not None and source_tile_shape is None and (
             x == 0 or y == 0 or x + w == gray.shape[1] or y + h == gray.shape[0]
         ):
             add_rejected(reason="aoi_roi_incomplete_component", label=label,
@@ -1411,33 +1410,7 @@ def _detect_dot_components(
 
     candidates.sort(key=lambda c: (c["is_defect"], c["size_px"]), reverse=True)
     rejected_candidates.sort(key=lambda c: (c["area_px"], c["max_diff"]), reverse=True)
-    for idx, candidate in enumerate(candidates, 1):
-        candidate["id"] = idx
-        if not include_visuals:
-            continue
-        color = (0, 0, 255) if candidate["is_defect"] else (0, 200, 0)
-        x, y, w, h = candidate["x"], candidate["y"], candidate["w"], candidate["h"]
-        cv2.rectangle(overlay, (x, y), (x + w, y + h), color, 1)
-        cv2.circle(
-            overlay,
-            (int(round(candidate["center_x"])), int(round(candidate["center_y"]))),
-            3,
-            color,
-            -1,
-        )
-        label = f"#{idx} {candidate['size_px']:.1f}px"
-        if candidate["size_units"] is not None:
-            label = f"#{idx} {candidate['size_units']:.3g}mm"
-        cv2.putText(
-            overlay,
-            label,
-            (x, max(12, y - 5)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.4,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
+    _number_dot_candidates(candidates, overlay)
 
     result = {
         "gray": gray,
@@ -1480,6 +1453,24 @@ def _detect_dot_components(
             "mask_color": cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR),
         })
     return result
+
+
+def _number_dot_candidates(candidates, overlay):
+    import cv2
+
+    for idx, dot in enumerate(candidates, 1):
+        dot["id"] = idx
+        if overlay is None:
+            continue
+        x, y, w, h = dot["x"], dot["y"], dot["w"], dot["h"]
+        color = (0, 0, 255) if dot["is_defect"] else (0, 200, 0)
+        cv2.rectangle(overlay, (x, y), (x + w, y + h), color, 1)
+        cv2.circle(overlay, (round(dot["center_x"]), round(dot["center_y"])), 3, color, -1)
+        label = f"#{idx} {dot['size_px']:.1f}px"
+        if dot["size_units"] is not None:
+            label = f"#{idx} {dot['size_units']:.3g}mm"
+        cv2.putText(overlay, label, (x, max(12, y - 5)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.4, color, 1, cv2.LINE_AA)
 
 
 def _detect_white_halo_components(
@@ -1723,6 +1714,7 @@ def _detect_dot_components_auto(
     hysteresis_edge_suppress_percent: float = 0.0,
     include_visuals: bool = True,
     evaluation_mask=None,
+    black_edge_source=None,
 ) -> dict:
     """Select the best dot detector for the configured mode."""
     mode = str(segmentation_method or "background_diff").strip().lower()
@@ -1757,28 +1749,72 @@ def _detect_dot_components_auto(
 
     if polarity == "white" and mode == "halo":
         return _detect_white_halo_components(image_bgr, **common)
-    if mode != "auto":
-        return _detect_dot_components(
+    def detect(candidate_mode):
+        tile_options = {}
+        if candidate_mode == "hysteresis" and black_edge_source is not None and polarity == "black":
+            from capi_within_spec_edges import panel_mask_at
+            tile_options["edge_panel_mask"] = panel_mask_at(
+                black_edge_source["contour"], black_edge_source["box"][:2], image_bgr.shape[:2])
+        result = _detect_dot_components(
             image_bgr,
             polarity=polarity,
-            segmentation_method=mode,
+            segmentation_method=candidate_mode,
+            **tile_options,
             **hysteresis_common,
             **common,
         )
+        if black_edge_source is None or polarity != "black":
+            return result
+        from capi_within_spec_edges import measure_black_tile_edges
+
+        def detect_source(patch, scope):
+            processed, _ = _preprocess_dot_image_for_detection(
+                patch, black_edge_source["preprocess_method"], black_edge_source["preprocess_params"])
+            params = dict(common, edge_margin=0, min_aspect_ratio=0 if edge_margin else min_aspect_ratio,
+                          evaluation_mask=scope, include_visuals=False)
+            thresholds = hysteresis_common
+            if candidate_mode == "hysteresis":
+                # Preserve the tile's selected thresholds and background scale. The temporary
+                # window edge is not an inspection boundary.
+                group2 = result["thresholds"]["hysteresis_selected_group"] == 2
+                prefix = "hysteresis_second_" if group2 else "hysteresis_"
+                high = result["thresholds"][prefix + "high_threshold"]
+                low = result["thresholds"][prefix + "low_threshold"]
+                thresholds = dict(hysteresis_common, hysteresis_high_threshold=high, hysteresis_low_threshold=low,
+                                  hysteresis_second_high_threshold=high, hysteresis_second_low_threshold=low,
+                                  hysteresis_edge_extra_threshold=0, hysteresis_second_edge_extra_threshold=0,
+                                  hysteresis_edge_suppress_percent=0)
+            return _detect_dot_components(processed, polarity="black", segmentation_method=candidate_mode,
+                                          source_tile_shape=image_bgr.shape[:2], **thresholds, **params)
+
+        changed = measure_black_tile_edges(
+            result, image=black_edge_source["image"], box=black_edge_source["box"],
+            contour=black_edge_source["contour"], margin=edge_margin, min_area=min_area, max_area=max_area,
+            background_kernel=background_kernel, evaluation_mask=evaluation_mask, detect_source=detect_source)
+        if changed:
+            result["candidates"].sort(key=lambda c: (c["is_defect"], c["size_px"]), reverse=True)
+            overlay = None
+            if include_visuals:
+                import cv2
+                import numpy as np
+
+                overlay = image_bgr.copy() if image_bgr.ndim == 3 else cv2.cvtColor(image_bgr, cv2.COLOR_GRAY2BGR)
+                result["overlay"] = overlay
+                result["mask_color"] = cv2.cvtColor(result["mask"], cv2.COLOR_GRAY2BGR)
+                diff = cv2.normalize(result["diff"], None, 0, 255, cv2.NORM_MINMAX)
+                result["diff_color"] = cv2.applyColorMap(diff.astype(np.uint8), cv2.COLORMAP_JET)
+            _number_dot_candidates(result["candidates"], overlay)
+        return result
+
+    if mode != "auto":
+        return detect(mode)
 
     candidates = []
     base_modes = ["background_diff", "hysteresis", "adaptive_mean"]
     if polarity == "black":
         base_modes.append("morph_hat")
     for candidate_mode in base_modes:
-        detected = _detect_dot_components(
-            image_bgr,
-            polarity=polarity,
-            segmentation_method=candidate_mode,
-            **hysteresis_common,
-            **common,
-        )
-        candidates.append(detected)
+        candidates.append(detect(candidate_mode))
 
     if polarity == "white":
         halo = _detect_white_halo_components(
@@ -2028,8 +2064,32 @@ def _target_tiles_for_within_spec(image: Dict[str, Any]) -> List[Dict[str, Any]]
     ]
 
 
-def _crop_tile(image_bgr, tile: Dict[str, Any]):
+def _saved_tile_quad(tile):
+    import numpy as np
+
+    context = tile.get("decision_context") or {}
+    if isinstance(context, str):
+        context = json.loads(context)
+    alignment = context.get("edge_aoi_alignment")
+    if alignment is None:
+        return None
+    quad = np.asarray(alignment["source_quad"], dtype=np.float32)
+    if quad.shape != (4, 2) or not np.isfinite(quad).all():
+        raise ValueError("Invalid saved edge AOI footprint")
+    return quad
+
+
+def _crop_tile(image_bgr, tile: Dict[str, Any], source_quad=None):
     h, w = image_bgr.shape[:2]
+    if source_quad is not None:
+        import cv2
+
+        # Measure on the original camera raster, keeping its pixel scale and image coordinates.
+        x, y, qw, qh = cv2.boundingRect(source_quad)
+        box = (max(0, x), max(0, y), min(w, x + qw), min(h, y + qh))
+        if box[0] >= box[2] or box[1] >= box[3]:
+            return None, box
+        return image_bgr[box[1]:box[3], box[0]:box[2]].copy(), box
     x1 = max(0, _as_int(tile.get("x"), 0))
     y1 = max(0, _as_int(tile.get("y"), 0))
     x2 = min(w, x1 + max(0, _as_int(tile.get("width"), 0)))
@@ -2046,7 +2106,7 @@ def _dot_rule_limits(rule: Dict[str, Any]) -> Tuple[float, int, int]:
     return threshold_mm, screen_limit, tile_limit
 
 
-def _within_spec_aoi_roi_for_tile(tile, shape, crop_box):
+def _within_spec_aoi_roi_for_tile(tile, shape, crop_box, tile_to_crop=None):
     """Restore the inference-time polygon, including shifted/clipped tile origins."""
     import cv2
     import numpy as np
@@ -2057,17 +2117,26 @@ def _within_spec_aoi_roi_for_tile(tile, shape, crop_box):
     if not isinstance(context, dict):
         raise ValueError("Invalid tile decision context")
     roi = context.get("aoi_judgment_roi") or {}
-    if not roi.get("enabled"):
-        return None, None
-    polygon = np.array(roi.get("tile_polygon"), dtype=np.float64, copy=True)
-    if polygon.shape != (4, 2) or not np.isfinite(polygon).all():
-        raise ValueError("Missing or invalid saved AOI ROI polygon")
     x1, y1, x2, y2 = crop_box
-    # Saved polygon is in source-image pixels relative to the actual tile origin.
-    polygon += [float(tile.get("x", 0)) - x1, float(tile.get("y", 0)) - y1]
-    polygon *= [shape[1] / max(1, x2 - x1), shape[0] / max(1, y2 - y1)]
-    mask = np.zeros(shape, dtype=np.uint8)
-    cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(polygon).astype(np.int32)), 1)
+    scoped = bool(roi.get("enabled"))
+    if not scoped and tile_to_crop is None:
+        return None, None
+    if scoped:
+        polygon = np.array(roi.get("tile_polygon"), dtype=np.float64, copy=True)
+        if polygon.shape != (4, 2) or not np.isfinite(polygon).all():
+            raise ValueError("Missing or invalid saved AOI ROI polygon")
+    if tile_to_crop is not None:
+        native = np.full((tile["height"], tile["width"]), int(not scoped), dtype=np.uint8)
+        if scoped:
+            cv2.fillConvexPoly(native, cv2.convexHull(np.rint(polygon).astype(np.int32)), 1)
+        mask = cv2.warpPerspective(native, tile_to_crop, (shape[1], shape[0]), flags=cv2.INTER_NEAREST)
+        if not scoped:
+            return mask > 0, None
+    else:
+        polygon += [float(tile.get("x", 0)) - x1, float(tile.get("y", 0)) - y1]
+        polygon *= [shape[1] / max(1, x2 - x1), shape[0] / max(1, y2 - y1)]
+        mask = np.zeros(shape, dtype=np.uint8)
+        cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(polygon).astype(np.int32)), 1)
     if not np.any(mask):
         raise ValueError("Saved AOI ROI does not intersect the within-spec crop")
     roi = dict(roi, measurement_policy="whole_intersecting_component")
@@ -2115,6 +2184,9 @@ def _unmeasured_aoi_peaks(detected, peaks, tolerance_px: int = WITHIN_SPEC_AOI_P
     _, labels, stats, _ = cv2.connectedComponentsWithStats(detected["mask"], connectivity=8)
     measured = {(c["x"], c["y"], c["w"], c["h"], c["area_px"]) for c in detected["candidates"]
                 if c.get("size_mm") is not None}
+    for dot in detected["candidates"]:
+        if dot.get("size_mm") is not None:
+            measured.update(tuple(part) for part in dot.get("tile_component_stats", ()))
     radius = max(0, int(tolerance_px))
     height, width = labels.shape
 
@@ -2298,7 +2370,7 @@ def _attach_no_detect_regions_to_within_spec_detail(
     return detail
 
 
-def _runtime_dust_mask_for_tile(tile: Dict[str, Any], shape: Tuple[int, int]) -> Optional[Any]:
+def _runtime_dust_mask_for_tile(tile: Dict[str, Any], shape: Tuple[int, int], tile_to_crop=None) -> Optional[Any]:
     mask = tile.get("_runtime_dust_mask")
     if mask is None:
         return None
@@ -2310,6 +2382,10 @@ def _runtime_dust_mask_for_tile(tile: Dict[str, Any], shape: Tuple[int, int]) ->
     if dust_mask.ndim == 3:
         dust_mask = cv2.cvtColor(dust_mask, cv2.COLOR_BGR2GRAY)
     target_h, target_w = int(shape[0]), int(shape[1])
+    if tile_to_crop is not None:
+        native_size = (tile["width"], tile["height"])
+        native = cv2.resize(dust_mask, native_size, interpolation=cv2.INTER_NEAREST)
+        return cv2.warpPerspective(native, tile_to_crop, (target_w, target_h), flags=cv2.INTER_NEAREST) > 0
     if dust_mask.shape[:2] != (target_h, target_w):
         dust_mask = cv2.resize(dust_mask, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
     return dust_mask > 0
@@ -2468,8 +2544,16 @@ def _candidate_dust_overlap(
             feature_mask = feature_mask[:, :, 0]
         if feature_mask.shape[:2] == dust_mask.shape[:2]:
             feature_patch = feature_mask[y:y2, x:x2] > 0
+            if candidate.get("tile_component_stats"):
+                import cv2
+                _, labels, stats, _ = cv2.connectedComponentsWithStats(feature_patch.astype(np.uint8), connectivity=8)
+                parts = {tuple(s) for s in candidate["tile_component_stats"]}
+                ids = [i for i, (a, b, c, d, e) in enumerate(stats) if i and (x+a, y+b, c, d, e) in parts]
+                feature_patch = np.isin(labels, ids)
             feature_area = int(np.count_nonzero(feature_patch))
             if feature_area > 0:
+                if candidate.get("image_bbox"):
+                    feature_area = candidate["area_px"]
                 overlap_ratio = float(
                     np.count_nonzero(patch & feature_patch) / feature_area
                 )
@@ -2477,6 +2561,9 @@ def _candidate_dust_overlap(
     cx = max(0, min(mask_w - 1, int(round(_as_float(candidate.get("center_x"), x + w / 2.0)))))
     cy = max(0, min(mask_h - 1, int(round(_as_float(candidate.get("center_y"), y + h / 2.0)))))
     center_in_dust = bool(dust_mask[cy, cx])
+    if "source_center_tile_xy" in candidate:
+        cx, cy = map(round, candidate["source_center_tile_xy"])
+        center_in_dust = bool(0 <= cy < mask_h and 0 <= cx < mask_w and dust_mask[cy, cx])
     meets_threshold = overlap_ratio > 0 and overlap_ratio >= threshold_percent / 100
     if not (center_in_dust or meets_threshold):
         return None
@@ -2495,9 +2582,19 @@ def _candidate_dust_overlap(
     return rejected
 
 
-def _candidate_no_detect_overlap(candidate: Dict[str, Any], no_detect_mask) -> Optional[Dict[str, Any]]:
+def _candidate_no_detect_overlap(candidate: Dict[str, Any], no_detect_mask, source_image=None) -> Optional[Dict[str, Any]]:
     import numpy as np
 
+    if source_image is not None and candidate.get("image_bbox"):
+        x1, y1, x2, y2 = candidate["image_bbox"]
+        w, h = x2 - x1, y2 - y1
+        full_mask = _within_spec_no_detect_mask_for_tile(source_image, {}, (h, w), (x1, y1, x2, y2))
+        cx, cy = candidate.get("image_center", ((x1+x2)/2, (y1+y2)/2))
+        full = _candidate_no_detect_overlap(dict(x=0, y=0, w=w, h=h, center_x=cx-x1, center_y=cy-y1), full_mask)
+        if full is None:
+            return None
+        return dict(candidate, reason=full["reason"], no_detect_overlap_ratio=full["no_detect_overlap_ratio"],
+                    center_in_no_detect=full["center_in_no_detect"])
     if no_detect_mask is None:
         return None
     mask_h, mask_w = no_detect_mask.shape[:2]
@@ -2571,8 +2668,8 @@ def _remove_dust_overlap_candidates(
     return detected
 
 
-def _remove_no_detect_overlap_candidates(detected: Dict[str, Any], no_detect_mask) -> Dict[str, Any]:
-    if no_detect_mask is None:
+def _remove_no_detect_overlap_candidates(detected: Dict[str, Any], no_detect_mask, source_image=None) -> Dict[str, Any]:
+    if no_detect_mask is None and (source_image is None or not _within_spec_no_detect_regions_for_image(source_image)):
         return detected
 
     kept = []
@@ -2581,7 +2678,7 @@ def _remove_no_detect_overlap_candidates(detected: Dict[str, Any], no_detect_mas
     original_count = len(detected.get("candidates") or [])
     no_detect_filtered_rejected_count = 0
     for candidate in original_rejected:
-        no_detect_rejected = _candidate_no_detect_overlap(candidate, no_detect_mask)
+        no_detect_rejected = _candidate_no_detect_overlap(candidate, no_detect_mask, source_image)
         if no_detect_rejected:
             no_detect_rejected["source_reason"] = candidate.get("reason", "")
             rejected.append(no_detect_rejected)
@@ -2589,7 +2686,7 @@ def _remove_no_detect_overlap_candidates(detected: Dict[str, Any], no_detect_mas
         else:
             rejected.append(candidate)
     for candidate in detected.get("candidates") or []:
-        no_detect_rejected = _candidate_no_detect_overlap(candidate, no_detect_mask)
+        no_detect_rejected = _candidate_no_detect_overlap(candidate, no_detect_mask, source_image)
         if no_detect_rejected:
             rejected.append(no_detect_rejected)
             detected.setdefault("excluded_measured_dots", []).append(no_detect_rejected)
@@ -2605,6 +2702,15 @@ def _remove_no_detect_overlap_candidates(detected: Dict[str, Any], no_detect_mas
     return detected
 
 
+def _unmeasured_black_dot_reason(dots):
+    reasons = {dot["reason"] for dot in dots}
+    if reasons == {"source_image_incomplete"}:
+        return "黑點已檢出，原圖邊界處尺寸不完整"
+    if reasons == {"size_calibration_missing"}:
+        return "黑點已檢出，缺少有效的 mm/px 校正"
+    return "黑點已檢出，原圖尺寸或校正資料不完整"
+
+
 def _within_spec_dot_layer(detection, candidates, excluded):
     """Keep measured dots from one polarity, including those removed by a mask."""
     dots = []
@@ -2614,12 +2720,19 @@ def _within_spec_dot_layer(detection, candidates, excluded):
             continue
         if not all(key in dot for key in ("x", "y", "w", "h")):
             continue
-        dots.append({"x": dot["x"], "y": dot["y"], "w": dot["w"], "h": dot["h"],
-                     "size_mm": dot.get("size_mm"), "status": status})
+        point = {"x": dot["x"], "y": dot["y"], "w": dot["w"], "h": dot["h"],
+                 "size_mm": dot.get("size_mm"), "status": status}
+        if dot.get("image_bbox"):
+            point.update(image_bbox=dot["image_bbox"], measurement_source="original_image")
+        dots.append(point)
+    incomplete = detection.get("incomplete_black_dots", [])
+    for dot in incomplete:
+        dots.append({k: dot[k] for k in ("x", "y", "w", "h", "image_bbox")} |
+                    {"size_mm": None, "status": dot["reason"]})
     kept = _as_int(detection.get("count"), len(candidates))
     dust = _as_int(detection.get("dust_mask_filtered_count"))
     no_detect = _as_int(detection.get("no_detect_mask_filtered_count"))
-    return {"detected": kept + dust + no_detect, "kept": kept, "dust": dust,
+    return {"detected": kept + dust + no_detect + len(incomplete), "kept": kept, "dust": dust,
             "no_detect": no_detect, "dots": dots}
 
 
@@ -2811,6 +2924,9 @@ def _format_within_spec_panel_summary_parts(detail: Dict[str, Any]) -> List[str]
     missed_by_screen: Dict[str, List[Dict[str, Any]]] = {}
     for item in detail.get("missed_dot_tiles") or []:
         screen = item.get("screen") or "UNKNOWN"
+        if item.get("incomplete_black_dots"):
+            parts.append(f"{screen} tile {item.get('tile_id')} {_unmeasured_black_dot_reason(item['incomplete_black_dots'])} [NG]")
+            continue
         evidence = item.get("aoi_dust_residual") or item.get("aoi_real_regions")
         if evidence:
             parts.append(f"{screen} tile {item.get('tile_id')} {_within_spec_unmeasured_reason(evidence)}")
@@ -3163,10 +3279,13 @@ def _save_within_spec_dot_visuals(
     if no_detect_overlay is not None:
         cv2.imwrite(str(output_dir / files["no_detect_overlay_url"]), no_detect_overlay)
 
+    unmeasured_reason = _within_spec_unmeasured_reason(unmeasured_aoi) if unmeasured_aoi else ""
+    if chosen.get("incomplete_black_dots"):
+        unmeasured_reason = _unmeasured_black_dot_reason(chosen["incomplete_black_dots"])
     return {
         "image_name": image_name,
         "aoi_judgment_roi": aoi_roi,
-        "unmeasured_residual_reason": _within_spec_unmeasured_reason(unmeasured_aoi) if unmeasured_aoi else "",
+        "unmeasured_residual_reason": unmeasured_reason,
         "tile_id": tile_id,
         "dot_type": chosen["dot_type"],
         "dot_label": chosen["label"],
@@ -3222,9 +3341,12 @@ def _evaluate_within_spec_suggestion_detail(
     rotate_180: bool = False,
     deferred_visual_jobs: Optional[List[Dict[str, Any]]] = None,
     station_adapter=None,
+    legacy_panel_boundary=None,
 ) -> Dict[str, Any]:
     """Evaluate within-spec suggestion on NG tiles only and collect traceable steps."""
     import cv2
+    import numpy as np
+    from capi_within_spec_edges import panel_contour
 
     steps: List[Dict[str, Any]] = []
     reuse_visual_detection = (
@@ -3235,6 +3357,8 @@ def _evaluate_within_spec_suggestion_detail(
     def save_visual(**kwargs):
         nonlocal deferred_bytes
         if not reuse_visual_detection:
+            if kwargs["chosen"].get("_detected") is not None:
+                kwargs["detected"] = kwargs["chosen"]["_detected"]
             return _save_within_spec_dot_visuals(**kwargs)
         kwargs["detected"] = kwargs["chosen"]["_detected"]
         kwargs["chosen"] = {k: v for k, v in kwargs["chosen"].items() if k != "_detected"}
@@ -3406,16 +3530,33 @@ def _evaluate_within_spec_suggestion_detail(
             add_step("原圖讀取失敗，略過圖片", image=image.get("image_name") or "", path=str(image_path))
             continue
 
+        polygon = image.get("panel_polygon")
+        if "panel_polygon" not in image and legacy_panel_boundary is not None:
+            try:
+                _, polygon = legacy_panel_boundary(image_bgr, image_path)
+            except (ValueError, AttributeError, TypeError, OSError, RuntimeError, cv2.error) as exc:
+                add_step("舊紀錄無法重建面板輪廓", image=image_path.name, reason=str(exc))
+        contour = panel_contour(polygon)
+        counted_black_anchors = set()
+
         add_step(
             "開始判定圖片",
             image=image.get("image_name") or image_path.name,
             screen=screen_code,
+            panel_polygon=contour.tolist() if contour is not None else None,
+            polygon_source=("inference" if "panel_polygon" in image else "original_image") if contour is not None else None,
             target_tiles=len(target_tiles),
             skipped=skipped,
         )
 
         for tile in target_tiles:
-            tile_crop, crop_box = _crop_tile(image_bgr, tile)
+            try:
+                quad = _saved_tile_quad(tile)
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                result["missed_dot_tiles"].append({"image": image_path.name, "tile_id": tile.get("tile_id"),
+                                                   "reason": str(exc)})
+                continue
+            tile_crop, crop_box = _crop_tile(image_bgr, tile, quad)
             if tile_crop is None:
                 add_step(
                     "略過 tile：座標無效",
@@ -3430,9 +3571,17 @@ def _evaluate_within_spec_suggestion_detail(
                 method=str(dot_cfg.get("preprocess_method") or DOT_PREPROCESS_METHOD),
                 params=preprocess_params,
             )
+            tile_to_crop = None
+            if quad is not None:
+                w, h = tile["width"] - 1, tile["height"] - 1
+                source = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+                x1, y1, x2, y2 = crop_box
+                ph, pw = processed_crop.shape[:2]
+                target = (quad - [x1, y1]) * [pw / (x2 - x1), ph / (y2 - y1)]
+                tile_to_crop = cv2.getPerspectiveTransform(source, target.astype(np.float32))
             try:
                 evaluation_mask, aoi_roi = _within_spec_aoi_roi_for_tile(
-                    tile, processed_crop.shape[:2], crop_box)
+                    tile, processed_crop.shape[:2], crop_box, tile_to_crop)
             except (ValueError, TypeError, AttributeError) as exc:
                 invalid_roi = {"image": image.get("image_name") or image_path.name,
                                "tile_id": tile.get("tile_id"), "reason": str(exc)}
@@ -3443,7 +3592,7 @@ def _evaluate_within_spec_suggestion_detail(
                 add_step("規格內沿用 AOI 範圍；跨框缺陷保留完整尺寸",
                          image=image.get("image_name") or image_path.name,
                          tile_id=tile.get("tile_id"), aoi_judgment_roi=aoi_roi)
-            runtime_dust_mask = _runtime_dust_mask_for_tile(tile, processed_crop.shape[:2])
+            runtime_dust_mask = _runtime_dust_mask_for_tile(tile, processed_crop.shape[:2], tile_to_crop)
             no_detect_mask = _within_spec_no_detect_mask_for_tile(
                 image,
                 tile,
@@ -3482,6 +3631,12 @@ def _evaluate_within_spec_suggestion_detail(
                     )
                     continue
 
+                edge_source = None
+                if polarity == "black" and contour is not None:
+                    edge_source = dict(image=image_bgr, box=crop_box, contour=contour,
+                                       preprocess_method=dot_cfg.get("preprocess_method") or DOT_PREPROCESS_METHOD,
+                                       preprocess_params=preprocess_params)
+                keep_visual = reuse_visual_detection or bool(edge_source and visual_output_dir and visual_url_prefix)
                 detected = _detect_dot_components_auto(
                     processed_crop,
                     polarity=polarity,
@@ -3497,18 +3652,28 @@ def _evaluate_within_spec_suggestion_detail(
                     min_aspect_ratio=max(0.0, _as_float(dot_cfg.get("min_aspect_ratio"), 0.45)),
                     edge_margin=max(0, _as_int(dot_cfg.get("edge_margin_px"), 4)),
                     **_dot_hysteresis_kwargs(dot_cfg),
-                    include_visuals=reuse_visual_detection,
+                    include_visuals=keep_visual,
+                    **({"black_edge_source": edge_source} if edge_source else {}),
                     **({"evaluation_mask": evaluation_mask} if evaluation_mask is not None else {}),
                 )
                 detected = _remove_dust_overlap_candidates(detected, runtime_dust_mask, dust_overlap_percent)
-                detected = _remove_no_detect_overlap_candidates(detected, no_detect_mask)
+                mask_source = image if edge_source else None
+                detected = _remove_no_detect_overlap_candidates(detected, no_detect_mask, mask_source)
+                if detected.get("incomplete_black_dots"):
+                    detected["incomplete_black_dots"] = [
+                        dot for dot in detected["incomplete_black_dots"]
+                        if not _candidate_dust_overlap(dot, runtime_dust_mask, detected["mask"],
+                                                       threshold_percent=dust_overlap_percent)
+                        and not _candidate_no_detect_overlap(dot, no_detect_mask, mask_source)
+                    ]
                 candidates = detected["candidates"]
                 dot_layers[dot_type] = _within_spec_dot_layer(
                     detected, candidates, detected.get("excluded_measured_dots", [])
                 )
                 max_size_mm = max((_as_float(c.get("size_mm"), 0.0) for c in candidates), default=0.0)
                 detections.append({
-                    "_detected": detected if reuse_visual_detection else None,
+                    "_detected": detected if keep_visual else None,
+                    "incomplete_black_dots": detected.get("incomplete_black_dots", []),
                     "dot_type": dot_type,
                     "polarity": polarity,
                     "label": label,
@@ -3652,12 +3817,13 @@ def _evaluate_within_spec_suggestion_detail(
                     filtered_count=tile_candidate_summary["dust_mask_filtered_count"],
                     detection=detection_summary,
                 )
-            if unmeasured_aoi or (chosen["count"] <= 0 and not dust_only):
+            incomplete_black = [dot for d in detections for dot in d["incomplete_black_dots"]]
+            if incomplete_black or unmeasured_aoi or (chosen["count"] <= 0 and not dust_only):
                 no_detect_filtered = sum(
                     _as_int(d.get("no_detect_mask_filtered_count"), 0)
                     for d in detections
                 )
-                if no_detect_filtered > 0 and not unmeasured_aoi:
+                if no_detect_filtered > 0 and not unmeasured_aoi and not incomplete_black:
                     result["skipped_tiles"]["no_detect_mask"] = (
                         result["skipped_tiles"].get("no_detect_mask", 0) + 1
                     )
@@ -3705,6 +3871,10 @@ def _evaluate_within_spec_suggestion_detail(
                 if unmeasured_aoi:
                     missed_tile[evidence_key] = unmeasured_aoi
                     message = _within_spec_unmeasured_reason(unmeasured_aoi)
+                if incomplete_black:
+                    missed_tile["incomplete_black_dots"] = incomplete_black
+                    chosen["incomplete_black_dots"] = incomplete_black
+                    message = _unmeasured_black_dot_reason(incomplete_black) + "，保留 NG"
                 result["missed_dot_tiles"].append(missed_tile)
                 add_step(
                     message,
@@ -3717,27 +3887,28 @@ def _evaluate_within_spec_suggestion_detail(
                     detection=detection_summary,
                     **({evidence_key: unmeasured_aoi} if unmeasured_aoi else {}),
                 )
-                visual = save_visual(
-                    tile_crop=tile_crop,
-                    processed_crop=processed_crop,
-                    chosen=chosen,
-                    dot_cfg=dot_cfg,
-                    runtime_dust_mask=runtime_dust_mask,
-                    no_detect_mask=no_detect_mask,
-                    evaluation_mask=evaluation_mask,
-                    aoi_roi=aoi_roi,
-                    unmeasured_aoi=unmeasured_aoi,
-                    non_dot_residues=tile_non_dot_residues,
-                    output_dir=visual_output_dir,
-                    url_prefix=visual_url_prefix,
-                    image_name=image.get("image_name") or image_path.name,
-                    tile_id=tile.get("tile_id"),
-                    crop_box=crop_box,
-                )
-                if visual:
-                    missed_tile["visual"] = visual
-                    result["visuals"].append(visual)
-                continue
+                if unmeasured_aoi or not chosen["count"]:
+                    visual = save_visual(
+                        tile_crop=tile_crop,
+                        processed_crop=processed_crop,
+                        chosen=chosen,
+                        dot_cfg=dot_cfg,
+                        runtime_dust_mask=runtime_dust_mask,
+                        no_detect_mask=no_detect_mask,
+                        evaluation_mask=evaluation_mask,
+                        aoi_roi=aoi_roi,
+                        unmeasured_aoi=unmeasured_aoi,
+                        non_dot_residues=tile_non_dot_residues,
+                        output_dir=visual_output_dir,
+                        url_prefix=visual_url_prefix,
+                        image_name=image.get("image_name") or image_path.name,
+                        tile_id=tile.get("tile_id"),
+                        crop_box=crop_box,
+                    )
+                    if visual:
+                        missed_tile["visual"] = visual
+                        result["visuals"].append(visual)
+                    continue
 
             result["evaluated_tile_count"] += 1
             tile_evidence["panel_dot_type"] = chosen["dot_type"]
@@ -3759,7 +3930,15 @@ def _evaluate_within_spec_suggestion_detail(
                 "aoi_defect_codes": set(),
                 "tiles": [],
             })
-            state["screen_count"] += chosen["count"]
+            panel_count = chosen["count"]
+            if chosen["dot_type"] == "black_dot" and contour is not None:
+                for dot in chosen["candidates"]:
+                    anchor = tuple(dot["image_anchor"])
+                    if anchor in counted_black_anchors:
+                        panel_count -= 1
+                    counted_black_anchors.add(anchor)
+                tile_evidence["types"]["black_dot"]["panel_count"] = panel_count
+            state["screen_count"] += panel_count
             state["max_tile_count"] = max(state["max_tile_count"], chosen["count"])
             state["max_size_mm"] = max(state["max_size_mm"], chosen["max_size_mm"])
             state["target_tile_count"] += 1
@@ -3873,6 +4052,7 @@ def _evaluate_within_spec_suggestion_detail(
         "fallback_count": sum(item.get("fallback_count", 0) for item in panel_totals),
         "non_dot_residue_count": len(non_dot_residues),
         "missed_dot_tile_count": len(result["missed_dot_tiles"]),
+        "incomplete_black_tile_count": sum(bool(t.get("incomplete_black_dots")) for t in result["missed_dot_tiles"]),
         "skipped_tiles": result["skipped_tiles"],
         "candidate_summary": result["candidate_summary"],
         "dot_detection_lines": _within_spec_dot_summary(
@@ -3888,7 +4068,7 @@ def _evaluate_within_spec_suggestion_detail(
         )
     if result["missed_dot_tiles"]:
         add_step(
-            "點偵測未命中：不建議規格內",
+            "點未完整量測：不建議規格內" if result["panel_summary"]["incomplete_black_tile_count"] else "點偵測未命中：不建議規格內",
             count=len(result["missed_dot_tiles"]),
             tiles=result["missed_dot_tiles"][:12],
         )
@@ -7928,6 +8108,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 visual_output_dir=visual_dir,
                 visual_url_prefix=visual_prefix,
                 rotate_180=self._inference_rotate_180_enabled(),
+                legacy_panel_boundary=self._debug_panel_boundary,
             )
 
             source = "inference" if log.get("source") == "inference" else "review"
@@ -8015,6 +8196,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     self._load_within_spec_rules_for_review(),
                     machine_id=(query.get("mach_id") or [""])[0] or "",
                     rotate_180=self._inference_rotate_180_enabled(),
+                    legacy_panel_boundary=self._debug_panel_boundary,
                 )
 
             elapsed = _time.time() - started
@@ -8063,6 +8245,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 visual_output_dir=visual_dir,
                 visual_url_prefix=visual_prefix,
                 rotate_180=self._inference_rotate_180_enabled(),
+                legacy_panel_boundary=self._debug_panel_boundary,
             )
             elapsed = _time.time() - started
             log = self.db.save_within_spec_review_log(
@@ -9919,9 +10102,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                         tx, ty, tw, th = tile.x, tile.y, tile.width, tile.height
                         oh, ow = omit_full.shape[:2]
                         if tx < ow and ty < oh:
-                            x2_o = min(tx + tw, ow)
-                            y2_o = min(ty + th, oh)
-                            omit_crop = omit_full[ty:y2_o, tx:x2_o].copy()
+                            omit_crop = crop_tile_image(omit_full, tx, ty, tw, th, tile.alignment)
                             tile.omit_crop_image = omit_crop
                             
                             # A. 灰塵偵測
@@ -11012,9 +11193,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         context_check = getattr(
             inferencer, "_check_dust_or_scratch_feature_with_context", None
         )
-        focus_x = int(getattr(tile_info, "aoi_image_x", -1)) - int(
-            getattr(tile_info, "x", 0)
-        )
+        focus_x = tile_local_points(tile_info, (tile_info.aoi_image_x, tile_info.aoi_image_y))[0]
 
         def _detect_dust(extension_override=None):
             if callable(context_check):
@@ -11025,6 +11204,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     int(getattr(tile_info, "width", omit_crop.shape[1])),
                     int(getattr(tile_info, "height", omit_crop.shape[0])),
                     omit_crop,
+                    **({"alignment": tile_info.alignment} if tile_info.alignment is not None else {}),
                     extension_override=extension_override,
                     focus_x=focus_x,
                     product_resolution=product_resolution,
@@ -11126,15 +11306,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 map_height, map_width = np.asarray(
                     anomaly_map_for_dust
                 ).shape[:2]
-                tile_info.anomaly_peak_y = int(getattr(tile_info, "y", 0)) + int(
-                    int(real_peak_yx[0])
-                    * int(getattr(tile_info, "height", map_height))
-                    / max(map_height, 1)
-                )
-                tile_info.anomaly_peak_x = int(getattr(tile_info, "x", 0)) + int(
-                    int(real_peak_yx[1])
-                    * int(getattr(tile_info, "width", map_width))
-                    / max(map_width, 1)
+                tile_info.anomaly_peak_x, tile_info.anomaly_peak_y = tile_image_pixel(
+                    tile_info, real_peak_yx[1] * tile_info.width / map_width,
+                    real_peak_yx[0] * tile_info.height / map_height,
                 )
         elif bool(getattr(config, "dust_two_stage_enabled", False)):
             _precise_is_dust, precise_dust_mask, _precise_ratio, _precise_detail = \
@@ -11172,19 +11346,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     map_height, map_width = np.asarray(
                         anomaly_map_for_dust
                     ).shape[:2]
-                    tile_info.anomaly_peak_y = int(
-                        getattr(tile_info, "y", 0)
-                    ) + int(
-                        int(ts_peak_yx[0])
-                        * int(getattr(tile_info, "height", map_height))
-                        / max(map_height, 1)
-                    )
-                    tile_info.anomaly_peak_x = int(
-                        getattr(tile_info, "x", 0)
-                    ) + int(
-                        int(ts_peak_yx[1])
-                        * int(getattr(tile_info, "width", map_width))
-                        / max(map_width, 1)
+                    tile_info.anomaly_peak_x, tile_info.anomaly_peak_y = tile_image_pixel(
+                        tile_info, ts_peak_yx[1] * tile_info.width / map_width,
+                        ts_peak_yx[0] * tile_info.height / map_height,
                     )
             else:
                 final_is_dust = True
@@ -11284,7 +11448,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         import time as _time
         import cv2
         import numpy as np
-        from capi_inference import TileInfo, score_normalization_diagnostic
+        from capi_inference import TileInfo, sample_aoi_tile, score_normalization_diagnostic
         from capi_preprocess import panel_boundary_config_for_station
 
         # 讀取 POST body
@@ -11524,8 +11688,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     return
 
                 from capi_preprocess import (
-                    classify_tile_zone, detect_panel_geometry, PreprocessConfig,
-                    resolve_inward_polygon_tile,
+                    detect_panel_geometry, PreprocessConfig,
                 )
                 pre_cfg = PreprocessConfig(
                     **panel_boundary_config_for_station(
@@ -11555,78 +11718,28 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                         image, pre_cfg, processed_image=processed_panel_image,
                         source_name=image_path.name,
                     )
-                if polygon is None and hasattr(self.inferencer, "_rect_polygon_from_bounds"):
-                    polygon = self.inferencer._rect_polygon_from_bounds(raw_bounds)
                 panel_polygon = polygon
                 if polygon is not None:
-                    # Use the same polygon-aware product-coordinate mapping as
-                    # formal v2 AOI inference before resolving the ROI.  The
-                    # old debug path only used raw-bounds linear mapping, so a
-                    # contaminated bound could make the diagnostic inspect a
-                    # different tile than production.
                     img_cx, img_cy = self.inferencer._map_aoi_coords(
-                        product_x,
-                        product_y,
-                        raw_bounds,
-                        (product_w, product_h),
-                        panel_polygon=polygon,
+                        product_x, product_y, raw_bounds, (product_w, product_h), panel_polygon=polygon,
                     )
-                    centered_crop_x1 = img_cx - half
-                    centered_crop_y1 = img_cy - half
-                    crop_x1 = max(0, centered_crop_x1)
-                    crop_y1 = max(0, centered_crop_y1)
-                    crop_x2 = crop_x1 + tile_size
-                    crop_y2 = crop_y1 + tile_size
-                    if crop_x2 > img_w:
-                        crop_x2 = img_w
-                        crop_x1 = max(0, crop_x2 - tile_size)
-                    if crop_y2 > img_h:
-                        crop_y2 = img_h
-                        crop_y1 = max(0, crop_y2 - tile_size)
-                    shift_axes = self.inferencer._resolve_aoi_inward_shift_axes(
-                        img_cx, img_cy, raw_bounds, tile_size,
-                    )
-                    crop_x1, crop_y1, _cov, _shifted = resolve_inward_polygon_tile(
-                        anchor_xy=(img_cx, img_cy),
-                        polygon=polygon,
-                        image_shape=(img_h, img_w),
-                        tile_size=tile_size,
-                        initial_origin=(crop_x1, crop_y1),
-                        keep_anchor_inside=True,
-                        shift_axes=shift_axes,
-                    )
-                    crop_x2 = min(img_w, crop_x1 + tile_size)
-                    crop_y2 = min(img_h, crop_y1 + tile_size)
-                    crop_w = crop_x2 - crop_x1
-                    crop_h = crop_y2 - crop_y1
-                    raw_tile_image = image[crop_y1:crop_y2, crop_x1:crop_x2].copy()
-                    tile_image = tile_source_image[crop_y1:crop_y2, crop_x1:crop_x2].copy()
-                    crop_shift_dx = crop_x1 - centered_crop_x1
-                    crop_shift_dy = crop_y1 - centered_crop_y1
-                    tile_info.x = crop_x1
-                    tile_info.y = crop_y1
-                    tile_info.width = crop_w
-                    tile_info.height = crop_h
-                    tile_info.image = tile_image
-                    tile_info.original_image = raw_tile_image
-                    tile_info.aoi_image_x = img_cx
-                    tile_info.aoi_image_y = img_cy
-                    tile_info.aoi_tile_shift_dx = crop_shift_dx
-                    tile_info.aoi_tile_shift_dy = crop_shift_dy
-
-                tile_rect = (crop_x1, crop_y1, crop_x2, crop_y2)
-                zone, _, _, tile_mask = classify_tile_zone(tile_rect, polygon, pre_cfg)
-                if zone == "outside":
-                    zone = "edge"  # debug fallback：邊外座標仍用 edge model 看一下分數
-                if polygon is not None:
-                    d_edge = float(cv2.pointPolygonTest(
-                        np.asarray(polygon, dtype=np.float32),
-                        (float(img_cx), float(img_cy)), True,
-                    ))
-                    if d_edge <= tile_size // 2:
-                        zone = "edge"
-                tile_info.zone = zone
-                tile_info.mask = tile_mask
+                panel = None
+                if not is_skip_file and self._station_adapter().profile == "capi":
+                    panel = TiltedPanel.from_polygon(polygon, image.shape, (product_w, product_h),
+                                                     tile_size, self.inferencer.config.edge_aoi_min_tilt_deg)
+                tile_info = sample_aoi_tile(
+                    image, tile_source_image, pre_cfg, raw_bounds, polygon, (img_cx, img_cy),
+                    (product_x, product_y), panel, source_prefix=img_prefix,
+                )
+                tile_info.score_threshold = debug_threshold
+                img_cx, img_cy = tile_info.aoi_image_x, tile_info.aoi_image_y
+                centered_crop_x1, centered_crop_y1 = img_cx - half, img_cy - half
+                crop_x1, crop_y1 = tile_info.x, tile_info.y
+                crop_w, crop_h = tile_info.width, tile_info.height
+                crop_x2, crop_y2 = crop_x1 + crop_w, crop_y1 + crop_h
+                crop_shift_dx, crop_shift_dy = tile_info.aoi_tile_shift_dx, tile_info.aoi_tile_shift_dy
+                tile_image, raw_tile_image = tile_info.image, tile_info.original_image
+                zone = tile_info.zone
 
                 try:
                     target_inferencer = self.inferencer._get_model_for(
@@ -11760,13 +11873,14 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             
             # 使用半透明遮罩凸顯區域
             overlay_bg = overview_img.copy()
-            cv2.rectangle(overlay_bg, (crop_x1, crop_y1), (crop_x2, crop_y2), (0, 0, 255), -1)
+            footprint = tile_outline(tile_info)
+            cv2.fillConvexPoly(overlay_bg, footprint, (0, 0, 255))
             cv2.addWeighted(overlay_bg, 0.3, overview_img, 0.7, 0, overview_img)
             # 畫 Otsu 範圍 (黃色框)
             ox1, oy1, ox2, oy2 = otsu_bounds
             cv2.rectangle(overview_img, (ox1, oy1), (ox2, oy2), (0, 255, 255), 4)
             # 畫紅框 + 中心點
-            cv2.rectangle(overview_img, (crop_x1, crop_y1), (crop_x2, crop_y2), (0, 0, 255), 6)
+            cv2.polylines(overview_img, [footprint], True, (0, 0, 255), 6)
             cv2.circle(overview_img, (img_cx, img_cy), 10, (0, 255, 0), -1)
 
             # 在前景有效區域 (Otsu bounds 黃框) 左上與右下標上圖片座標
@@ -11802,7 +11916,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 omit_full = self._read_inference_image(omit_path, cv2.IMREAD_UNCHANGED)
                 if omit_full is not None:
                     try:
-                        omit_crop = omit_full[crop_y1:crop_y2, crop_x1:crop_x2].copy()
+                        omit_crop = crop_tile_image(omit_full, crop_x1, crop_y1, crop_w, crop_h, tile_info.alignment)
                         if len(omit_crop.shape) == 2:
                             omit_crop = cv2.cvtColor(omit_crop, cv2.COLOR_GRAY2BGR)
                         elif len(omit_crop.shape) == 3 and omit_crop.shape[2] == 1:
@@ -11858,12 +11972,8 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
 
                     anomaly_array = np.asarray(anomaly_map, dtype=np.float32)
                     map_h, map_w = anomaly_array.shape[:2]
-                    local_aoi_x = min(
-                        max(int(img_cx - crop_x1), 0), max(crop_w - 1, 0)
-                    )
-                    local_aoi_y = min(
-                        max(int(img_cy - crop_y1), 0), max(crop_h - 1, 0)
-                    )
+                    local_aoi_x, local_aoi_y = np.clip(np.rint(tile_local_points(tile_info, (img_cx, img_cy))),
+                                                       0, [crop_w - 1, crop_h - 1]).astype(int).tolist()
                     aoi_map_x = int(round(
                         local_aoi_x * max(map_w - 1, 0) / max(crop_w - 1, 1)
                     ))
@@ -11944,8 +12054,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                             map_y=map_y,
                             map_width=map_w,
                             map_height=map_h,
-                            tile_x=crop_x1,
-                            tile_y=crop_y1,
+                            tile=tile_info,
                             tile_width=crop_w,
                             tile_height=crop_h,
                         ))
@@ -12215,6 +12324,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 **resolution_info,
                 "image_coord": [img_cx, img_cy],
                 "centered_crop_origin": [centered_crop_x1, centered_crop_y1],
+                "edge_aoi_alignment": (tile_info.decision_context or {}).get("edge_aoi_alignment"),
                 "tile_shift": [crop_shift_dx, crop_shift_dy],
                 "crop_region": [crop_x1, crop_y1, crop_x2, crop_y2],
                 "raw_bounds": list(raw_bounds),
@@ -14589,6 +14699,14 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                             f"請改 /models 介面，或直接編輯 model/<bundle>/machine_config.yaml。"
                         )
                     })
+                    return
+
+            if param_name == "edge_aoi_min_tilt_deg":
+                from capi_config import normalize_edge_aoi_min_tilt_deg
+                try:
+                    new_value = normalize_edge_aoi_min_tilt_deg(new_value)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
                     return
 
             success = self.db.update_config_param(

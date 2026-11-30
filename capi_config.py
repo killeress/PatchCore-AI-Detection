@@ -189,6 +189,16 @@ def _default_within_spec_judgment_rules() -> Dict[str, Any]:
     }
 
 
+def normalize_edge_aoi_min_tilt_deg(value) -> float:
+    try:
+        angle = float(value)
+    except (TypeError, ValueError):
+        angle = math.nan
+    if not math.isfinite(angle) or angle < 0:
+        raise ValueError("邊緣 AOI 歪斜校正門檻需為非負的有限角度")
+    return angle
+
+
 @dataclass
 class ExclusionZone:
     """排除區域定義"""
@@ -432,6 +442,7 @@ class CAPIConfig:
     bomb_area_force_detection_enabled: bool = False  # AOI 漏給炸彈座標時，使用 Client 炸彈座標補切 tile 偵測
     aoi_judgment_roi_enabled: bool = False  # 只判定 AOI 產品座標附近的區域
     aoi_judgment_radius_px: int = 25  # 產品座標 X/Y 各 ±radius（非圖片像素）
+    edge_aoi_min_tilt_deg: float = 0.2  # CAPI 邊緣 AOI 開始依實際玻璃四角取樣的角度
     
     # 機種第六碼 → 產品解析度映射表 (寬, 高)
     # 例: {'B': [1366, 768], 'H': [1920, 1080], 'J': [1920, 1200], 'K': [2560, 1440], 'G': [2560, 1600], 'N': [1920, 1280]}
@@ -781,6 +792,7 @@ class CAPIConfig:
             bomb_area_force_detection_enabled=data.get("bomb_area_force_detection_enabled", False),
             aoi_judgment_roi_enabled=data.get("aoi_judgment_roi_enabled", data.get("aoi_bomb_priority_enabled", False)),
             aoi_judgment_radius_px=max(1, int(data.get("aoi_judgment_radius_px", 25))),
+            edge_aoi_min_tilt_deg=normalize_edge_aoi_min_tilt_deg(data.get("edge_aoi_min_tilt_deg", 0.2)),
             model_resolution_map=data.get("model_resolution_map", {
                 'B': [1366, 768], 'H': [1920, 1080], 'J': [1920, 1200],
                 'K': [2560, 1440], 'G': [2560, 1600],
@@ -926,6 +938,7 @@ class CAPIConfig:
             "bomb_area_force_detection_enabled": self.bomb_area_force_detection_enabled,
             "aoi_judgment_roi_enabled": self.aoi_judgment_roi_enabled,
             "aoi_judgment_radius_px": self.aoi_judgment_radius_px,
+            "edge_aoi_min_tilt_deg": self.edge_aoi_min_tilt_deg,
             "model_resolution_map": self.model_resolution_map,
             "grid_tiling_enabled": self.grid_tiling_enabled,
             "aoi_coord_inspection_enabled": self.aoi_coord_inspection_enabled,
@@ -1054,6 +1067,7 @@ class CAPIConfig:
             "bomb_area_force_detection_enabled": self.bomb_area_force_detection_enabled,
             "aoi_judgment_roi_enabled": self.aoi_judgment_roi_enabled,
             "aoi_judgment_radius_px": self.aoi_judgment_radius_px,
+            "edge_aoi_min_tilt_deg": self.edge_aoi_min_tilt_deg,
             "model_resolution_map": self.model_resolution_map,
             "grid_tiling_enabled": self.grid_tiling_enabled,
             "aoi_coord_inspection_enabled": self.aoi_coord_inspection_enabled,
@@ -1275,6 +1289,8 @@ class CAPIConfig:
             self.aoi_judgment_roi_enabled = str(val).lower() == "true" if isinstance(val, str) else bool(val)
         if "aoi_judgment_radius_px" in param_map:
             self.aoi_judgment_radius_px = max(1, int(param_map["aoi_judgment_radius_px"]))
+        if "edge_aoi_min_tilt_deg" in param_map:
+            self.edge_aoi_min_tilt_deg = normalize_edge_aoi_min_tilt_deg(param_map["edge_aoi_min_tilt_deg"])
         if "bright_spot_threshold" in param_map:
             self.bright_spot_threshold = int(param_map["bright_spot_threshold"])
         if "bright_spot_min_area" in param_map:

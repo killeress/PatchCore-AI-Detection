@@ -15,6 +15,7 @@ import numpy as np
 from pathlib import Path
 from capi_edge_cv import clamp_median_kernel, compute_fg_aware_diff
 from capi_tile_diagnostics import edge_ng_evidence
+from capi_aoi_alignment import tile_local_points
 from capi_dust_review import build_aoi_roi_core_mask
 from typing import List, Dict, Optional, Tuple, Any
 import time
@@ -1235,6 +1236,9 @@ class HeatmapManager:
             ax, ay = roi['aoi_product_xy']
             headline = (f"AOI ONLY +/-{roi['radius_product_px']} product px | "
                         f"AOI ({ax}, {ay}) | ROI RESULT: {result}")
+            alignment = (tile_info.decision_context or {}).get("edge_aoi_alignment")
+            if alignment:
+                headline += f" | EDGE ALIGNED {alignment['tilt_deg']:+.2f} deg"
             cv2.putText(banner, headline, (14, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 0), 2)
             detail = (f"ROI score: {score:.4f} | THR: {score_threshold:.4f} | "
                       f"Full tile score: {roi['full_tile_score']:.4f} (reference only) | "
@@ -1447,8 +1451,8 @@ class HeatmapManager:
         if residual_review.get('status') != 'clear' and residual_xy is not None:
             sx = tile_size / max(1, getattr(tile_info, 'width', tile_size))
             sy = tile_size / max(1, getattr(tile_info, 'height', tile_size))
-            rx = int((residual_xy[0] - getattr(tile_info, 'x', 0)) * sx)
-            ry = int((residual_xy[1] - getattr(tile_info, 'y', 0)) * sy)
+            lx, ly = tile_local_points(tile_info, residual_xy)
+            rx, ry = int(lx * sx), int(ly * sy)
             if 0 <= rx < tile_size and 0 <= ry < tile_size:
                 cv2.drawMarker(heatmap_panel, (rx, ry), (0, 0, 255), cv2.MARKER_CROSS, 14, 2)
                 peak_label = 'RAW' if residual_review.get('method') == 'grid_original_roi' else 'ROI-R'
