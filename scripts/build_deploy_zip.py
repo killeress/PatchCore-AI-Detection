@@ -2,6 +2,7 @@
 
 Output:
   deployment/patchcore_ai_release_<version>.zip
+  deployment/patchcore_ai_release_<version>_codeonly.zip when --no-backbone is used
   deployment/patchcore_ai_patch_<version>.zip when --patch-only is used
 
 ZIP layout preserves project-root relative paths so operator just unzips
@@ -29,11 +30,23 @@ VERSION_FILE = PROJECT_ROOT / "VERSION"
 CHANGELOG_FILE = PROJECT_ROOT / "CHANGELOG.md"
 GIT_SAFE_DIR = PROJECT_ROOT.as_posix()
 
-# Stations assemble bounded SQLite evidence locally. The central FastAPI service
-# and its model dependencies have a separate deployment.
+# The station Web process only needs these modules to assemble SQLite evidence.
 STATION_ASSISTANT_FILES = (
     "ai_assistant/__init__.py",
     "ai_assistant/evidence_builder.py",
+)
+
+# Ship the deployable service alongside the Web client in the code-only ZIP.
+CODEONLY_ASSISTANT_FILES = (
+    "ai_assistant/app.py",
+    "ai_assistant/gateway.py",
+    "ai_assistant/prompts.py",
+    "ai_assistant/schemas.py",
+    "ai_assistant/requirements.txt",
+    "ai_assistant/capi-ai-assistant.service",
+    "ai_assistant/install_local_conda.sh",
+    "ai_assistant/update_installed.sh",
+    "ai_assistant/README.md",
 )
 
 CODE_FILES = [
@@ -375,18 +388,20 @@ README_TEXT = """新機種 PatchCore 訓練 Wizard — Production 部署說明
 """
 
 
-CODEONLY_README_NOTE = """\
+CODEONLY_README_TEXT = """CAPI AI code-only 更新包
 
-【本 ZIP 為 code-only 增量包】
-- 此段安裝方式取代上方的一般解壓步驟；請先從 ZIP 換入新版 installer，再執行完整安裝：
+- 將這份 ZIP 放入更新主機的 /aidata/capi_ai/update_repo/staging/，在該主機執行：
     cd /root/Code/CAPI_AD
-    unzip -o /path/to/patchcore_ai_release_<version>_codeonly.zip install_patch.sh
-    chmod +x install_patch.sh
-    sudo ./install_patch.sh /path/to/patchcore_ai_release_<version>_codeonly.zip
+    ./promote_update.sh
+- 其他設備每 5 分鐘檢查新版。出現更新提示後，從 Web 確認套用即可。
+- 單機手動安裝亦可在專案目錄執行 sudo ./install_patch.sh /path/to/patchcore_ai_release_<version>_codeonly.zip。
 - 只手動解壓並重啟主程式，不會更新 /aidata/capi_ai/mark_shadow/current 內的正式 worker
+- 站端 Web 與 AI 解讀服務共用這份 ZIP。舊設備首次透過上述流程升級時，也會同步更新本站已安裝的 /opt/capi-ai-assistant。
+- 首次建置本機服務或更新獨立中央主機，請依 ZIP 內 ai_assistant/README.md 操作。
+- 需要回復版本時，在專案目錄執行安裝記錄列出的 ./rollback_patch.sh 指令。
+- 新增的站端設定可參考 server_config_patch.yaml.example，按需合併至現有 server_config.yaml。
 - 不含 deployment/torch_hub_cache/（之前的部署包已含，production 機應已落地）
 - 不含 templates/imgs/ 與一般 static/ 資源；僅額外包含下方列出的必要靜態程式檔，其餘沿用 production 現有資源
-- 解壓覆蓋既有檔即可，不會動到 backbone cache 目錄
 - 內含 MARK PaddleOCR worker 更新；使用 install_patch.sh 時，若現場已有 MARK worker，會自動備份、套用、重啟並檢查健康狀態
 - 不含 PaddleOCR runtime 與模型，沿用 /aidata/capi_ai/mark_shadow/current 既有安裝
 """
@@ -534,18 +549,32 @@ def _is_codeonly_excluded_file(rel: str) -> bool:
     return rel.startswith(CODEONLY_EXCLUDED_PREFIXES) and rel not in CODEONLY_REQUIRED_STATIC_FILES
 
 
+def _required_code_files(
+    *,
+    codeonly: bool = False,
+    include_local_credentials: bool = False,
+) -> list[str]:
+    if codeonly:
+        files = [rel for rel in CODE_FILES if not _is_codeonly_excluded_file(rel)]
+        files.extend(CODEONLY_ASSISTANT_FILES)
+        if include_local_credentials:
+            files.extend(CODEONLY_LOCAL_FILES)
+        return files
+    return CODE_FILES
+
+
 def _release_files(
     *,
     codeonly: bool = False,
     include_local_credentials: bool = False,
 ) -> list[str]:
-    source_files = [*CODE_FILES]
-    if codeonly and include_local_credentials:
-        source_files.extend(CODEONLY_LOCAL_FILES)
-    files = list(dict.fromkeys([*source_files, *_git_managed_asset_files()]))
+    required = _required_code_files(
+        codeonly=codeonly, include_local_credentials=include_local_credentials
+    )
+    assets = _git_managed_asset_files()
     if codeonly:
-        files = [rel for rel in files if not _is_codeonly_excluded_file(rel)]
-    return files
+        assets = [rel for rel in assets if not _is_codeonly_excluded_file(rel)]
+    return list(dict.fromkeys([*required, *assets]))
 
 
 def _codeonly_excluded_changes(changed_files: list[str]) -> list[str]:
@@ -561,13 +590,9 @@ def _validate_required_code_files(
     codeonly: bool = False,
     include_local_credentials: bool = False,
 ) -> None:
-    required_files = CODE_FILES
-    if codeonly:
-        required_files = [
-            *[rel for rel in required_files if not _is_codeonly_excluded_file(rel)],
-        ]
-        if include_local_credentials:
-            required_files.extend(CODEONLY_LOCAL_FILES)
+    required_files = _required_code_files(
+        codeonly=codeonly, include_local_credentials=include_local_credentials
+    )
     missing = [rel for rel in required_files if not (PROJECT_ROOT / rel).is_file()]
     if missing:
         raise FileNotFoundError(f"required CODE_FILES missing: {', '.join(missing)}")
@@ -860,22 +885,25 @@ def main(argv=None) -> int:
 
         # 5. README + generated manifest/checksums
         print(f"\n[5/5] Adding README.txt, release_manifest.json, checksums.txt...")
-        base_readme = PATCH_README_TEXT if args.patch_only else README_TEXT
+        if args.patch_only:
+            base_readme = PATCH_README_TEXT
+        elif args.no_backbone:
+            base_readme = CODEONLY_README_TEXT
+            base_readme += "\nRequired static assets included:\n" + "".join(
+                f"- {rel}\n" for rel in sorted(CODEONLY_REQUIRED_STATIC_FILES)
+            )
+            if args.include_local_credentials:
+                base_readme += CODEONLY_CREDENTIALS_README_NOTE
+            else:
+                base_readme += CODEONLY_CREDENTIALS_EXCLUDED_README_NOTE
+        else:
+            base_readme = README_TEXT
         readme = (
             f"Release version: {version}\n"
             f"Git commit: {git_commit or 'unknown'}\n"
             f"Built at: {built_at}\n\n"
             + base_readme
         )
-        if args.no_backbone and not args.patch_only:
-            readme = readme + CODEONLY_README_NOTE
-            readme += "\nRequired static assets included:\n" + "".join(
-                f"- {rel}\n" for rel in sorted(CODEONLY_REQUIRED_STATIC_FILES)
-            )
-            if args.include_local_credentials:
-                readme = readme + CODEONLY_CREDENTIALS_README_NOTE
-            else:
-                readme = readme + CODEONLY_CREDENTIALS_EXCLUDED_README_NOTE
         _add_text(zf, "README.txt", readme, entries)
 
         payload_entries = sorted(entries, key=lambda item: item["path"])

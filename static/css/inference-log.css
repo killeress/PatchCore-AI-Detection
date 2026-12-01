@@ -52,8 +52,26 @@
 #explain-thought-text { max-height: 14rem; overflow: auto; overscroll-behavior: contain; padding: 10px 14px; border-radius: 8px; background: var(--il-tint); color: var(--il-text); }
 #explain-result { margin-top: 14px; border-top: 1px solid var(--il-border); padding-top: 14px; }
 #explain-result > strong { display: block; font-size: .9rem; }
-#explain-result .il-conclusion { margin: 6px 0 16px; padding: 10px 14px; border-inline-start: 3px solid var(--il-accent); background: var(--il-tint); border-radius: 0 6px 6px 0; }
+#explain-result .il-conclusion { margin: 6px 0 16px; padding: 10px 14px; border-inline-start: 3px solid var(--il-accent); background: var(--il-tint); border-radius: 0 6px 6px 0; white-space: pre-line; line-height: 1.7; }
 #explain-result ul { padding-inline-start: 1.4rem; margin: 4px 0 14px; font-size: .9rem; }
+.il-rating-form { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--il-border); font-size: .9rem; }
+.il-rating-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.il-rating-form legend { margin-bottom: 6px; padding: 0; font-weight: 600; }
+.il-rating-choices { display: flex; gap: 8px; flex-wrap: wrap; }
+.il-rating-choices button, .il-rating-form button[type="submit"] { min-height: 40px; }
+.il-rating-choices button[aria-pressed="true"] { color: var(--il-accent); background: var(--il-tint); border-color: currentColor; }
+.il-rating-choices button[aria-pressed="false"] .il-rating-check { display: none; }
+.il-rating-form button:hover:enabled { border-color: var(--il-text); }
+.il-rating-form button:disabled { cursor: wait; }
+#explain-feedback-detail { margin-top: 12px; }
+.il-rating-reasons label { display: inline-flex; align-items: center; gap: 4px; margin: 0 12px 8px 0; cursor: pointer; }
+.il .il-rating-reasons input { flex: none; min-width: 0; width: 1em; height: 1em; padding: 0; margin: 0; }
+.il-rating-form textarea {
+    box-sizing: border-box; display: block; width: 100%; max-width: 38rem; margin: 4px 0 8px; padding: 6px 8px;
+    resize: vertical; font: inherit; color: var(--il-text); border: 1px solid var(--il-border); border-radius: 6px; background: var(--il-bg);
+}
+.il-rating-form textarea:focus-visible { outline: 2px solid var(--il-accent); outline-offset: 2px; }
+.il-rating-status:not(:empty) { margin-top: 6px; color: var(--il-muted); }
 #explain-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--il-border); color: var(--il-muted); font-size: .8rem; font-variant-numeric: tabular-nums; }
 #explain-meta strong { color: var(--il-text); }
 #explain-meta .il-trace { margin-inline-start: auto; }

@@ -164,14 +164,13 @@ def test_release_includes_carux_report_module(codeonly):
     assert "capi_carux_report.py" in build_deploy_zip._release_files(codeonly=codeonly)
 
 
-def test_station_releases_ship_only_the_shared_evidence_modules():
+def test_full_and_delta_station_releases_ship_only_the_shared_evidence_modules():
     from scripts import build_deploy_zip as builder
 
     expected = {"ai_assistant/__init__.py", "ai_assistant/evidence_builder.py"}
-    for codeonly in (True, False):
-        builder._validate_required_code_files(codeonly=codeonly)
-        selected = builder._release_files(codeonly=codeonly)
-        assert {path for path in selected if path.startswith("ai_assistant/")} == expected
+    builder._validate_required_code_files()
+    selected = builder._release_files()
+    assert {path for path in selected if path.startswith("ai_assistant/")} == expected
 
     changed = ["capi_local_llm.py", "ai_assistant/app.py", "ai_assistant/requirements.txt",
                "ai_assistant/tests/test_evidence_builder.py"]
@@ -253,6 +252,14 @@ def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(
         assert "scripts/over_review_poc/train_final_model.py" in names
         assert "scratch_classifier.py" in names
         assert "scratch_filter.py" in names
+        assistant_files = {
+            f"ai_assistant/{filename}" for filename in (
+                "__init__.py", "app.py", "evidence_builder.py", "gateway.py", "prompts.py",
+                "schemas.py", "requirements.txt", "capi-ai-assistant.service",
+                "install_local_conda.sh", "update_installed.sh", "README.md",
+            )
+        }
+        assert {name for name in names if name.startswith("ai_assistant/")} == assistant_files
         for bundled_worker_file in (
             "mark_shadow/paddle_shadow_worker.py",
             "mark_shadow/install_worker_hotfix.sh",
@@ -272,10 +279,8 @@ def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(
         }
         assert managed_assets <= names
         assert not any(name.startswith("templates/imgs/") for name in names)
-        assert {name for name in names if name.startswith("static/")} == {
-            "static/js/inference-log.js", "static/css/inference-log.css",
-            "static/js/edge-ng-evidence.js", "static/css/edge-ng-evidence.css",
-        }
+        static_files = {name for name in names if name.startswith("static/")}
+        assert static_files == build_deploy_zip.CODEONLY_REQUIRED_STATIC_FILES
         assert "templates/_inference_log.html" in names
 
         web_source = Path("capi_web.py").read_text(encoding="utf-8")
@@ -287,6 +292,13 @@ def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(
         assert zf.read("VERSION").decode("utf-8").strip() == version
         manifest = json.loads(zf.read("release_manifest.json").decode("utf-8"))
         checksums = zf.read("checksums.txt").decode("utf-8")
+        manifest_hashes = {item["path"]: item["sha256"] for item in manifest["files"]}
+        for path in assistant_files:
+            source = Path(path).read_bytes()
+            digest = hashlib.sha256(source).hexdigest()
+            assert zf.read(path) == source
+            assert manifest_hashes[path] == digest
+            assert f"{digest}  {path}\n" in checksums
         readme = zf.read("README.txt").decode("utf-8")
         for item in manifest["files"]:
             data = zf.read(item["path"])
@@ -325,7 +337,8 @@ def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(
     assert "  start_server.py\n" in checksums
     assert "  capi_web.py\n" in checksums
     assert "  capi_mes_credentials.py\n" not in checksums
-    assert "unzip -o /path/to/patchcore_ai_release_<version>_codeonly.zip install_patch.sh" in readme
+    assert "./promote_update.sh" in readme
+    assert "unzip -o /path/to/patchcore_ai_release_<version>_codeonly.zip install_patch.sh" not in readme
     assert "只手動解壓並重啟主程式，不會更新" in readme
     assert "full/code-only ZIP 內的 server_config_patch.yaml.example" in build_deploy_zip.PATCH_README_TEXT
 
@@ -477,15 +490,21 @@ def test_build_release_zip_ignores_unrelated_dirty_files(tmp_path, monkeypatch):
     assert manifest["source_mode"] == "git_commit"
 
 
-def test_build_release_zip_fails_before_writing_when_required_code_file_is_missing(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("file_list", "missing_file"),
+    [("CODE_FILES", "missing_required_module.py"), ("CODEONLY_ASSISTANT_FILES", "ai_assistant/missing.py")],
+)
+def test_build_release_zip_fails_before_writing_when_required_code_file_is_missing(
+    tmp_path, monkeypatch, file_list, missing_file
+):
     from scripts import build_deploy_zip
 
     output_dir = tmp_path / "missing"
-    monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py", "missing_required_module.py"])
+    monkeypatch.setattr(build_deploy_zip, file_list, [missing_file])
     monkeypatch.setattr(build_deploy_zip, "_git_managed_asset_files", lambda: [])
     monkeypatch.setattr(build_deploy_zip, "_git_changed_files", lambda: [])
 
-    with pytest.raises(FileNotFoundError, match="missing_required_module.py"):
+    with pytest.raises(FileNotFoundError, match=re.escape(missing_file)):
         build_deploy_zip.main([
             "--no-backbone",
             "--version",

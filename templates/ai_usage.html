@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% block title %}AI 解讀呼叫紀錄{% endblock %}
+
+{% block extra_css %}
+<style>
+    .usage-heading, .usage-search, .usage-nav { display: flex; align-items: center; gap: 10px 18px; flex-wrap: wrap; }
+    .usage-heading { justify-content: space-between; margin-bottom: 16px; }
+    .usage-search input, .usage-search select, .usage-search button, .usage-review button { font: inherit; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; }
+    .usage-search input { width: 8em; background: var(--bg); }
+    .usage-search select, .usage-search button, .usage-review button { background: var(--surface); cursor: pointer; }
+    .usage-review dt { margin-top: .5rem; color: var(--text-muted); }
+    .usage-review dd { margin: .1rem 0 .75rem; }
+    .usage-feedback-comment { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .usage-meta { color: var(--text-muted); margin: 8px 0 14px; }
+    .usage-table { overflow-x: auto; }
+    .usage-table th, .usage-table td { white-space: nowrap; }
+    .usage-nav { margin-top: 15px; }
+    .usage-payloads { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 16px; }
+    .usage-payloads .card { min-width: 0; }
+    .usage-payloads pre { margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .87rem; }
+</style>
+{% endblock %}
+
+{% macro mode(row) %}{{ '思考' if row.mode == 'thinking' else '快速' }}{% endmacro %}
+{% macro feedback_label(rating) -%}
+    {{ {'helpful': '有幫助', 'needs_improvement': '需要改善'}.get(rating, '尚無回饋') }}
+{%- endmacro %}
+{% macro status(row) -%}
+    {% if row.http_status is none %}尚無回傳
+    {% elif row.http_status >= 400 %}失敗（HTTP {{ row.http_status }}）
+    {% elif row.service_status == 'cached' %}快取
+    {% elif row.service_status == 'no_evidence' %}無判定資料
+    {% else %}成功{% endif %}
+{%- endmacro %}
+
+{% block content %}
+{% if call %}
+<section class="card">
+    <div class="usage-heading">
+        <h2>AI 解讀呼叫 #{{ call.id }}</h2>
+        <a href="{{ list_url|e }}">返回呼叫紀錄</a>
+    </div>
+    <p class="usage-meta">來源站點 {{ call.station|e }} ｜ {{ call.started_at|e }} ｜ 推論記錄 #{{ call.record_id }} ｜ {{ mode(call) }}解讀 ｜ {{ status(call) }}</p>
+    {% if conclusion %}<p>{{ conclusion|e }}</p>{% endif %}
+</section>
+<div class="usage-payloads">
+    <section class="card"><h3>送出的判定資料</h3><pre>{{ request_text|e }}</pre></section>
+    <section class="card"><h3>回傳結果</h3>
+        {% if response_text %}<pre>{{ response_text|e }}</pre>{% else %}<p class="usage-meta">尚無已保存的回傳結果。</p>{% endif %}
+    </section>
+</div>
+<section class="card usage-review">
+    <h3>使用者回饋</h3>
+    {% if call.feedback_rating %}
+        <p><strong>{{ feedback_label(call.feedback_rating) }}</strong> · <time datetime="{{ call.feedback_at|e }}">{{ call.feedback_at[:19]|e }}</time></p>
+        {% if call.feedback_reasons or call.feedback_comment %}<dl>
+            {% if call.feedback_reasons %}<dt>原因</dt>
+                <dd>{% for reason in call.feedback_reasons %}{{ feedback_reason_labels.get(reason, reason)|e }}{% if not loop.last %}、{% endif %}{% endfor %}</dd>
+            {% endif %}
+            {% if call.feedback_comment %}<dt>備註</dt><dd class="usage-feedback-comment">{{ call.feedback_comment|e }}</dd>{% endif %}
+        </dl>{% endif %}
+        {% if call.feedback_reviewed_at %}
+            <p class="usage-meta">已檢視 · <time>{{ call.feedback_reviewed_at|e }}</time></p>
+        {% else %}
+            <form method="post" action="/ai-usage/review{% if '?' in list_url %}?{{ list_url.split('?', 1)[1]|e }}{% endif %}">
+                <input type="hidden" name="call_id" value="{{ call.id }}">
+                <input type="hidden" name="feedback_at" value="{{ call.feedback_at|e }}">
+                <button type="submit">標記為已檢視</button>
+            </form>
+        {% endif %}
+    {% else %}
+        <p class="usage-meta">尚無回饋</p>
+    {% endif %}
+</section>
+{% else %}
+<section class="card">
+    <div class="usage-heading">
+        <h2>AI 解讀呼叫紀錄</h2>
+        <form method="get" action="/ai-usage" class="usage-search">
+            <label>推論記錄 ID <input name="record_id" inputmode="numeric" pattern="[1-9][0-9]*" value="{{ record_id or '' }}"></label>
+            <label>使用者回饋
+                <select name="rating">
+                    <option value="">全部</option>
+                    {% for value in ['needs_improvement', 'helpful', 'unrated'] %}
+                        <option value="{{ value }}"{% if rating == value %} selected{% endif %}>{{ feedback_label(value) }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <button type="submit">查詢</button>
+            {% if record_id or rating %}<a href="/ai-usage">查看本站全部</a>{% endif %}
+        </form>
+    </div>
+    <p class="usage-meta">{{ '這筆推論記錄' if record_id else '本站' }}共 <strong>{{ counts.total }}</strong> 次呼叫，其中 {{ counts.cached }} 次命中快取，{{ counts.failed }} 次失敗。已回饋 {{ counts.feedback_total }} 筆，其中 {{ counts.feedback_needs_improvement }} 筆需要改善。</p>
+    <div class="usage-table"><table>
+        <thead><tr><th>呼叫時間</th><th>來源站點</th><th>推論記錄 ID</th><th>解讀模式</th><th>狀態</th><th>使用者回饋</th><th>內容與結果</th></tr></thead>
+        <tbody>
+        {% for row in rows %}
+            <tr><td>{{ row.started_at|e }}</td><td>{{ row.station|e }}</td><td>{{ row.record_id }}</td>
+                <td>{{ mode(row) }}</td><td>{{ status(row) }}</td>
+                <td>{{ feedback_label(row.feedback_rating) }}{% if row.feedback_reviewed_at %} · 已檢視{% endif %}</td>
+                <td><a href="{{ detail_prefix|e }}{{ row.id }}">查看呼叫 #{{ row.id }}</a></td></tr>
+        {% else %}
+            <tr><td colspan="7">查無呼叫紀錄。</td></tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+    {% if before or next_url %}<nav class="usage-nav" aria-label="呼叫紀錄分頁">
+        {% if before %}<a href="{{ latest_url|e }}">回到最新紀錄</a>{% endif %}
+        {% if next_url %}<a href="{{ next_url|e }}">較早紀錄 →</a>{% endif %}
+    </nav>{% endif %}
+</section>
+{% endif %}
+{% endblock %}

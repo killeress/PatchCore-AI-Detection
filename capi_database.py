@@ -19,6 +19,7 @@ import logging
 import hashlib
 import hmac
 import math
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Any, Tuple
@@ -366,6 +367,35 @@ class CAPIDatabase:
                 CREATE INDEX IF NOT EXISTS idx_ric_pnl_id ON ric_records(pnl_id);
                 CREATE INDEX IF NOT EXISTS idx_ric_mach_id ON ric_records(mach_id);
                 CREATE INDEX IF NOT EXISTS idx_ric_batch ON ric_records(batch_id);
+
+                -- Keep each explanation snapshot available after inference record cleanup.
+                CREATE TABLE IF NOT EXISTS ai_explanation_calls (
+                    id INTEGER PRIMARY KEY,
+                    started_at TEXT NOT NULL,
+                    station TEXT NOT NULL,
+                    record_id INTEGER NOT NULL,
+                    mode TEXT NOT NULL,
+                    request_json TEXT NOT NULL,
+                    http_status INTEGER,
+                    service_status TEXT,
+                    response_json TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_explanation_calls_record
+                    ON ai_explanation_calls(record_id, id);
+                CREATE INDEX IF NOT EXISTS idx_ai_explanation_calls_status
+                    ON ai_explanation_calls(service_status, http_status);
+
+                CREATE TABLE IF NOT EXISTS ai_explanation_feedback (
+                    call_id INTEGER PRIMARY KEY REFERENCES ai_explanation_calls(id) ON DELETE CASCADE,
+                    token_hash TEXT NOT NULL,
+                    rating TEXT CHECK (rating IN ('helpful', 'needs_improvement')),
+                    reasons_json TEXT NOT NULL DEFAULT '[]',
+                    comment TEXT NOT NULL DEFAULT '',
+                    feedback_at TEXT,
+                    reviewed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_explanation_feedback_rating
+                    ON ai_explanation_feedback(rating, call_id);
 
                 -- 設定參數表 (存放可調整的推論參數)
                 CREATE TABLE IF NOT EXISTS config_params (
@@ -2736,6 +2766,116 @@ class CAPIDatabase:
             return result
         finally:
             conn.close()
+
+    def start_ai_explanation_call(self, station: str, record_id: int, mode: str, request_json: str,
+                                  feedback_token_hash: Optional[str] = None) -> int:
+        started_at = datetime.now().astimezone().isoformat(sep=" ", timespec="seconds")
+        with closing(self._get_conn(timeout=2)) as conn, conn:
+            row = conn.execute(
+                """INSERT INTO ai_explanation_calls (started_at, station, record_id, mode, request_json)
+                   VALUES (?, ?, ?, ?, ?)""", (started_at, station, record_id, mode, request_json),
+            )
+            call_id = row.lastrowid
+            if feedback_token_hash is not None:
+                conn.execute(
+                    "INSERT INTO ai_explanation_feedback (call_id, token_hash) VALUES (?, ?)",
+                    (call_id, feedback_token_hash),
+                )
+            return call_id
+
+    def finish_ai_explanation_call(self, call_id: int, http_status: int, response: dict):
+        with closing(self._get_conn(timeout=2)) as conn, conn:
+            conn.execute(
+                """UPDATE ai_explanation_calls SET http_status = ?, service_status = ?, response_json = ?
+                   WHERE id = ? AND http_status IS NULL""",
+                (http_status, response.get("metrics", {}).get("status"),
+                 json.dumps(response, ensure_ascii=False, separators=(",", ":")), call_id),
+            )
+
+    def save_ai_explanation_feedback(self, call_id: int, token_hash: str, rating: str,
+                                     reasons: list, comment: str) -> bool:
+        reasons_json = json.dumps(sorted(set(reasons)), ensure_ascii=False)
+        with closing(self._get_conn(timeout=2)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                """SELECT f.rating, f.reasons_json, f.comment
+                   FROM ai_explanation_feedback f JOIN ai_explanation_calls c ON c.id = f.call_id
+                   WHERE f.call_id = ? AND f.token_hash = ? AND c.http_status = 200
+                         AND c.response_json IS NOT NULL""",
+                (call_id, token_hash),
+            ).fetchone()
+            if previous is None:
+                return False
+            if tuple(previous) != (rating, reasons_json, comment):
+                updated_at = datetime.now().astimezone().isoformat(sep=" ", timespec="microseconds")
+                conn.execute(
+                    """UPDATE ai_explanation_feedback SET rating = ?, reasons_json = ?, comment = ?,
+                           feedback_at = ?, reviewed_at = NULL WHERE call_id = ?""",
+                    (rating, reasons_json, comment, updated_at, call_id),
+                )
+            return True
+
+    def mark_ai_explanation_feedback_reviewed(self, call_id: int, expected_feedback_at: Optional[str] = None) -> bool:
+        sql = """UPDATE ai_explanation_feedback SET reviewed_at = COALESCE(reviewed_at, ?)
+                 WHERE call_id = ? AND rating IS NOT NULL"""
+        params = [datetime.now().astimezone().isoformat(sep=" ", timespec="seconds"), call_id]
+        if expected_feedback_at is not None:
+            sql += " AND feedback_at = ?"
+            params.append(expected_feedback_at)
+        with closing(self._get_conn(timeout=2)) as conn, conn:
+            return conn.execute(sql, params).rowcount == 1
+
+    def get_ai_explanation_usage(self, record_id: Optional[int] = None, include_feedback: bool = False) -> dict:
+        sql = """SELECT COUNT(*) AS total,
+                        COUNT(CASE WHEN service_status = 'cached' THEN 1 END) AS cached,
+                        COUNT(CASE WHEN http_status >= 400 THEN 1 END) AS failed"""
+        if include_feedback:
+            sql += """, COUNT(f.rating) AS feedback_total,
+                        COUNT(CASE WHEN f.rating = 'needs_improvement' THEN 1 END) AS feedback_needs_improvement"""
+        sql += " FROM ai_explanation_calls c"
+        if include_feedback:
+            sql += " LEFT JOIN ai_explanation_feedback f ON f.call_id = c.id"
+        with closing(self._get_conn()) as conn:
+            if record_id is None:
+                return dict(conn.execute(sql).fetchone())
+            return dict(conn.execute(sql + " WHERE record_id = ?", (record_id,)).fetchone())
+
+    def list_ai_explanation_calls(self, record_id: Optional[int], before: Optional[int], limit: int,
+                                  rating: Optional[str] = None) -> list:
+        filters, params = [], []
+        if record_id is not None:
+            filters.append("record_id = ?")
+            params.append(record_id)
+        if before is not None:
+            filters.append("id < ?")
+            params.append(before)
+        if rating == "unrated":
+            filters.append("f.rating IS NULL")
+        elif rating is not None:
+            filters.append("f.rating = ?")
+            params.append(rating)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        sql = """SELECT c.id, c.started_at, c.station, c.record_id, c.mode, c.http_status, c.service_status,
+                        f.rating AS feedback_rating, f.reviewed_at AS feedback_reviewed_at
+                 FROM ai_explanation_calls c LEFT JOIN ai_explanation_feedback f ON f.call_id = c.id"""
+        with closing(self._get_conn()) as conn:
+            rows = conn.execute(sql + where + " ORDER BY id DESC LIMIT ?", (*params, limit))
+            return [dict(row) for row in rows]
+
+    def get_ai_explanation_call(self, call_id: int) -> Optional[dict]:
+        with closing(self._get_conn()) as conn:
+            row = conn.execute(
+                """SELECT c.*, f.rating AS feedback_rating, f.reasons_json AS feedback_reasons,
+                          f.comment AS feedback_comment, f.feedback_at, f.reviewed_at AS feedback_reviewed_at
+                   FROM ai_explanation_calls c LEFT JOIN ai_explanation_feedback f ON f.call_id = c.id
+                   WHERE c.id = ?""",
+                (call_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            call = dict(row)
+            call["feedback_reasons"] = json.loads(call["feedback_reasons"] or "[]")
+            return call
 
     @staticmethod
     def _ram_capacity_status(conn: sqlite3.Connection, hostname: str) -> Dict[str, Any]:

@@ -124,7 +124,7 @@ def test_record_search_preserves_access_to_saved_results_without_csjbl(tmp_path)
     handler._capi_server_instance = None
     handler.heatmap_base_dir = str(tmp_path)
     responses = []
-    handler._send_response = lambda status, body: responses.append((status, body))
+    handler._send_response = lambda status, body, headers=None: responses.append((status, body))
 
     handler._handle_search({'glass_id': [glass_id]}, '/search')
     assert responses[-1][0] == 200

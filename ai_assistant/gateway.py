@@ -165,7 +165,7 @@ class Gateway:
         client = self._model_client().with_options(timeout=THINKING_DEADLINE_SECONDS, max_retries=0)
         try:
             stream = await client.chat.completions.create(
-                model=self.model, messages=messages_for(evidence), temperature=0.1, max_tokens=4096,
+                model=self.model, messages=messages_for(evidence, detailed=True), temperature=0.1, max_tokens=4096,
                 extra_body={"chat_template_kwargs": {"enable_thinking": True}},
                 stream=True, stream_options={"include_usage": True},
             )
@@ -225,7 +225,7 @@ class Gateway:
                     selection = await self._select(evidence, trace)
                 else:
                     selection = await self._select_thinking(evidence, trace, on_reasoning)
-            result = render_explanation(evidence, selection, trace["trace_id"])
+            result = render_explanation(evidence, selection, trace["trace_id"], detailed=on_reasoning is not None)
         except RateLimitError as exc:
             raise GatewayError(429, "model_busy", "內網模型忙碌中，請稍後重試。") from exc
         except (APITimeoutError, httpx.TimeoutException) as exc:

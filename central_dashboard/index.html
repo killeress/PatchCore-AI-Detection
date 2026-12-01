@@ -44,6 +44,7 @@
         <div class="topbar-actions" aria-label="看板工具列">
             <div class="topbar-action-group">
                 <a class="dashboard-settings-link" href="./ok-s.html">OK-s 排片改善</a>
+                <button type="button" id="ai-usage-open" class="dashboard-settings-link" aria-haspopup="dialog" aria-controls="ai-usage-dialog" hidden>AI 解讀呼叫紀錄</button>
                 <a id="dashboard-help-link" class="dashboard-settings-link" href="/help" target="_blank" rel="noopener">幫助 / SOP</a>
                 <a
                     id="dashboard-settings-link"
@@ -309,6 +310,20 @@
             <td data-label="正式上線日期"><span data-field="production-date"></span><small data-field="production-note"></small></td>
         </tr>
     </template>
+
+    <dialog id="ai-usage-dialog" class="ram-history-dialog" aria-labelledby="ai-usage-title">
+        <div class="ram-history-heading">
+            <div><h2 id="ai-usage-title">AI 解讀呼叫紀錄</h2><p id="ai-usage-count" role="status"></p></div>
+            <form method="dialog"><button class="ram-action">關閉</button></form>
+        </div>
+        <div class="ram-history-table-wrap">
+            <table class="ram-history-table">
+                <thead><tr><th scope="col">廠區／線體</th><th scope="col">來源主機</th><th scope="col">累計呼叫</th><th scope="col">已回饋</th><th scope="col">需要改善</th><th scope="col">呼叫明細</th></tr></thead>
+                <tbody id="ai-usage-rows"></tbody>
+            </table>
+        </div>
+        <button type="button" id="ai-usage-refresh" class="ram-action">重新查詢</button>
+    </dialog>
 
     <dialog id="ram-history-dialog" class="ram-history-dialog" aria-labelledby="ram-history-title">
         <div class="ram-history-heading">

@@ -23,20 +23,21 @@ def test_report_links_original_event_and_qualifies_related_measurement():
         "within_spec.threshold_mm": 0.2, "tile.1.is_dust": False,
         "tile.1.dust_iou": None, "tile.1.score": None,
     }
-    report = render_explanation(facts, selected("tile.1.is_dust"), "trace")
-    assert "最終判定為 NG" in report.conclusion
-    assert "正面一般缺陷" in report.conclusion and "符合規格內" in report.conclusion
-    assert "可含重算" in report.conclusion and "0.38 mm，超過上限 0.2 mm" in report.conclusion
+    report = render_explanation(facts, selected("tile.1.is_dust"), "trace", detailed=True)
+    assert "這片判為 NG" in report.conclusion
+    assert "正面一般缺陷的規格檢查通過" in report.conclusion
+    assert "可能是事後重算" in report.conclusion and "0.38 毫米，超過上限 0.2 毫米" in report.conclusion
+    assert "事後重算" in report.key_points[0]
     assert any("（within_spec.source）= inference" in line for line in report.evidence_chain)
     assert any("（tile.1.is_dust）= false" in line for line in report.evidence_chain)
-    assert len(report.missing_data) == 1
-    assert all(text in report.missing_data[0] for text in ("灰塵遮罩重疊指標", "分數", "未保存"))
+    assert report.missing_data == ["這筆紀錄未保存區塊的異常分數。"]
 
 
 def test_post_review_does_not_replace_original_verdict():
     facts = {"record.final_result": "NG", "within_spec.suggested": True, "within_spec.source": "review"}
     report = render_explanation(facts, selected("within_spec.suggested"), "trace")
-    assert report.conclusion == "此筆 AI 最終判定為 NG。"
+    assert report.conclusion == "這片判為 NG。現有紀錄看不出當時判為 NG 的原因。"
+    assert report.key_points == ["事後複檢顯示，建議按規格放行。"]
     assert any("（within_spec.source）= review" in line for line in report.evidence_chain)
 
 
@@ -53,36 +54,64 @@ def test_sample_citations_include_saved_image_and_tile_identifiers():
 def test_summary_only_records_disclose_limits_and_include_a_saved_value():
     facts = {"record.final_result": "NG", "record.total_images": 7, "tile.1.score": None}
     report = render_explanation(facts, selected("record.final_result"), "trace")
-    assert "不足以確認具體判定原因" in report.conclusion
+    assert "現有紀錄看不出具體原因" in report.conclusion
     assert any("（record.total_images）= 7" in line for line in report.evidence_chain)
 
 
+def test_near_limit_and_equal_limit_remain_distinguishable_on_screen():
+    facts = {"record.final_result": "NG", "log.within_spec_status": "not_within_spec",
+             "within_spec.max_size_mm": 0.30000001, "within_spec.threshold_mm": 0.3,
+             "within_spec.max_tile_count": 0, "within_spec.tile_count_threshold": 0}
+    report = render_explanation(facts, selected("within_spec.max_size_mm"), "trace", detailed=True)
+    assert "0.30000001 毫米，超過上限 0.3 毫米" in report.conclusion
+    assert "0 點，剛好等於上限 0 點" in report.conclusion
+    assert report.key_points[-1].endswith("（上限 0 點，合格）")
+
+
+def test_white_frame_bypass_precedes_later_review_and_incomplete_limits_are_not_compared():
+    facts = {"record.final_result": "NG", "log.white_frame_bypassed_within_spec": True,
+             "within_spec.source": "review", "within_spec.max_size_mm": 0.5,
+             "within_spec.threshold_mm": None, "within_spec.max_tile_count": 2, "within_spec.tile_count_threshold": 1}
+    quick = render_explanation(facts, selected("within_spec.max_size_mm"), "trace")
+    detail = render_explanation(facts, selected("within_spec.max_size_mm"), "trace", detailed=True)
+    assert "白框判為 NG" in quick.conclusion and "2 點" not in quick.conclusion
+    assert "白框判為 NG" in detail.conclusion and "事後複檢顯示，同一區塊最多有 2 點" in detail.conclusion
+    assert quick.key_points == detail.key_points == ["事後複檢顯示，同一區塊最多有 2 點（上限 1 點，超標）"]
+    assert "0.5" not in detail.conclusion
+
+
+def test_saved_error_is_explained_without_internal_codes():
+    report = render_explanation({"record.final_result": "ERR:NO_IMAGES_FOUND"}, selected("record.final_result"), "t")
+    assert report.conclusion == "這片的檢測出錯（ERR）。找不到可檢查的影像。"
+    assert report.key_points == [] and "ERR:NO_IMAGES_FOUND" in report.evidence_chain[0]
+
+
 @pytest.mark.parametrize(("limit", "observation"), [
-    (0.42, "高於已保存的門檻 0.42"),
-    (0.55, "低於已保存的門檻 0.55"),
-    (0.48, "等於已保存的門檻 0.48"),
-    (None, "門檻未保存"),
+    (0.42, "高於判定標準 0.42"),
+    (0.55, "低於判定標準 0.55"),
+    (0.48, "等於判定標準 0.48"),
+    (None, "未保存判定標準"),
 ])
 def test_patchcore_sample_explains_only_stored_comparison(limit, observation):
     facts = {"record.final_result": "NG", "record.ng_images": 1, "image.1.result_id": 28,
              "tile.1.image_index": 1, "tile.1.tile_id": 7, "tile.1.detector": "patchcore",
              "tile.1.is_anomaly": True, "tile.1.score": 0.48, "tile.1.score_threshold": limit}
     report = render_explanation(facts, selected("record.ng_images"), "trace")
-    assert "切片樣本 1" in report.conclusion and "分數為 0.48" in report.conclusion
+    assert "編號 7 的區塊" in report.conclusion and "異常分數 0.48" in report.conclusion
     assert observation in report.conclusion
     for key in ("tile.1.detector", "tile.1.is_anomaly", "tile.1.score", "tile.1.tile_id", "image.1.result_id"):
         assert any(f"（{key}）" in line for line in report.evidence_chain)
     assert any("（tile.1.score_threshold）" in line for line in report.evidence_chain) == (limit is not None)
     facts["tile.1.detector"] = "bright_spot"
-    assert "分數為" not in render_explanation(facts, selected("tile.1.score"), "trace").conclusion
+    assert "異常分數" not in render_explanation(facts, selected("tile.1.score"), "trace").conclusion
 
 
 def test_selected_dust_sample_is_reported_without_generalizing_to_other_tiles():
     facts = {"record.final_result": "NG", "tile.1.is_anomaly": True, "tile.1.detector": "patchcore",
              "tile.2.is_dust": True, "tile.2.tile_id": 13, "tile.2.image_index": 1, "image.1.result_id": 91}
     report = render_explanation(facts, selected("tile.2.is_dust"), "trace")
-    assert "切片樣本 2 記有疑似灰塵／刮痕排除標記" in report.conclusion
-    assert "切片樣本 1" not in report.conclusion
+    assert "編號 13 的區塊被標為疑似灰塵或刮痕" in report.conclusion
+    assert "被標為異常" not in report.conclusion
     assert any("（tile.2.is_dust）= true" in line for line in report.evidence_chain)
     assert any("（image.1.result_id）= 91" in line for line in report.evidence_chain)
 
@@ -142,7 +171,7 @@ def test_cache_bound_freshness_expiration_and_metadata_only_traces(monkeypatch, 
         assert cached["metrics"]["status"] == "cached" and cached["metrics"]["token_usage"] is None
         facts["record.ng_images"] = 2
         updated = client.post("/records/1/explain").json()
-        assert "NG 影像數為 2" in updated["conclusion"] and len(calls) == 2
+        assert "有 2 張影像判為 NG" in updated["conclusion"] and len(calls) == 2
         client.post("/records/2/explain")
         client.post("/records/1/explain")
         assert len(calls) == 4

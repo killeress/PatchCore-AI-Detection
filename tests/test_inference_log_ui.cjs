@@ -33,8 +33,12 @@ test('explanation is requested only on click, remains retryable, and renders mod
             if (calls.length === 3) return new Promise((resolve, reject) => {
                 init.signal.addEventListener('abort', () => reject(init.signal.reason));
             });
-            return {ok: true, json: async () => ({conclusion: literal, evidence_chain: ['score = 0.5'],
-                next_checks: [], missing_data: ['比例未保存'], trace_id: 'request-id-2'})};
+            const legacy = calls.length === 4;
+            return {ok: true, json: async () => ({conclusion: literal,
+                evidence_chain: ['異常標記（tile.2.is_anomaly）= true', '影像資料列 ID（image.1.result_id）= 987'],
+                ...(legacy ? {} : {key_points: ['同一區塊最多有 2 點（上限 1 點，超標）']}),
+                next_checks: [], missing_data: [legacy ? 'tile.2 的參數未保存' : '這筆紀錄未保存區塊的異常分數。'],
+                trace_id: 'request-id-2'})};
         }});
     assert.equal(calls.length, 0);
     const first = button.click();
@@ -47,8 +51,10 @@ test('explanation is requested only on click, remains retryable, and renders mod
     await button.click();
     assert.equal(result.hidden, false);
     assert.equal(result.children[1].textContent, literal);
-    assert.equal(result.children[3].children[0].textContent, 'score = 0.5');
-    assert.equal(result.children[5].children[0].textContent, '比例未保存');
+    assert.equal(result.children[2].textContent, '判定依據');
+    assert.equal(result.children[3].children[0].textContent, '同一區塊最多有 2 點（上限 1 點，超標）');
+    assert.equal(result.children[5].children[0].textContent, '這筆紀錄未保存區塊的異常分數。');
+    assert.doesNotMatch(JSON.stringify(result), /tile\.2|image\.1/);
     assert.match(result.children.at(-1).textContent, /request-id-2/);
     const third = button.click();
     expire();
@@ -57,6 +63,10 @@ test('explanation is requested only on click, remains retryable, and renders mod
     assert.match(status.textContent, /逾時/);
     assert.equal(button.disabled, false);
     assert.deepEqual(calls, [[url, 'POST'], [url, 'POST'], [url, 'POST']]);
+    await button.click();
+    assert.equal(result.hidden, false);
+    assert.equal(result.children[1].textContent, literal);
+    assert.doesNotMatch(JSON.stringify(result), /判定依據|tile\.2|image\.1/);
 });
 
 test('thinking is displayed before the verified result and final token breakdown', async () => {
@@ -84,7 +94,11 @@ test('thinking is displayed before the verified result and final token breakdown
     vm.runInNewContext(fs.readFileSync(require.resolve('../static/js/inference-log.js'), 'utf8'), {
         document, TextDecoder, AbortController, performance: {now: () => now}, window: {CAPIInferenceErrors: {missingModelNotice}},
         setTimeout: (_, delay) => { assert.equal(delay, 140000); return 1; }, clearTimeout() {},
-        fetch: async url => { assert.equal(url, '/api/record/17/explain/stream'); return {ok: true, body}; },
+        fetch: async (url, options) => {
+            assert.equal(url, '/api/record/17/explain/stream');
+            assert.equal(options.headers['X-CAPI-Feedback'], '1');
+            return {ok: true, body};
+        },
     });
     const run = button.click();
     const encode = event => new TextEncoder().encode(JSON.stringify(event) + '\n');
@@ -116,6 +130,81 @@ test('incomplete thinking stream cannot produce a verdict', async () => {
         c.close();
     }});
     await assert.rejects(readExplanationStream({body}, () => {}), /串流中斷/);
+});
+
+test('operators can retry and edit feedback, and a late save stays with its original call', async () => {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const element = () => ({
+        children: [], dataset: {}, attrs: {},
+        addEventListener(event, callback) { this[event] = callback; },
+        setAttribute(name, value) { this.attrs[name] = value; },
+        append(...items) { this.children.push(...items); },
+        replaceChildren() { this.children.length = 0; },
+    });
+    function newForm() {
+        const form = element(), status = element(), controls = {}, editor = {hidden: true};
+        form.elements = {helpful: element(), improve: element(), comment: {value: ''}};
+        form.querySelector = key => ({fieldset: controls, '#explain-feedback-detail': editor, '[role="status"]': status})[key];
+        form.querySelectorAll = () => [{value: 'numeric_spec'}, {value: 'unclear'}];
+        form.reset = () => { form.elements.comment.value = ''; };
+        return form;
+    }
+    const run = element(), result = element(), status = element();
+    run.dataset.url = '/api/record/7/explain';
+    const document = {
+        createElement: element, querySelectorAll: () => [], querySelector: () => null,
+        getElementById: id => ({'explain-record': run, 'explain-result': result, 'explain-status': status,
+            'explain-feedback-template': {content: {firstElementChild: {cloneNode: newForm}}}})[id],
+    };
+    const submissions = [];
+    let callId = 0, respond;
+    vm.runInNewContext(fs.readFileSync(require.resolve('../static/js/inference-log.js'), 'utf8'), {
+        document, AbortController, performance, setTimeout, clearTimeout, window: {CAPIInferenceErrors: {missingModelNotice}},
+        fetch: async (url, options) => {
+            if (url === run.dataset.url) {
+                assert.equal(options.headers['X-CAPI-Feedback'], '1');
+                callId += 1;
+                return {ok: true, json: async () => ({conclusion: 'OK', feedback: {call_id: callId, token: 'token-' + callId}})};
+            }
+            assert.equal(url, '/api/ai-usage/feedback');
+            assert.equal(options.method, 'POST');
+            submissions.push(JSON.parse(options.body));
+            return new Promise(resolve => { respond = ok => resolve({ok, json: async () => ({ok})}); });
+        },
+    });
+    await run.click();
+    const form = result.children.at(-1), message = form.querySelector('[role="status"]');
+    form.elements.improve.click();
+    assert.equal(form.elements.improve.attrs['aria-expanded'], 'true');
+    assert.equal(submissions.length, 0);
+    form.elements.comment.value = ' 規格有誤 ';
+    const submit = () => form.submit({preventDefault() {}});
+    const failed = submit();
+    respond(false);
+    await failed;
+    assert.match(message.textContent, /再送出一次/);
+    const retried = submit();
+    respond(true);
+    await retried;
+    assert.equal(form.elements.improve.attrs['aria-pressed'], 'true');
+    assert.equal(form.elements.improve.attrs['aria-expanded'], 'false');
+    assert.deepEqual(submissions[1], {call_id: 1, token: 'token-1', rating: 'needs_improvement',
+        reasons: ['numeric_spec', 'unclear'], comment: '規格有誤'});
+    const lateSave = form.elements.helpful.click();
+    await run.click();
+    const next = result.children.at(-1);
+    assert.notEqual(next, form);
+    respond(true);
+    await lateSave;
+    assert.equal(next.querySelector('[role="status"]').textContent, undefined);
+    assert.equal(form.elements.helpful.attrs['aria-pressed'], 'true');
+    assert.deepEqual(submissions[2], {call_id: 1, token: 'token-1', rating: 'helpful', reasons: [], comment: ''});
+    const freshSave = next.elements.helpful.click();
+    respond(true);
+    await freshSave;
+    assert.equal(submissions[3].call_id, 2);
+    assert.match(next.querySelector('[role="status"]').textContent, /已收到回饋/);
 });
 
 test('stage NG counts do not become final panel decisions', () => {

@@ -431,6 +431,11 @@ case "$ACTION" in
         ;;
 
     restart)
+        if [[ $TAIL_AFTER_START == 0 && ${CAPI_INSTALLER_HANDLES_ASSISTANT:-0} != 1 &&
+              -f "$SCRIPT_DIR/ai_assistant/update_installed.sh" ]]; then
+            bash "$SCRIPT_DIR/ai_assistant/update_installed.sh" legacy-restart "$PPID"
+        fi
+        unset CAPI_INSTALLER_HANDLES_ASSISTANT
         echo "Stopping existing server (if any)..."
         stop_server
         sleep 1

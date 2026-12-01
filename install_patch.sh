@@ -123,7 +123,7 @@ chmod +x install_patch.sh rollback_patch.sh start_server.sh promote_update.sh se
 
 echo "[4/6] Restarting service..."
 if [ -x "./start_server.sh" ]; then
-    ./start_server.sh restart --no-tail
+    CAPI_INSTALLER_HANDLES_ASSISTANT=1 ./start_server.sh restart --no-tail
 else
     echo "WARNING: start_server.sh not executable; please restart manually."
 fi
@@ -156,6 +156,17 @@ if command -v curl >/dev/null 2>&1; then
     fi
 else
     echo "WARNING: curl not found; skipped health check."
+fi
+
+if unzip -Z1 "$PATCH_ZIP" ai_assistant/update_installed.sh >/dev/null 2>&1; then
+    echo "Applying bundled AI assistant to the installed service..."
+    if ! bash "$APP_ROOT/ai_assistant/update_installed.sh" apply "$BACKUP_DIR"; then
+        echo "ERROR: AI assistant update failed. Rollback: ./rollback_patch.sh \"$BACKUP_DIR\"" >&2
+        if [ "${CAPI_PATCH_AUTO_ROLLBACK:-0}" = "1" ]; then
+            ./rollback_patch.sh "$BACKUP_DIR"
+        fi
+        exit 4
+    fi
 fi
 
 echo "[6/6] Applying bundled MARK shadow worker..."

@@ -1,10 +1,20 @@
 # 單筆推論判定解讀
 
-在 CAPI Web 的 `/record/<id>` 或 `/v3/record/<id>`，於「AI 判定解讀」按「開始解讀」，可查看該筆判定、引用的欄位與數值、建議檢查項目及未保存的資料。記錄頁初次開啟時只讀原有內容。模型服務忙碌或離線時，工程師仍可展開原始推論 Log 查因。
+在 CAPI Web 的 `/record/<id>` 或 `/v3/record/<id>`，於「AI 判定解讀」按「開始解讀」。快速模式先說這片怎麼判、哪項超標。開啟「思考模式」再解讀，可以看到哪個位置被標出、哪些數值在上限內，以及哪一項超標。「判定依據」最多列三項重點，例如同一區塊有幾個點、規格允許幾個點。紀錄不足時，說明會指出能確認到哪裡。需要查修時，可展開原始推論 Log。
+
+## 查閱解讀呼叫紀錄
+
+快速或思考解讀完成後，操作員可在結果下方點「👍 有幫助」，也可點「👎 需要改善」、勾選原因並選填備註後送出。同一個結果畫面可修改已送出的回饋，每次解讀各計一筆。站端 Admin 可依回饋篩選呼叫紀錄，查看內容與時間並標記「已檢視」。操作員修改內容後，該筆會重新列為待檢視。中控看板會顯示各站已回饋及需要改善的筆數。
+
+在各站設定的中央帳號中心開啟 Web 版中控看板，以具 **Admin 權限**的參數設定帳號登入，點「AI 解讀呼叫紀錄」即可查看各站次數與合計。中控代查時，各站會向中央帳號中心確認該次授權。中控與各站 Web 均需更新。
+
+點「查看本站紀錄」後，站端也會驗證 Admin 權限，再顯示當次送出的判定資料與回傳結果。站端 Admin 亦可從「推論記錄 → AI 解讀呼叫紀錄」（`/ai-usage`）進入，或從「AI 判定解讀 → 呼叫紀錄」查看單筆推論的歷次呼叫。
+
+站端 Web 從更新後開始在本站 SQLite 保存快照。每次準備送出的解讀請求計一次，快速解讀、思考模式、快取命中與連線失敗都計入。查閱時會讀取當次送出的結構化證據與站端最後回覆。串流思考文字僅在當次解讀頁顯示。中控跨站讀取統計，離線或舊版站點會標示為無法取得。
 
 ## 三台設備各自使用本機服務
 
-每台更新到支援 AI 解讀的 CAPI Web，並將本版的 `start_server.sh` 和完整 `ai_assistant/` 放在 `CAPI_AD` 目錄下。管理員用 root 進入該目錄，在本站平常使用的 Conda 環境中執行一次。安裝程式會從 `CONDA_PREFIX` 取得 Python 路徑，所以三台可以使用不同的環境名稱。
+每台設備套用同一份 code-only ZIP 後，`CAPI_AD` 目錄就會有同版的 CAPI Web、`start_server.sh` 和 `ai_assistant/`。首次啟用本機服務時，管理員用 root 進入該目錄，在本站已裝好 Sidecar 相依套件的 Conda 環境中執行以下指令。安裝程式會從 `CONDA_PREFIX` 取得 Python 路徑，所以三台可以使用不同的環境名稱。
 
 ```sh
 chmod +x start_server.sh
@@ -12,6 +22,8 @@ bash ai_assistant/install_local_conda.sh
 ```
 
 安裝程式使用目前的 Conda 環境，會啟動監聽 `127.0.0.1:8766` 的 AI 服務、設定開機自動啟動並檢查 `/healthz`。既有 MARK OCR 使用 `127.0.0.1:8765` 的 `/health` 和 `/infer`。先前已將本機 AI 設在 8765 的設備也可執行這支安裝程式，將 AI 移到 8766 並保留模型連線設定。
+
+已安裝本機服務的設備，套用一份 code-only ZIP 就會一起更新 Web 與 `/opt/capi-ai-assistant` 的服務程式。第一台將 ZIP 放進 staging 後執行 `./promote_update.sh`。其餘已設定自動更新的設備每 5 分鐘檢查新版，管理員待本站停止檢測後，在 Web 按「套用更新並重啟」。使用舊版安裝程式的站點也可照常操作。服務檔案有變更且服務正在執行時，更新程式會重啟服務並檢查 `/healthz`，沿用現場的 Python 環境、監聽位址與模型設定。
 
 操作人員在設備空檔照常執行：
 
@@ -21,14 +33,32 @@ bash ai_assistant/install_local_conda.sh
 
 啟動時看到 `AI 解讀服務 : http://127.0.0.1:8766`，表示本站 Web 已選用本機服務。在 Web 開啟一筆已知紀錄，按「開始解讀」，即可驗證模型回覆。管理員若已明確指定 `CAPI_AI_ASSISTANT_URL`，會優先使用該網址。
 
-## 在中央帳號主機安裝一次
+## 在中央帳號主機部署
 
-指向同一個「中央帳號中心位置」的設備共用一套 AI 解讀服務。將本版本完整的 `ai_assistant/` 資料夾複製到中央主機，例如放在 `~/capi-setup/ai_assistant/`。設備用的 code-only 包只含站端讀取程式。下列指令供使用 systemd 的 Linux 中央主機執行，需要可建立 venv 的 Python 3.10 以上版本。開發環境使用 Python 3.12。
-
-**1. 安裝程式與 Python 套件。** 從剛複製的資料夾的上一層執行。若中央主機只能使用廠內套件來源，請使用該來源安裝相依套件。
+指向同一個「中央帳號中心位置」的設備共用一套 AI 解讀服務。中央主機與各站共用同一份 code-only ZIP。如果中央服務與 CAPI Web 在同一台設備，套用 code-only 時會一併更新已安裝的服務。若中央服務在另一台主機，將同一份 ZIP 送到該主機，從 ZIP 取出 `ai_assistant/`。以下範例適用於使用 systemd、具有 Python 3.10 以上版本與 venv 的 Linux 主機。先將 `zip` 設為實際的 ZIP 路徑。
 
 ```sh
-cd ~/capi-setup
+zip='/path/to/patchcore_ai_release_<version>_codeonly.zip'
+setup=$(mktemp -d)
+unzip -q "$zip" 'ai_assistant/*' checksums.txt -d "$setup"
+cd "$setup"
+awk '$2 ~ /^ai_assistant\// {print}' checksums.txt | sha256sum -c -
+```
+
+**更新既有的獨立中央服務。** 校驗成功後，從剛解壓的目錄執行以下指令。腳本先備份 `/opt/capi-ai-assistant` 內的服務程式，再套用同版程式，保留原有的 venv、模型連線設定與 systemd 設定。
+
+```sh
+backup="/var/backups/capi-ai-assistant-$(date +%Y%m%d_%H%M%S)"
+sudo bash ai_assistant/update_installed.sh apply "$backup"
+```
+
+服務檔案有變更時，腳本會印出備份位置。若需還原，將 `backup` 設為上一步傳入的備份目錄，執行 `sudo bash "$backup/ai_assistant_runtime/update_installed.sh" rollback "$backup"`。
+
+### 首次安裝中央服務
+
+**1. 安裝程式與 Python 套件。** 校驗成功後，從上一步的解壓目錄執行。若中央主機只能使用廠內套件來源，請使用該來源安裝相依套件。
+
+```sh
 python3 --version
 sudo install -d -m 0755 /opt/capi-ai-assistant/ai_assistant
 sudo install -m 0644 ai_assistant/*.py ai_assistant/requirements.txt /opt/capi-ai-assistant/ai_assistant/
@@ -63,7 +93,7 @@ systemctl is-active capi-ai-assistant
 
 ## 讓設備使用既有的中心位置
 
-1. 各設備將 CAPI Web 更新至支援中央解讀的版本。code-only 更新會帶入使用 Python 標準函式庫的讀取程式。五個服務套件只裝在中央主機。
+1. 各設備套用同一份 code-only ZIP。連向中央服務的設備使用 Python 標準函式庫讀取本站資料，服務相依套件只需裝在中央主機。
 2. 使用中央服務的設備，在「設定 → 帳號管理 → 中央帳號中心位置」確認中心 IP。Web 沿用已儲存的中心 IP 與 8765 埠，修改中心位置後會在下一次點擊解讀時生效。這個位置也供中央帳號與刮痕等功能共用。本機部署和明確指定的 `CAPI_AI_ASSISTANT_URL` 只會覆寫 AI 解讀的連線位置。
 3. 從設備 Web 主機測試中央服務，再在該設備開啟一筆已知紀錄，按「開始解讀」。健康檢查確認設備到中心的連線，實際解讀也會驗證中心到模型的連線。
 

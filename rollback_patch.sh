@@ -31,6 +31,14 @@ echo "  App root : $APP_ROOT"
 echo "  Backup   : $BACKUP_DIR"
 echo "============================================================"
 
+assistant_recovery_failed=0
+if [ -f "$BACKUP_DIR/ai_assistant_runtime/update_installed.sh" ]; then
+    if ! bash "$BACKUP_DIR/ai_assistant_runtime/update_installed.sh" rollback "$BACKUP_DIR"; then
+        assistant_recovery_failed=1
+        echo "WARNING: AI assistant rollback failed; continuing to restore the CAPI files." >&2
+    fi
+fi
+
 echo "[1/3] Removing files created by the patch..."
 if [ -f "$BACKUP_DIR/created_files.txt" ]; then
     while IFS= read -r entry; do
@@ -64,6 +72,11 @@ else
 fi
 
 mkdir -p "$APP_ROOT/update"
+if [ "$assistant_recovery_failed" = 1 ]; then
+    echo "$(date '+%F %T') restored CAPI; AI assistant rollback failed backup=$BACKUP_DIR" >> "$APP_ROOT/update/update.log"
+    echo "Retry: bash \"$BACKUP_DIR/ai_assistant_runtime/update_installed.sh\" rollback \"$BACKUP_DIR\"" >&2
+    exit 4
+fi
 echo "$(date '+%F %T') rolled back backup=$BACKUP_DIR" >> "$APP_ROOT/update/update.log"
 
 echo "Rollback completed."

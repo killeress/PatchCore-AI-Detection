@@ -4,6 +4,7 @@
     <div class="il-explain-heading">
       <span class="il-explain-mark" aria-hidden="true"></span>
       <h3>AI 判定解讀</h3>
+      {% if can_view_ai_usage %}<a href="/ai-usage?record_id={{ detail.id | int }}">呼叫紀錄</a>{% endif %}
     </div>
     <div class="il-explain-controls">
       <label class="il-thinking-switch">
@@ -21,6 +22,31 @@
     <pre id="explain-thought-text" tabindex="0" aria-label="模型思考過程"></pre>
   </details>
   <div id="explain-result" hidden></div>
+  <template id="explain-feedback-template">
+    <form class="il-rating-form">
+      <fieldset>
+        <legend>這次 AI 解讀對你有幫助嗎？</legend>
+        <div class="il-rating-choices">
+          <button type="button" name="helpful" aria-pressed="false"><span aria-hidden="true">👍</span> 有幫助<span class="il-rating-check" aria-hidden="true"> ✓</span></button>
+          <button type="button" name="improve" aria-pressed="false" aria-expanded="false" aria-controls="explain-feedback-detail"><span aria-hidden="true">👎</span> 需要改善<span class="il-rating-check" aria-hidden="true"> ✓</span></button>
+        </div>
+        <div id="explain-feedback-detail" hidden>
+          <fieldset class="il-rating-reasons">
+            <legend>哪裡需要改善？（可複選）</legend>
+            <label><input type="checkbox" name="reason" value="numeric_spec"> 數值或規格寫錯</label>
+            <label><input type="checkbox" name="reason" value="location_defect"> 位置或缺陷描述錯誤</label>
+            <label><input type="checkbox" name="reason" value="missing_evidence"> 遺漏重要依據</label>
+            <label><input type="checkbox" name="reason" value="unclear"> 說明不易理解</label>
+            <label><input type="checkbox" name="reason" value="other"> 其他</label>
+          </fieldset>
+          <label for="explain-feedback-comment">補充說明（選填，最多 500 字）</label>
+          <textarea id="explain-feedback-comment" name="comment" rows="2" maxlength="500"></textarea>
+          <button type="submit">送出回饋</button>
+        </div>
+      </fieldset>
+      <div class="il-rating-status" role="status"></div>
+    </form>
+  </template>
   <footer id="explain-meta" hidden></footer>
 </section>
 {% if detail.inference_log %}

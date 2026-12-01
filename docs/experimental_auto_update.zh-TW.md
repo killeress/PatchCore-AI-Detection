@@ -11,9 +11,9 @@
 - 管理人員從前端按下「套用更新並重啟」後，才會執行既有 `install_patch.sh`：驗 checksum、備份、解壓、重啟並檢查 `/api/version`。
 - updater 預設會設定 `CAPI_PATCH_AUTO_ROLLBACK=1`；若健康檢查失敗且 `rollback_patch.sh` 可執行，會自動回滾。
 
-## 從舊版切換時的注意事項
+## 從早期自動安裝模式切換為 Web 確認
 
-目前設備上的舊版 `capi_update_agent.py check` 仍會自動安裝及重啟，因此第一次導入本版時，不要直接在檢測期間發布到 `latest.json`。請先暫停 follower 的 cron，或選擇安全時段人工安裝本版；確認本版已啟動後再恢復 cron。從下一個版本開始，cron 才會只暫存更新並等待前端人工確認。
+若設備仍在使用會自動安裝及重啟的早期 `capi_update_agent.py check`，請在停止檢測的時段切換到 Web 確認模式，或先暫停該站的 cron 並人工安裝支援 Web 確認的版本，再恢復 cron。已經會顯示「套用更新並重啟」的站點可直接使用下方流程更新。
 
 ## 更新主機
 
@@ -73,6 +73,8 @@ cd /root/Code/CAPI_AD
 這支腳本會建立 cron，每 5 分鐘檢查一次 `latest.json`。`--run-now` 只會立刻檢查、下載並暫存新版，不會自動重啟。
 
 之後每次新版只要重複第一台的 `promote_update.sh`，第二、三台會由 cron 自動拉取。待更新版本會顯示在前端；請先停止機台檢測，再由 admin 登入並按下「套用更新並重啟」。
+
+同一份 code-only ZIP 包含 Web 與 `ai_assistant/`。已部署本機 AI 解讀服務的站點會在套用時同步更新該服務，包括仍使用舊版 `install_patch.sh` 的站點。若各站共用另一台獨立中央主機上的服務，可將同一份 ZIP 交給中央主機管理員，依 [AI 解讀部署說明](../ai_assistant/README.md#在中央帳號主機部署) 更新。
 
 產生 patch ZIP：
 

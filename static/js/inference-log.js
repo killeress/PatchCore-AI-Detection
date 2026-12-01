@@ -141,6 +141,70 @@
         footer.hidden = false;
     }
 
+    function appendFeedback(result, feedback) {
+        if (!Number.isSafeInteger(feedback?.call_id) || feedback.call_id < 1 || !feedback.token) return;
+        const template = document.getElementById('explain-feedback-template');
+        if (!template) return;
+        const form = template.content.firstElementChild.cloneNode(true);
+        const controls = form.querySelector('fieldset');
+        const helpful = form.elements.helpful;
+        const improve = form.elements.improve;
+        const editor = form.querySelector('#explain-feedback-detail');
+        const status = form.querySelector('[role="status"]');
+
+        function showEditor(open) {
+            editor.hidden = !open;
+            improve.setAttribute('aria-expanded', String(open));
+        }
+
+        async function save(rating) {
+            if (controls.disabled) return;
+            const needsDetails = rating === 'needs_improvement';
+            const reasons = needsDetails ? Array.from(form.querySelectorAll('[name="reason"]:checked'), input => input.value) : [];
+            const comment = needsDetails ? form.elements.comment.value.trim() : '';
+            controls.disabled = true;
+            status.textContent = '正在送出回饋…';
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 15000);
+            try {
+                const response = await fetch('/api/ai-usage/feedback', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'}, signal: controller.signal,
+                    body: JSON.stringify({call_id: feedback.call_id, token: feedback.token, rating, reasons, comment}),
+                });
+                const reply = await response.json();
+                if (!response.ok) {
+                    if (typeof reply?.error !== 'string') throw new Error();
+                    status.textContent = reply.error;
+                    return;
+                }
+                if (reply?.ok !== true) throw new Error();
+                helpful.setAttribute('aria-pressed', String(!needsDetails));
+                improve.setAttribute('aria-pressed', String(needsDetails));
+                if (!needsDetails) form.reset();
+                showEditor(false);
+                status.textContent = '已收到回饋，可點選按鈕修改。';
+            } catch {
+                status.textContent = '無法確認回饋是否已儲存，請再送出一次。';
+                return;
+            } finally {
+                clearTimeout(timeout);
+                controls.disabled = false;
+            }
+            if (needsDetails && form.isConnected && document.activeElement === document.body) improve.focus();
+        }
+
+        helpful.addEventListener('click', () => save('helpful'));
+        improve.addEventListener('click', () => {
+            showEditor(editor.hidden);
+            status.textContent = '';
+        });
+        form.addEventListener('submit', event => {
+            event.preventDefault();
+            if (!editor.hidden) return save('needs_improvement');
+        });
+        result.append(form);
+    }
+
     const explainButton = document.getElementById('explain-record');
     if (explainButton) explainButton.addEventListener('click', async () => {
         if (explainButton.disabled) return;
@@ -165,12 +229,12 @@
         result.hidden = true;
         result.replaceChildren();
         status.dataset.state = 'loading';
-        status.textContent = '正在讀取判定證據並產生解讀…';
+        status.textContent = '正在整理這片的檢查結果…';
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), thinking ? 140000 : 30000);
         try {
             const url = explainButton.dataset.url + (thinking ? '/stream' : '');
-            const response = await fetch(url, {method: 'POST', signal: controller.signal});
+            const response = await fetch(url, {method: 'POST', headers: {'X-CAPI-Feedback': '1'}, signal: controller.signal});
             if (thinking && response.ok) {
                 data = await readExplanationStream(response, text => {
                     if (!thoughtNode) {
@@ -194,13 +258,17 @@
                 thoughts.open = false;
             }
             result.append(node('strong', '判定說明'), node('p', data.conclusion, 'il-conclusion'));
-            for (const [key, label] of [['evidence_chain', '判定依據'], ['next_checks', '建議查核'], ['missing_data', '未保存的資料']]) {
-                if (!data[key].length) continue;
+            const sections = [['key_points', '判定依據'], ['next_checks', '建議檢查']];
+            // Older services return lists of internal field names for missing data.
+            if (Array.isArray(data.key_points)) sections.push(['missing_data', '缺少的資料']);
+            for (const [key, label] of sections) {
+                if (!data[key]?.length) continue;
                 const list = node('ul');
                 data[key].forEach(text => list.append(node('li', text)));
                 result.append(node('strong', label), list);
             }
             if (!footer) result.append(node('small', `追蹤編號 ${data.trace_id}`));
+            appendFeedback(result, data.feedback);
             result.hidden = false;
             status.dataset.state = 'done';
             status.textContent = '解讀完成';

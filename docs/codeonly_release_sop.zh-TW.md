@@ -4,7 +4,7 @@
 
 ## 適用範圍
 
-Code-only ZIP 包含後端 Python、HTML template、啟動／更新腳本、版本資訊、manifest 與 checksum。它不包含：
+Code-only ZIP 包含 CAPI Web 與 `ai_assistant/` 的同版程式。AI 解讀的服務模組、相依套件清單、systemd 範本及安裝／更新腳本都隨這份 ZIP 交付。ZIP 也包含後端 Python、HTML template、啟動／更新腳本、版本資訊、manifest 與 checksum。下列內容沿用現場部署：
 
 - `deployment/torch_hub_cache/` backbone cache
 - `static/` 與 `templates/imgs/` 靜態資源（必要程式檔例外，見下方）
@@ -82,14 +82,18 @@ python -c "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); m=json.loads
 
 ## 交付與安裝
 
-不要解壓後再重新壓縮，也不要手動修改 ZIP 內容。將原始 ZIP 放到更新主機的 staging 目錄後，在第一台設備執行：
+將一份原始 code-only ZIP 放到第一台設備的 `/aidata/capi_ai/update_repo/staging/`，等該台停止檢測後執行：
 
 ```bash
 cd /root/Code/CAPI_AD
-./promote_update.sh /aidata/capi_ai/update_repo/staging/patchcore_ai_release_<version>_codeonly.zip
+./promote_update.sh
 ```
 
-`promote_update.sh` 會安裝、健康檢查、發布 `latest.json`，再供其他設備拉取。完整更新流程請參考 [實驗版 pull 模式自動更新流程](./experimental_auto_update.zh-TW.md)。
+腳本會選取 staging 中版本號最高的 code-only ZIP，在第一台套用並通過健康檢查後發布 `latest.json`。其餘已設定自動更新的設備每 5 分鐘檢查新版，下載並驗證同一份 ZIP。看到 Web 的待更新提示後，待本站停止檢測，由管理員按「套用更新並重啟」。已有舊版 `install_patch.sh` 的設備也能直接循此流程升級。
+
+已安裝 AI 解讀服務的主機，套用 ZIP 時會一併備份並更新 `/opt/capi-ai-assistant` 中有異動的服務檔案。如果服務正在執行，檔案更新後會重啟服務並檢查 `/healthz`，沿用既有模型設定與 Python 環境。使用遠端中央服務的設備只需更新 CAPI Web 所在目錄。若中央服務在另一台主機，請將同一份 ZIP 送到該主機，依 [AI 解讀部署說明](../ai_assistant/README.md#在中央帳號主機部署) 更新。
+
+各站經由 Web 套用更新的操作請參考 [實驗版 pull 模式自動更新流程](./experimental_auto_update.zh-TW.md)。
 
 ## 常見失敗
 

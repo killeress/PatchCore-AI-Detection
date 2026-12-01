@@ -70,6 +70,7 @@
         }
         initializeModeTabs();
         initializeRamHistory();
+        initializeAiUsage();
 
         const activeLines = config.lines.filter((line) => line.enabled !== false);
         if (activeLines.length === 0) {
@@ -1690,6 +1691,147 @@
         button.disabled = !supported || state.status === "offline" || state.status === "checking";
         button.title = state.status === "offline" ? "設備離線，暫時無法讀取歷史" :
             supported ? "查看 RAM 容量變動及確認紀錄" : "請更新線體程式以支援 RAM 變動紀錄";
+    }
+
+    function initializeAiUsage() {
+        const opener = document.getElementById("ai-usage-open");
+        if (!opener) return;
+        opener.hidden = true;
+        if (window.location.protocol === "file:") return;
+        const dialog = document.getElementById("ai-usage-dialog");
+        const rows = document.getElementById("ai-usage-rows");
+        const message = document.getElementById("ai-usage-count");
+        let pending = null;
+        let accessCheck = 0;
+
+        function clearUsage() {
+            pending?.abort();
+            pending = null;
+            rows.replaceChildren();
+            message.textContent = "";
+        }
+
+        function hideUsage() {
+            accessCheck++;
+            opener.hidden = true;
+            clearUsage();
+            if (dialog.open) dialog.close();
+        }
+
+        async function checkAccess() {
+            const current = ++accessCheck;
+            let allowed = false;
+            try {
+                const response = await fetch("/api/settings/me", {credentials: "same-origin", cache: "no-store"});
+                allowed = response.ok && (await response.json()).user?.can_manage_accounts === true;
+            } catch {
+                // The public dashboard remains usable when the settings session is unavailable.
+            }
+            if (current !== accessCheck) return;
+            if (allowed) opener.hidden = false;
+            else hideUsage();
+        }
+
+        async function refresh() {
+            if (opener.hidden) return;
+            pending?.abort();
+            const batch = new AbortController();
+            pending = batch;
+            rows.replaceChildren();
+            const sites = new Map();
+            for (const line of config.lines.filter(line => line.enabled !== false)) {
+                const base = deriveBaseUrl(line.apiUrl);
+                const url = /^https?:\/\//i.test(base) ? base : "";
+                const key = url || line.id;
+                if (!sites.has(key)) sites.set(key, {url, lineId: line.id, lines: []});
+                sites.get(key).lines.push([line.factory, line.line || line.id].filter(Boolean).join(" / "));
+            }
+            if (!sites.size) {
+                message.textContent = "尚未設定啟用中的站點。";
+                return;
+            }
+
+            let total = 0;
+            let reported = 0;
+            message.textContent = "正在查詢各站呼叫次數…";
+            const timeout = window.setTimeout(() => batch.abort(), config.requestTimeoutSeconds * 1000);
+            try {
+                await Promise.all(Array.from(sites.values(), async site => {
+                    const row = rows.insertRow();
+                    row.insertCell().textContent = site.lines.join("、");
+                    const hostname = row.insertCell();
+                    const count = row.insertCell();
+                    const feedback = row.insertCell();
+                    const needsImprovement = row.insertCell();
+                    const detail = row.insertCell();
+                    hostname.textContent = "—";
+                    feedback.textContent = "—";
+                    needsImprovement.textContent = "—";
+                    if (!site.url) {
+                        count.textContent = "站點網址無效";
+                        return;
+                    }
+                    const link = document.createElement("a");
+                    link.href = site.url + "ai-usage";
+                    link.target = "_blank";
+                    link.rel = "noopener";
+                    link.textContent = "查看本站紀錄";
+                    detail.appendChild(link);
+                    count.textContent = "查詢中…";
+                    try {
+                        const local = new URL(site.url).origin === window.location.origin;
+                        const path = local ? "/api/ai-usage/summary"
+                            : "/api/central-dashboard/ai-usage?lineId=" + encodeURIComponent(site.lineId);
+                        const response = await fetch(path, {
+                            credentials: "same-origin", cache: "no-store", signal: batch.signal
+                        });
+                        if (response.status === 401 || response.status === 403) {
+                            if (pending === batch) {
+                                hideUsage();
+                                if (response.status === 401) window.location.href = "/settings/login?next=%2Fcentral_dashboard%2F";
+                            }
+                            return;
+                        }
+                        if (!response.ok) throw new Error();
+                        const data = await response.json();
+                        if (!Number.isSafeInteger(data.total) || data.total < 0) throw new Error();
+                        hostname.textContent = data.hostname || "—";
+                        count.textContent = String(data.total);
+                        const {feedback_total, feedback_needs_improvement} = data;
+                        if (Number.isSafeInteger(feedback_total) && feedback_total >= 0 &&
+                            Number.isSafeInteger(feedback_needs_improvement) && feedback_needs_improvement >= 0 &&
+                            feedback_needs_improvement <= feedback_total && feedback_total <= data.total) {
+                            feedback.textContent = String(feedback_total);
+                            needsImprovement.textContent = String(feedback_needs_improvement);
+                        }
+                        total += data.total;
+                        reported += 1;
+                    } catch {
+                        count.textContent = "無法取得";
+                        count.title = "請確認站點連線、Web 版本與中央帳號中心設定";
+                    }
+                }));
+                if (pending === batch) {
+                    message.textContent = reported
+                        ? `已回報 ${reported} / ${sites.size} 站，共 ${total} 次呼叫。`
+                        : `尚未取得 ${sites.size} 個站點的呼叫次數。`;
+                }
+            } finally {
+                clearTimeout(timeout);
+            }
+        }
+
+        opener.addEventListener("click", () => {
+            if (opener.hidden) return;
+            dialog.showModal();
+            return refresh();
+        });
+        document.getElementById("ai-usage-refresh").addEventListener("click", refresh);
+        dialog.addEventListener("close", clearUsage);
+        window.addEventListener("pagehide", hideUsage);
+        window.addEventListener("pageshow", event => { if (event.persisted) checkAccess(); });
+        window.addEventListener("focus", checkAccess);
+        return checkAccess();
     }
 
     function initializeRamHistory() {

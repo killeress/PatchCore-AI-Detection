@@ -42,7 +42,7 @@ def test_station_scope_and_evidence_digest(monkeypatch, caplog):
                     facts = {"record.final_result": "NG", "record.ng_images": count}
                     response = await client.post(URL, json={"evidence": facts}, headers=FORGED_HEADERS)
                 assert response.status_code == 200 and len(model_calls) == expected_calls
-                assert f"NG 影像數為 {count}" in response.json()["conclusion"]
+                assert f"有 {count} 張影像判為 NG" in response.json()["conclusion"]
     with caplog.at_level(logging.INFO, logger=gateway.trace_logger.name):
         asyncio.run(run())
     traces = [json.loads(record.message) for record in caplog.records if record.name == gateway.trace_logger.name]

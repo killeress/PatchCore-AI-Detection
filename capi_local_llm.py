@@ -56,7 +56,7 @@ def _sidecar_connection(load_center, timeout=EXPLAIN_TIMEOUT):
     return client(str(address), port, timeout=timeout)
 
 
-def explain_record(record_id: str, db_path, load_center, *, on_event=None) -> tuple[dict, int]:
+def explain_record(record_id: str, db_path, load_center, *, on_event=None, on_request=None) -> tuple[dict, int]:
     """Assemble local read-only evidence and send it to this station's configured center."""
     from ai_assistant.evidence_builder import RecordNotFound, build_evidence
 
@@ -81,6 +81,8 @@ def explain_record(record_id: str, db_path, load_center, *, on_event=None) -> tu
         with closing(connection):
             path = f"/v1/records/{record_id}/explain" + ("/stream" if on_event else "")
             accept = "application/x-ndjson" if on_event else "application/json"
+            if on_request is not None:
+                on_request(body)
             connection.request("POST", path, body=body, headers={"Accept": accept, "Content-Type": "application/json"})
             with connection.getresponse() as response:
                 if on_event and response.status == 200:
@@ -132,6 +134,8 @@ def _explanation_result(data, status):
             error["trace_id"] = trace_id
         return error, status
     list_keys = ("evidence_chain", "next_checks", "missing_data")
+    if isinstance(data, dict) and "key_points" in data:
+        list_keys += ("key_points",)
     if (not valid_trace or not isinstance(data.get("conclusion"), str) or not data["conclusion"].strip()
             or not all(isinstance(data.get(key), list) and all(isinstance(s, str) for s in data[key])
                        for key in list_keys)):

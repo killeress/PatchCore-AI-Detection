@@ -31,7 +31,7 @@ import urllib.parse
 import mimetypes
 from dataclasses import replace
 from capi_aoi_alignment import TiltedPanel, crop_tile_image, tile_image_pixel, tile_local_points, tile_outline
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -99,6 +99,17 @@ CENTRAL_ACCOUNT_LOCATION_DESCRIPTION = (
 CENTRAL_ACCOUNT_AUTH_HEADER = "X-CAPI-Central-Auth"
 CENTRAL_ACCOUNT_AUTH_PATH = "/api/settings/central-auth"
 CENTRAL_ACCOUNT_AUTH_TIMEOUT_SECONDS = 3.0
+CENTRAL_ACCOUNT_HTTP_PORT = 80
+AI_USAGE_TICKET_HEADER = "X-CAPI-AI-Usage-Ticket"
+AI_USAGE_VERIFY_PATH = "/api/central-dashboard/ai-usage/verify"
+AI_USAGE_STATION_PATH = "/api/ai-usage/summary"
+AI_FEEDBACK_REASON_LABELS = {
+    "numeric_spec": "數值或規格寫錯",
+    "location_defect": "位置或缺陷描述錯誤",
+    "missing_evidence": "遺漏重要依據",
+    "unclear": "說明不易理解",
+    "other": "其他",
+}
 CENTRAL_UPDATE_AUTH_HEADER = "X-CAPI-Central-Update"
 CENTRAL_UPDATE_USER_HEADER = "X-CAPI-Central-User"
 CENTRAL_UPDATE_APPLY_PATH = "/api/update/apply-central"
@@ -4176,6 +4187,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
     _settings_session_ttl_seconds = 12 * 60 * 60
     _settings_sessions: Dict[str, Dict[str, Any]] = {}
     _settings_session_lock: threading.Lock = threading.Lock()
+    # A ticket is valid only during one admin's in-flight read from one station.
+    _ai_usage_tickets: Dict[str, str] = {}
+    _ai_usage_ticket_lock = threading.Lock()
     _update_state_file = Path(__file__).resolve().parent / "update" / "auto_update_state.json"
     _update_apply_lock: threading.Lock = threading.Lock()
     _mes_comparison_lock: threading.Lock = threading.Lock()
@@ -4577,6 +4591,15 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 self._handle_logs_page(query, path)
             elif path == "/api/logs":
                 self._handle_api_logs(query)
+            elif path == "/ai-usage":
+                if self._require_settings_user(admin=True, next_path=self.path):
+                    self._handle_ai_usage_page(query, path)
+            elif path == AI_USAGE_STATION_PATH:
+                if self._require_settings_user(api=True, admin=True):
+                    self._handle_ai_usage_summary()
+            elif path == "/api/central-dashboard/ai-usage":
+                if self._require_settings_user(api=True, admin=True):
+                    self._handle_dashboard_ai_usage(query)
             elif path == "/release-notes":
                 self._handle_release_notes_page(path)
             elif path == "/help":
@@ -4689,7 +4712,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             elif path == "/api/settings/me":
                 user = self._require_settings_user(api=True)
                 if user:
-                    self._send_json({"user": user})
+                    self._send_json({"user": user}, headers={"Cache-Control": "no-store"})
             elif path == "/api/settings/users":
                 if self._require_settings_user(api=True, admin=True):
                     self._handle_api_settings_users()
@@ -4920,6 +4943,15 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 self._handle_api_settings_login()
             elif path == CENTRAL_ACCOUNT_AUTH_PATH:
                 self._handle_api_settings_central_auth()
+            elif path == AI_USAGE_VERIFY_PATH:
+                self._handle_ai_usage_ticket_verification()
+            elif path == AI_USAGE_STATION_PATH:
+                self._handle_delegated_ai_usage()
+            elif path == "/api/ai-usage/feedback":
+                self._handle_ai_feedback()
+            elif path == "/ai-usage/review":
+                if self._require_settings_user(admin=True, next_path="/ai-usage"):
+                    self._handle_ai_feedback_review(urllib.parse.parse_qs(parsed.query))
             elif path == "/api/settings/logout":
                 self._handle_api_settings_logout()
             elif path == "/api/central-dashboard/config":
@@ -5186,7 +5218,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         self.wfile.write(body.encode("utf-8"))
 
     def _settings_cookie_token(self) -> str:
-        raw_cookie = self.headers.get("Cookie", "") if self.headers else ""
+        raw_cookie = self.headers.get("Cookie", "") if getattr(self, "headers", None) else ""
         try:
             cookie = SimpleCookie(raw_cookie)
             morsel = cookie.get(self._settings_session_cookie)
@@ -5278,7 +5310,10 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 self._redirect(f"/settings/login?next={next_qs}")
             return None
         if admin and not user.get("can_manage_accounts"):
-            self._send_json({"error": "只有 admin 可以執行此操作"}, status=403)
+            if api:
+                self._send_json({"error": "只有 admin 可以執行此操作"}, status=403)
+            else:
+                self._send_error(403, "此頁面僅限 Admin 查閱")
             return None
         return user
 
@@ -5383,8 +5418,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             total_count=total_count,
             total_pages=total_pages,
             auto_refresh_seconds=auto_refresh_seconds,
+            can_view_ai_usage=bool((self._current_settings_user() or {}).get("can_manage_accounts")),
         )
-        self._send_response(200, html)
+        self._send_response(200, html, headers={"Vary": "Cookie", "Cache-Control": "private, no-cache"})
 
     @staticmethod
     def _render_changelog_html(markdown_text: str) -> str:
@@ -5565,9 +5601,10 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         html = template.render(
             detail=detail,
             heatmap_base_dir=self.heatmap_base_dir,
-            request_path=path
+            request_path=path,
+            can_view_ai_usage=bool((self._current_settings_user() or {}).get("can_manage_accounts")),
         )
-        self._send_response(200, html)
+        self._send_response(200, html, headers={"Vary": "Cookie", "Cache-Control": "private, no-cache"})
 
     def _handle_search(self, query: dict, path: str):
         """搜尋頁面（含日期篩選、分頁）"""
@@ -13174,7 +13211,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             try:
                 connection = http.client.HTTPConnection(
                     center_ip,
-                    80,
+                    CENTRAL_ACCOUNT_HTTP_PORT,
                     timeout=CENTRAL_ACCOUNT_AUTH_TIMEOUT_SECONDS,
                 )
                 connection.request(
@@ -16151,8 +16188,252 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             "crop_path": updated["crop_path"],
         })
 
+    def _handle_dashboard_ai_usage(self, query: dict):
+        headers = {"Cache-Control": "no-store"}
+        line_id = query.get("lineId", [""])[0]
+        try:
+            config = self._central_dashboard_config_for_webserver() if self.db is not None else None
+        except sqlite3.Error:
+            config = None
+        if config is None:
+            self._send_json({"error": "無法讀取中控站點設定"}, status=503, headers=headers)
+            return
+        line = next((item for item in config["lines"]
+                     if item["id"] == line_id and item.get("enabled") is not False), None)
+        if line is None:
+            self._send_json({"error": "找不到已啟用的站點"}, status=404, headers=headers)
+            return
+        try:
+            timeout = min(15, max(3, int(config.get("requestTimeoutSeconds") or 8)))
+            counts = self._fetch_station_ai_usage(line["apiUrl"], timeout)
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
+            self._send_json({"error": "無法取得站點統計，請確認站點版本與中央帳號中心設定"}, status=502, headers=headers)
+            return
+        self._send_json(counts, headers=headers)
+
+    def _fetch_station_ai_usage(self, api_url: str, timeout: int) -> dict:
+        target = urllib.parse.urlsplit(api_url)
+        if target.scheme not in ("http", "https") or not target.hostname or target.username is not None:
+            raise ValueError("Invalid station URL")
+        port = target.port or (443 if target.scheme == "https" else 80)
+        addresses = {ipaddress.ip_address(info[4][0]) for info in
+                     socket.getaddrinfo(target.hostname, port, type=socket.SOCK_STREAM)}
+        if not addresses or not all(ip.is_loopback or any(ip in net for net in capi_local_llm.PRIVATE_NETWORKS)
+                                    for ip in addresses):
+            raise ValueError("Station must be on the intranet")
+        client = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+        with closing(client(target.hostname, port, timeout=timeout)) as conn:
+            conn.connect()
+            peer = ipaddress.ip_address(conn.sock.getpeername()[0])
+            if peer not in addresses:
+                raise ValueError("Station address changed")
+            ticket = secrets.token_urlsafe(32)
+            with self._ai_usage_ticket_lock:
+                self._ai_usage_tickets[ticket] = str(peer)
+            try:
+                conn.request("POST", AI_USAGE_STATION_PATH, headers={AI_USAGE_TICKET_HEADER: ticket})
+                with conn.getresponse() as reply:
+                    if reply.status != 200:
+                        raise ValueError("Station denied the usage request")
+                    raw = reply.read(4097)
+                with self._ai_usage_ticket_lock:
+                    if ticket in self._ai_usage_tickets:
+                        raise ValueError("Station did not verify the admin request")
+            finally:
+                with self._ai_usage_ticket_lock:
+                    self._ai_usage_tickets.pop(ticket, None)
+        if len(raw) > 4096:
+            raise ValueError("Invalid usage response")
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or not isinstance(data.get("hostname"), str)
+                or type(data.get("total")) is not int or data["total"] < 0):
+            raise ValueError("Invalid usage response")
+        summary = {"hostname": data["hostname"], "total": data["total"]}
+        feedback_total = data.get("feedback_total")
+        needs_improvement = data.get("feedback_needs_improvement")
+        if (type(feedback_total) is int and type(needs_improvement) is int
+                and 0 <= needs_improvement <= feedback_total <= data["total"]):
+            summary.update(feedback_total=feedback_total, feedback_needs_improvement=needs_improvement)
+        return summary
+
+    def _handle_ai_usage_ticket_verification(self):
+        ticket = self.headers.get(AI_USAGE_TICKET_HEADER, "")
+        with self._ai_usage_ticket_lock:
+            authorized = self._ai_usage_tickets.get(ticket) == self.client_address[0]
+            if authorized:
+                del self._ai_usage_tickets[ticket]
+        self._send_json({"authorized": authorized}, status=200 if authorized else 403,
+                        headers={"Cache-Control": "no-store"})
+
+    def _handle_delegated_ai_usage(self):
+        ticket = self.headers.get(AI_USAGE_TICKET_HEADER, "")
+        center_ip = self._load_central_account_location()["ip"]
+        headers = {"Cache-Control": "no-store"}
+        if self.client_address[0] == center_ip and re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket):
+            try:
+                with closing(http.client.HTTPConnection(center_ip, CENTRAL_ACCOUNT_HTTP_PORT,
+                                                       timeout=CENTRAL_ACCOUNT_AUTH_TIMEOUT_SECONDS)) as conn:
+                    conn.request("POST", AI_USAGE_VERIFY_PATH, headers={AI_USAGE_TICKET_HEADER: ticket})
+                    with conn.getresponse() as reply:
+                        authorized = reply.status == 200 and json.loads(reply.read(256)) == {"authorized": True}
+            except (OSError, ValueError, http.client.HTTPException):
+                self._send_json({"error": "無法向中控確認 Admin 授權"}, status=503, headers=headers)
+                return
+            if authorized:
+                self._handle_ai_usage_summary()
+                return
+        self._send_json({"error": "此查詢需要中控 Admin 授權"}, status=403, headers=headers)
+
+    def _handle_ai_usage_summary(self):
+        headers = {"Cache-Control": "no-store"}
+        try:
+            if self.db is not None:
+                counts = self.db.get_ai_explanation_usage(include_feedback=True)
+                self._send_json({"hostname": _get_host_identity(), **counts}, headers=headers)
+                return
+        except sqlite3.Error:
+            logger.exception("Cannot read explanation usage counts")
+        self._send_json({"error": "暫時無法讀取本站呼叫次數"}, status=503, headers=headers)
+
+    def _read_ai_feedback_body(self, content_type: str):
+        if self.headers.get_content_type() != content_type:
+            self._send_json({"error": "回饋資料格式錯誤"}, status=415)
+            return None
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 8192:
+                raise ValueError("invalid feedback length")
+            body = self.rfile.read(length).decode("utf-8")
+            data = (json.loads(body) if content_type == "application/json" else
+                    urllib.parse.parse_qs(body, strict_parsing=True, max_num_fields=2))
+            if not isinstance(data, dict):
+                raise ValueError("invalid feedback payload")
+            return data
+        except (ValueError, RecursionError):
+            self._send_json({"error": "回饋資料格式或長度無效"}, status=400)
+            return None
+
+    def _handle_ai_feedback(self):
+        data = self._read_ai_feedback_body("application/json")
+        if data is None:
+            return
+        call_id, token = data.get("call_id"), data.get("token")
+        rating, reasons, comment = data.get("rating"), data.get("reasons", []), data.get("comment", "")
+        if (type(call_id) is not int or not 0 < call_id < 2**63 or not isinstance(token, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token)):
+            self._send_json({"error": "無效的呼叫編號或回饋憑證"}, status=400)
+            return
+        if (rating not in ("helpful", "needs_improvement")
+                or not isinstance(reasons, list) or len(reasons) > len(AI_FEEDBACK_REASON_LABELS)
+                or not all(isinstance(code, str) and code in AI_FEEDBACK_REASON_LABELS for code in reasons)
+                or not isinstance(comment, str) or len(comment) > 500
+                or re.search(r"[\x00\ud800-\udfff]", comment)
+                or (rating == "helpful" and (reasons or comment.strip()))):
+            self._send_json({"error": "請確認回饋選項，備註上限為 500 字"}, status=400)
+            return
+        if self.db is None:
+            self._send_json({"error": "本站資料庫尚未就緒"}, status=503)
+            return
+        token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+        try:
+            saved = self.db.save_ai_explanation_feedback(call_id, token_hash, rating, reasons, comment.strip())
+        except sqlite3.Error:
+            logger.exception("Cannot save feedback for explanation call %s", call_id)
+            self._send_json({"error": "暫時無法儲存回饋，請再試一次"}, status=503)
+            return
+        if not saved:
+            self._send_json({"error": "無法驗證這次解讀的回饋憑證"}, status=403)
+            return
+        self._send_json({"ok": True})
+
+    def _handle_ai_feedback_review(self, query: dict):
+        if self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
+            self._send_error(403, "請從本站呼叫紀錄檢視回饋")
+            return
+        form = self._read_ai_feedback_body("application/x-www-form-urlencoded")
+        if form is None:
+            return
+        call_id = self._query_int(form, "call_id")
+        version = form.get("feedback_at", [""])[0]
+        if call_id is None or not 0 < call_id < 2**63 or not 0 < len(version) <= 64:
+            self._send_error(400, "呼叫編號或回饋時間無效")
+            return
+        if self.db is None:
+            self._send_error(503, "本站資料庫尚未就緒")
+            return
+        try:
+            reviewed = self.db.mark_ai_explanation_feedback_reviewed(call_id, version)
+        except sqlite3.Error:
+            logger.exception("Cannot mark feedback reviewed for explanation call %s", call_id)
+            self._send_error(503, "暫時無法儲存檢視狀態，請再試一次")
+            return
+        if not reviewed:
+            self._send_error(409, "回饋已更新或已不存在，請返回明細並重新整理")
+            return
+        params = {key: query[key][0] for key in ("record_id", "before", "rating") if key in query}
+        params["call_id"] = call_id
+        self._redirect("/ai-usage?" + urllib.parse.urlencode(params), headers={"Cache-Control": "no-store"})
+
+    def _handle_ai_usage_page(self, query: dict, path: str):
+        ids = {key: self._query_int(query, key) for key in ("record_id", "before", "call_id") if key in query}
+        if any(value is None or not 0 < value <= 2**63 - 1 for value in ids.values()):
+            self._send_error(400, "查詢編號無效")
+            return
+
+        call_id = ids.pop("call_id", None)
+        record_id = ids.get("record_id")
+        rating = query.get("rating", [""])[0]
+        if rating not in ("", "helpful", "needs_improvement", "unrated"):
+            self._send_error(400, "回饋篩選條件無效")
+            return
+        filters = dict(ids)
+        if rating:
+            filters["rating"] = rating
+        list_url = path + ("?" + urllib.parse.urlencode(filters) if filters else "")
+        latest = {key: value for key, value in filters.items() if key != "before"}
+        context = {
+            "list_url": list_url, "latest_url": path + ("?" + urllib.parse.urlencode(latest) if latest else ""),
+            "record_id": record_id, "before": ids.get("before"), "rating": rating,
+            "feedback_reason_labels": AI_FEEDBACK_REASON_LABELS,
+        }
+        if self.db is None:
+            self._send_error(503, "本站資料庫尚未就緒")
+            return
+        if call_id is not None:
+            call = self.db.get_ai_explanation_call(call_id)
+            if call is None or (record_id is not None and record_id != call["record_id"]):
+                self._send_error(404, "找不到此筆呼叫紀錄")
+                return
+            context["call"] = call
+            context["request_text"] = json.dumps(json.loads(call["request_json"]), ensure_ascii=False, indent=2)
+            if call["response_json"] is not None:
+                response = json.loads(call["response_json"])
+                context["response_text"] = json.dumps(response, ensure_ascii=False, indent=2)
+                context["conclusion"] = response.get("conclusion") or response.get("error")
+        else:
+            page_size = 25
+            rows = self.db.list_ai_explanation_calls(record_id, ids.get("before"), page_size + 1, rating=rating or None)
+            context.update(rows=rows[:page_size], counts=self.db.get_ai_explanation_usage(record_id, include_feedback=True),
+                           detail_prefix=list_url + ("&" if filters else "?") + "call_id=")
+            if len(rows) > page_size:
+                context["next_url"] = path + "?" + urllib.parse.urlencode({**filters, "before": rows[page_size - 1]["id"]})
+        page = self.jinja_env.get_template("ai_usage.html").render(request_path=path, **context)
+        self._send_response(200, page, headers={"Cache-Control": "no-store"})
+
     def _handle_record_explanation(self, record_id: str, thinking: bool):
         streaming = False
+        call_id = None
+        feedback_token = secrets.token_urlsafe(32) if self.headers.get("X-CAPI-Feedback") == "1" else None
+
+        def record_request(body: bytes):
+            nonlocal call_id
+            try:
+                call_id = self.db.start_ai_explanation_call(
+                    _get_host_identity(), int(record_id), "thinking" if thinking else "quick", body.decode("utf-8"),
+                    feedback_token_hash=hashlib.sha256(feedback_token.encode("ascii")).hexdigest() if feedback_token else None,
+                )
+            except sqlite3.Error:
+                logger.exception("Cannot record explanation request for record %s", record_id)
 
         def send_event(event):
             nonlocal streaming
@@ -16170,8 +16451,15 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
 
         result, status = capi_local_llm.explain_record(
             record_id, getattr(self.db, "db_path", None), self._load_central_account_location,
-            on_event=send_event if thinking else None,
+            on_event=send_event if thinking else None, on_request=record_request,
         )
+        if call_id is not None:
+            try:
+                self.db.finish_ai_explanation_call(call_id, status, result)
+                if status == 200 and feedback_token:
+                    result = {**result, "feedback": {"call_id": call_id, "token": feedback_token}}
+            except sqlite3.Error:
+                logger.exception("Cannot record the response for explanation call %s", call_id)
         if streaming or (thinking and status == 200):
             send_event({"type": "result" if status == 200 else "error", "data": result})
         else:
