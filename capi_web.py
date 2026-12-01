@@ -988,6 +988,7 @@ def _detect_dot_components(
     evaluation_mask=None,
     source_tile_shape=None,
     edge_panel_mask=None,
+    source_panel_contour=None,
 ) -> dict:
     """Detect dot-like dark/bright components and measure their visible size."""
     import cv2
@@ -1000,16 +1001,20 @@ def _detect_dot_components(
         gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
         overlay = image_bgr.copy() if include_visuals else None
 
+    segmentation_method = str(segmentation_method or "background_diff").strip().lower()
+    if segmentation_method not in ("background_diff", "hysteresis", "morph_hat", "adaptive_mean"):
+        segmentation_method = "background_diff"
+
     background_kernel = _odd_kernel(background_kernel)
     bg = cv2.medianBlur(gray, background_kernel)
+    sampled_panel_band = None
+    if source_panel_contour is not None and polarity == "black" and segmentation_method == "background_diff":
+        from capi_within_spec_edges import include_panel_edge_background
+        sampled_panel_band = include_panel_edge_background(gray, bg, source_panel_contour, background_kernel)
     if polarity == "white":
         diff = cv2.subtract(gray, bg)
     else:
         diff = cv2.subtract(bg, gray)
-
-    segmentation_method = str(segmentation_method or "background_diff").strip().lower()
-    if segmentation_method not in ("background_diff", "hysteresis", "morph_hat", "adaptive_mean"):
-        segmentation_method = "background_diff"
 
     if segmentation_method == "morph_hat":
         kernel = cv2.getStructuringElement(
@@ -1228,7 +1233,17 @@ def _detect_dot_components(
     morph_open = int(morph_open or 0)
     if morph_open > 1:
         kernel = np.ones((morph_open, morph_open), dtype=np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        if sampled_panel_band is not None and morph_open % 2 == 0:
+            # An even opening shifts both coordinates by one. Reflect the dilation
+            # anchor for components at the panel edge without moving other marks
+            # that happen to share their source window.
+            eroded = cv2.erode(mask, kernel)
+            edge_parts = _components_intersecting_roi(eroded, sampled_panel_band)
+            anchor = (morph_open - 1) // 2
+            mask = cv2.dilate(cv2.subtract(eroded, edge_parts), kernel)
+            mask |= cv2.dilate(edge_parts, kernel, anchor=(anchor, anchor))
+        else:
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
 
     mask = _components_intersecting_roi(mask, evaluation_mask)
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
@@ -1767,7 +1782,7 @@ def _detect_dot_components_auto(
             return result
         from capi_within_spec_edges import measure_black_tile_edges
 
-        def detect_source(patch, scope):
+        def detect_source(patch, scope, panel_contour):
             processed, _ = _preprocess_dot_image_for_detection(
                 patch, black_edge_source["preprocess_method"], black_edge_source["preprocess_params"])
             params = dict(common, edge_margin=0, min_aspect_ratio=0 if edge_margin else min_aspect_ratio,
@@ -1785,7 +1800,8 @@ def _detect_dot_components_auto(
                                   hysteresis_edge_extra_threshold=0, hysteresis_second_edge_extra_threshold=0,
                                   hysteresis_edge_suppress_percent=0)
             return _detect_dot_components(processed, polarity="black", segmentation_method=candidate_mode,
-                                          source_tile_shape=image_bgr.shape[:2], **thresholds, **params)
+                                          source_tile_shape=image_bgr.shape[:2], source_panel_contour=panel_contour,
+                                          **thresholds, **params)
 
         changed = measure_black_tile_edges(
             result, image=black_edge_source["image"], box=black_edge_source["box"],
@@ -4960,12 +4976,10 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 if self._require_settings_user(api=True):
                     self._handle_auto_model_switch_rule_delete()
                 return
-            elif path.startswith("/api/record/") and path.endswith("/explain"):
-                record_id_str = path[len("/api/record/"):-len("/explain")]
-                result, status = capi_local_llm.explain_record(
-                    record_id_str, getattr(self.db, "db_path", None), self._load_central_account_location,
-                )
-                self._send_json(result, status=status, headers={"Cache-Control": "no-store"})
+            elif path.startswith("/api/record/") and path.endswith(("/explain", "/explain/stream")):
+                thinking = path.endswith("/explain/stream")
+                suffix = "/explain/stream" if thinking else "/explain"
+                self._handle_record_explanation(path[len("/api/record/"):-len(suffix)], thinking)
             elif path.startswith("/api/record/") and path.endswith("/rerun"):
                 record_id_str = path.split("/api/record/")[1].split("/rerun")[0]
                 self._handle_rerun_trigger(record_id_str)
@@ -16136,6 +16150,32 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             "new_label": updated["label"],
             "crop_path": updated["crop_path"],
         })
+
+    def _handle_record_explanation(self, record_id: str, thinking: bool):
+        streaming = False
+
+        def send_event(event):
+            nonlocal streaming
+            if not streaming:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-transform")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                streaming = True
+            self.wfile.write((json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+        result, status = capi_local_llm.explain_record(
+            record_id, getattr(self.db, "db_path", None), self._load_central_account_location,
+            on_event=send_event if thinking else None,
+        )
+        if streaming or (thinking and status == 200):
+            send_event({"type": "result" if status == 200 else "error", "data": result})
+        else:
+            self._send_json(result, status=status, headers={"Cache-Control": "no-store"})
 
     def _handle_rerun_status_sse(self, record_id_str: str):
         """SSE: 串流重跑進度"""

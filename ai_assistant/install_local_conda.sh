@@ -6,6 +6,7 @@ umask 077
 fail() { printf '錯誤：%s\n' "$*" >&2; exit 1; }
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 grep -Fq 'capi-ai-assistant.service.d/local.env' "$src/../start_server.sh" &&
+    grep -Fq 'CAPI_ASSISTANT_PORT=' "$src/../start_server.sh" &&
     grep -Fq '/v1/records/' "$src/../capi_local_llm.py" &&
     grep -Fq 'capi_local_llm.explain_record(' "$src/../capi_web.py" ||
     fail '請先將本版完整 ai_assistant/、start_server.sh 及 CAPI Web 更新至同一份 CAPI_AD 目錄。'
@@ -27,16 +28,42 @@ drop=$units/$unit.d
 bind_env=$drop/local.env
 model_env=/etc/capi-ai-assistant.env
 bind_setting='CAPI_ASSISTANT_BIND_IP=127.0.0.1'
+local_port=8766
 python=$prefix/bin/python
 
 # local.env is read by the Web launcher. Never make a file containing credentials public.
-if [[ -e $bind_env ]] && grep -Eqv '^(CAPI_ASSISTANT_BIND_IP=[0-9.]+|[[:space:]]*)$' "$bind_env"; then
+if [[ -e $bind_env ]] && grep -Eqv '^(CAPI_ASSISTANT_BIND_IP=[0-9.]+|CAPI_ASSISTANT_PORT=[0-9]+|[[:space:]]*)$' "$bind_env"; then
     fail "$bind_env 含有其他設定，請先將模型設定移至 $model_env。"
 fi
 [[ ! -L $root/.venv ]] || fail "$root/.venv 是符號連結；唯讀掛載需要實體目錄。"
 for tool in systemd-run curl flock ss; do command -v "$tool" >/dev/null || fail "缺少 $tool。"; done
 exec 9>/run/capi-ai-assistant-install.lock
 flock -n 9 || fail '另一個 Sidecar 安裝程序正在執行。'
+
+# A wildcard listener or an unrelated process can also answer a localhost health check.
+owns_loopback_listener() {
+    local pid
+    pid=$(systemctl show "$unit" --property=MainPID --value 2>/dev/null) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    ss -H -lntp "sport = :$local_port" | awk -v owner="pid=$pid," -v socket="127.0.0.1:$local_port" '
+        index($0, owner) { if ($4 == socket) local_socket=1; else other_socket=1 }
+        END { exit !(local_socket && !other_socket) }'
+}
+if ! owns_loopback_listener && ! "$python" - "$local_port" <<'PY'
+import socket
+import sys
+
+with socket.socket() as probe:
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        probe.bind(("127.0.0.1", int(sys.argv[1])))
+    except OSError as exc:
+        sys.exit(str(exc))
+PY
+then
+    fail "無法使用 127.0.0.1:$local_port；請用 ss -lntp 'sport = :$local_port' 確認占用程序後再安裝。"
+fi
+
 stage=$(mktemp -d /run/capi-ai-assistant-install.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 chmod 0755 "$stage"
@@ -49,7 +76,7 @@ for name in "${modules[@]}"; do install -m 0644 "$src/$name" "$stage/ai_assistan
 conf=$stage/conda.conf
 bind_line="BindReadOnlyPaths=\"$prefix\":$root/.venv"
 cd -- "$src/.."
-"$python" -B - "$drop/conda.conf" "$bind_line" "$root/.venv" "$model_env" "$bind_env" >"$conf" <<'PY'
+"$python" -B - "$drop/conda.conf" "$bind_line" "$root/.venv" "$model_env" "$bind_env" "$src/$unit" >"$conf" <<'PY'
 from pathlib import Path
 import sys
 
@@ -57,15 +84,20 @@ if sys.version_info < (3, 10):
     sys.exit("Sidecar 需要 Python 3.10 以上的 Conda 環境。")
 from capi_local_llm import CHAT_COMPLETIONS_URL, PROBE_REQUEST
 
-source, binding, mount, model, local = sys.argv[1:]
+source, binding, mount, model, local, template = sys.argv[1:]
+starts = [s for s in Path(template).read_text().splitlines() if s.startswith("ExecStart=")]
+if len(starts) != 1 or " --port 8765 " not in starts[0]:
+    sys.exit("服務範本缺少預期的中央服務啟動指令。")
+local_start = starts[0].replace(" --port 8765 ", " --port ${CAPI_ASSISTANT_PORT} ")
 old = Path(source).read_text().splitlines() if Path(source).exists() else []
 # Restore our known settings in canonical order. Keep other directives as supplied.
 env_files = []
 preserved = []
 for line in old:
     setting = line.strip()
-    if setting == "[Service]" or (setting.startswith("BindReadOnlyPaths=")
-                                  and setting.rstrip('"').endswith(":" + mount)):
+    if setting in ("[Service]", "ExecStart=", local_start) or (
+        setting.startswith("BindReadOnlyPaths=") and setting.rstrip('"').endswith(":" + mount)
+    ):
         continue
     if setting.startswith("EnvironmentFile="):
         path = setting.partition("=")[2].strip('"').lstrip("-")
@@ -81,10 +113,10 @@ for key, value in (("BASE_URL", CHAT_COMPLETIONS_URL.removesuffix("/chat/complet
         value = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
         print(f'Environment="{name}={value}"')
 for setting in [*preserved, binding, "EnvironmentFile=", f"EnvironmentFile=-{model}",
-                *env_files, f"EnvironmentFile={local}"]:
+                *env_files, f"EnvironmentFile={local}", "ExecStart=", local_start]:
     print(setting)
 PY
-printf '%s\n' "$bind_setting" > "$stage/local.env"
+printf '%s\n' "$bind_setting" "CAPI_ASSISTANT_PORT=$local_port" > "$stage/local.env"
 
 # Verify the real interpreter and app inside the same DynamicUser mount namespace
 # before replacing the station's running Sidecar. No network/model calls are needed.
@@ -105,19 +137,10 @@ systemctl daemon-reload
 systemctl enable "$unit"
 systemctl restart "$unit"
 
-# A wildcard listener or an unrelated process could also answer a localhost health check.
-owns_loopback_listener() {
-    local pid
-    pid=$(systemctl show "$unit" --property=MainPID --value)
-    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
-    ss -H -lntp 'sport = :8765' | awk -v owner="pid=$pid," '
-        index($0, owner) { if ($4 == "127.0.0.1:8765") local_socket=1; else other_socket=1 }
-        END { exit !(local_socket && !other_socket) }'
-}
 for ((attempt=0; attempt<15; attempt++)); do
     if owns_loopback_listener &&
-       curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:8765/healthz >/dev/null; then
-        echo '本站 Sidecar 已啟動。下次執行 ./start_server.sh 時，Web 將使用本站的解讀服務。'
+       [[ $(curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$local_port/healthz" 2>/dev/null) == '{"status":"ok"}' ]]; then
+        echo "本站 Sidecar 已啟動於 127.0.0.1:$local_port。下次執行 ./start_server.sh 時，Web 將使用本站的解讀服務。"
         exit 0
     fi
     sleep 1

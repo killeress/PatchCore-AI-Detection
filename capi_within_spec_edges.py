@@ -20,6 +20,52 @@ def panel_mask_at(contour, origin, shape):
     return mask.astype(bool)
 
 
+def include_panel_edge_background(gray, background, contour, kernel_size):
+    """Supplement the square median along panel edges and return the area sampled."""
+    height, width = gray.shape
+    radius = kernel_size // 2
+    steps = np.arange(-radius, radius + 1)
+    band = np.zeros(gray.shape, np.uint8)
+    sampled = None
+    for a, b in zip(contour, np.roll(contour, -1, axis=0)):
+        dx, dy = (b - a).tolist()
+        span = max(abs(dx), abs(dy))
+        if not span:
+            continue
+        # Only squares that can reach this side need the extra background estimate.
+        band.fill(0)
+        thickness = int(np.ceil(2 * radius * (abs(dx) + abs(dy)) / np.hypot(dx, dy)))
+        cv2.line(band, tuple(a), tuple(b), 1, thickness)
+        ys, xs = np.nonzero(band)
+        if not xs.size:
+            continue
+        if sampled is None:
+            sampled = np.zeros(gray.shape, bool)
+        sampled[ys, xs] = True
+        # A local dark dip along the side survives, while a gradual falloff into
+        # a rounded corner also darkens its neighbors and gives little residual.
+        x_offsets = np.rint(steps * dx / span).astype(np.intp)
+        y_offsets = np.rint(steps * dy / span).astype(np.intp)
+        # Bound the temporary sample arrays even when the remeasurement window grows.
+        batch = max(1, 65536 // kernel_size)
+        for pos in range(0, xs.size, batch):
+            x, y = xs[pos:pos + batch], ys[pos:pos + batch]
+            samples = gray[np.clip(y[:, None] + y_offsets, 0, height - 1),
+                           np.clip(x[:, None] + x_offsets, 0, width - 1)]
+            # Opposite neighbors average to the center background on a linear
+            # brightness ramp. Use that estimate only at a real local dip,
+            # so the monotone transition into the frame cannot seed a mark.
+            pair_sums = samples.astype(np.uint16) + samples[:, ::-1]
+            pair_sums.partition(radius, axis=1)
+            ramp_background = (pair_sums[:, radius] + 1) // 2
+            samples.partition(radius, axis=1)
+            side_median = samples[:, radius]
+            at_dip = side_median > gray[y, x]
+            estimate = np.where(at_dip, np.maximum(side_median, ramp_background), side_median)
+            background[y, x] = np.maximum(background[y, x], estimate)
+    return sampled
+
+
 def is_tile_edge_stripe(pixels, left, top, box, margin):
     """Straight or L-shaped thin strokes following the original tile sides."""
     if margin <= 0:
@@ -72,7 +118,7 @@ def _source_components(image, tile_box, seeds, padding, contour, max_area, detec
         scope = np.zeros((y2 - y1, x2 - x1), bool)
         x, y = seed_x - x1, seed_y - y1
         scope[y:y + sh, x:x + sw] = seed_pixels
-        result = detect(image[y1:y2, x1:x2], scope)
+        result = detect(image[y1:y2, x1:x2], scope, contour - np.int32([x1, y1]))
         mask = result["mask"]
         if not (mask[:, 0].any() or mask[:, -1].any() or mask[0].any() or mask[-1].any()):
             return result, x1, y1

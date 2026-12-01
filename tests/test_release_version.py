@@ -43,6 +43,18 @@ def test_install_patch_default_health_url_matches_production_port():
     assert "127.0.0.1:8080/api/version" not in script
 
 
+def test_station_ai_and_mark_install_with_distinct_ports():
+    from urllib.parse import urlsplit
+
+    import yaml
+
+    installer = Path("ai_assistant/install_local_conda.sh").read_text(encoding="utf-8")
+    ai_port = re.search(r"^local_port=(\d+)$", installer, re.MULTILINE)
+    assert ai_port is not None
+    config = yaml.safe_load(Path("server_config.yaml").read_text(encoding="utf-8"))
+    assert int(ai_port.group(1)) != urlsplit(config["mark_shadow"]["endpoint"]).port
+
+
 def test_install_patch_applies_bundled_mark_worker_after_main_health_check():
     script = Path("install_patch.sh").read_text(encoding="utf-8")
 

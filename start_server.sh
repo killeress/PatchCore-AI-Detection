@@ -340,7 +340,10 @@ start_server() {
     local local_ai_config=/etc/systemd/system/capi-ai-assistant.service.d/local.env
     if [ -z "${CAPI_AI_ASSISTANT_URL+x}" ] && [ -r "$local_ai_config" ] &&
        grep -Fxq 'CAPI_ASSISTANT_BIND_IP=127.0.0.1' "$local_ai_config"; then
-        export CAPI_AI_ASSISTANT_URL=http://127.0.0.1:8765
+        # 舊版的本機設定只寫綁定位址；當時 AI 服務使用 8765。
+        local local_ai_port
+        local_ai_port=$(sed -n 's/^CAPI_ASSISTANT_PORT=//p' "$local_ai_config" | tail -n 1)
+        export CAPI_AI_ASSISTANT_URL="http://127.0.0.1:${local_ai_port:-8765}"
         echo "  AI 解讀服務 : $CAPI_AI_ASSISTANT_URL"
     fi
 

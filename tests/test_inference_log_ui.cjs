@@ -1,7 +1,7 @@
 // Run with: node --test tests/test_inference_log_ui.cjs
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {parseLog, missingModelNotice} = require('../static/js/inference-log.js');
+const {parseLog, missingModelNotice, readExplanationStream} = require('../static/js/inference-log.js');
 
 test('explanation is requested only on click, remains retryable, and renders model text literally without a log', async () => {
     const fs = require('node:fs');
@@ -10,7 +10,7 @@ test('explanation is requested only on click, remains retryable, and renders mod
     const url = '/api/record/17/explain';
     const calls = [];
     const button = {dataset: {url}, addEventListener(event, fn) { this[event] = fn; }};
-    const status = {};
+    const status = {dataset: {}};
     const element = () => ({
         children: [], append(...items) { this.children.push(...items); }, replaceChildren() { this.children = []; },
         set innerHTML(_) { throw new Error('explanation must be rendered as text'); },
@@ -23,7 +23,7 @@ test('explanation is requested only on click, remains retryable, and renders mod
     };
     const literal = '<b>source text</b>';
     let expire;
-    vm.runInNewContext(source, {document, AbortController,
+    vm.runInNewContext(source, {document, AbortController, performance,
         setTimeout: (callback, delay) => { assert.equal(delay, 30000); expire = callback; return 1; },
         clearTimeout: () => { expire = null; },
         window: {CAPIInferenceErrors: {missingModelNotice}},
@@ -57,6 +57,65 @@ test('explanation is requested only on click, remains retryable, and renders mod
     assert.match(status.textContent, /逾時/);
     assert.equal(button.disabled, false);
     assert.deepEqual(calls, [[url, 'POST'], [url, 'POST'], [url, 'POST']]);
+});
+
+test('thinking is displayed before the verified result and final token breakdown', async () => {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const element = () => ({
+        dataset: {}, children: [], append(...items) { this.children.push(...items); },
+        replaceChildren(...items) { this.children = items; },
+        set innerHTML(_) { throw new Error('plain text only'); },
+    });
+    const button = {dataset: {url: '/api/record/17/explain'}, addEventListener(event, fn) { this[event] = fn; }};
+    const mode = {checked: true}, panel = {}, text = element(), result = element(), footer = element(), status = element();
+    let firstThought;
+    const arrived = new Promise(resolve => { firstThought = resolve; });
+    const document = {
+        createElement: element,
+        createTextNode: () => ({data: '', appendData(s) { this.data += s; firstThought(); }}),
+        getElementById: id => ({'explain-record': button, 'explain-thinking': mode, 'explain-thoughts': panel,
+            'explain-thought-text': text, 'explain-result': result, 'explain-status': status, 'explain-meta': footer})[id],
+        querySelectorAll: () => [], querySelector: () => null,
+    };
+    let controller;
+    let now = 100;
+    const body = new ReadableStream({start(c) { controller = c; }});
+    vm.runInNewContext(fs.readFileSync(require.resolve('../static/js/inference-log.js'), 'utf8'), {
+        document, TextDecoder, AbortController, performance: {now: () => now}, window: {CAPIInferenceErrors: {missingModelNotice}},
+        setTimeout: (_, delay) => { assert.equal(delay, 140000); return 1; }, clearTimeout() {},
+        fetch: async url => { assert.equal(url, '/api/record/17/explain/stream'); return {ok: true, body}; },
+    });
+    const run = button.click();
+    const encode = event => new TextEncoder().encode(JSON.stringify(event) + '\n');
+    const part = encode({type: 'reasoning', text: '半片\n<b>原文</b>'});
+    for (const byte of part) controller.enqueue(Uint8Array.of(byte));
+    await arrived;
+    assert.equal(text.children[0].data, '半片\n<b>原文</b>');
+    assert.equal(result.hidden, true);
+    assert.equal(mode.disabled, true);
+    assert.equal(panel.open, true);
+    now += 90010;
+    controller.enqueue(encode({type: 'result', data: {conclusion: 'OK-i', evidence_chain: [], next_checks: [],
+        missing_data: [], trace_id: 'live', metrics: {latency_ms: 89456, status: 'ok',
+            token_usage: {prompt_tokens: 1301, completion_tokens: 3243, total_tokens: 4544, reasoning_tokens: 3147}}}}));
+    controller.close();
+    await run;
+    assert.equal(result.hidden, false);
+    assert.equal(panel.open, false);
+    assert.equal(mode.disabled, false);
+    assert.equal(footer.hidden, false);
+    const summary = footer.children.map(child => child.textContent).join(' ');
+    assert.match(summary, /90\.01 秒.*4,544 tokens.*輸入 1,301.*輸出 3,243.*含思考 3,147.*live/);
+    assert.match(footer.children[0].title, /服務處理 89\.46 秒/);
+});
+
+test('incomplete thinking stream cannot produce a verdict', async () => {
+    const body = new ReadableStream({start(c) {
+        c.enqueue(new TextEncoder().encode('{"type":"start"}\n{"type":"res'));
+        c.close();
+    }});
+    await assert.rejects(readExplanationStream({body}, () => {}), /串流中斷/);
 });
 
 test('stage NG counts do not become final panel decisions', () => {

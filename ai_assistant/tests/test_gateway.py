@@ -112,7 +112,8 @@ def test_endpoint_rejects_stale_missing_and_invented_citations(monkeypatch, stat
         for _ in range(2):
             failure = client.post("/records/1/explain")
             assert failure.status_code == 502
-            assert set(failure.json()) == {"trace_id", "detail"}
+            assert set(failure.json()) == {"trace_id", "detail", "metrics"}
+            assert failure.json()["metrics"]["status"] == "invalid_output"
             assert "9.9" not in failure.text
         assert client.post("/records/1/explain").status_code == 200
 
@@ -137,6 +138,8 @@ def test_cache_bound_freshness_expiration_and_metadata_only_traces(monkeypatch, 
         cached = client.post("/records/1/explain").json()
         assert len(calls) == 1 and original["trace_id"] != cached["trace_id"]
         assert original["evidence_chain"] == cached["evidence_chain"]
+        assert original["metrics"]["token_usage"]["total_tokens"] == 28
+        assert cached["metrics"]["status"] == "cached" and cached["metrics"]["token_usage"] is None
         facts["record.ng_images"] = 2
         updated = client.post("/records/1/explain").json()
         assert "NG 影像數為 2" in updated["conclusion"] and len(calls) == 2
@@ -150,7 +153,8 @@ def test_cache_bound_freshness_expiration_and_metadata_only_traces(monkeypatch, 
     traces = [json.loads(r.message) for r in caplog.records if r.name == gateway.trace_logger.name]
     assert [trace["status"] for trace in traces][:3] == ["ok", "cached", "ok"]
     assert traces[0]["token_usage"]["total_tokens"] == 28 and traces[1]["token_usage"] is None
-    assert set(traces[0]) == {"trace_id", "record_id", "station", "status", "token_usage", "latency_ms"}
+    assert set(traces[0]) == {"trace_id", "record_id", "station", "mode", "status", "token_usage", "latency_ms"}
+    assert traces[0]["mode"] == "quick"
     assert traces[0]["station"] == "127.0.0.1"
     assert all(trace["latency_ms"] >= 0 for trace in traces)
     assert "SECRET_TEST_KEY" not in str(traces) and "record.final_result" not in str(traces)

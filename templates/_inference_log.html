@@ -1,9 +1,27 @@
 <link rel="stylesheet" href="/static/css/inference-log.css">
 <section class="il il-explain card {{ 'il-light white-panel' if log_light else '' }}" aria-label="AI 判定解讀">
-  <button type="button" id="explain-record" data-url="/api/record/{{ detail.id | int }}/explain"
-          aria-controls="explain-result">AI 解讀此筆判定</button>
-  <span id="explain-status" role="status"></span>
+  <div class="il-explain-bar">
+    <div class="il-explain-heading">
+      <span class="il-explain-mark" aria-hidden="true"></span>
+      <h3>AI 判定解讀</h3>
+    </div>
+    <div class="il-explain-controls">
+      <label class="il-thinking-switch">
+        <input id="explain-thinking" type="checkbox" role="switch">
+        <span class="il-switch-track" aria-hidden="true"></span>
+        思考模式
+      </label>
+      <button type="button" class="il-run" id="explain-record" data-url="/api/record/{{ detail.id | int }}/explain"
+              aria-controls="explain-thoughts explain-result" title="AI 解讀此筆判定">開始解讀</button>
+    </div>
+  </div>
+  <div id="explain-status" role="status"></div>
+  <details id="explain-thoughts" hidden>
+    <summary>思考過程</summary>
+    <pre id="explain-thought-text" tabindex="0" aria-label="模型思考過程"></pre>
+  </details>
   <div id="explain-result" hidden></div>
+  <footer id="explain-meta" hidden></footer>
 </section>
 {% if detail.inference_log %}
 <section class="il il-log card {{ 'il-light white-panel' if log_light else '' }}" aria-label="推論 Log">

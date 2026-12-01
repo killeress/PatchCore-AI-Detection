@@ -1,8 +1,11 @@
-from contextlib import asynccontextmanager
+import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager, suppress
 from typing import Annotated
 
 from fastapi import FastAPI, Path, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .evidence_builder import validate_evidence
 from .gateway import Gateway, GatewayError
@@ -26,10 +29,13 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="CAPI 單筆推論解讀", lifespan=lifespan)
 
 
+def _error_data(exc):
+    return ErrorResponse(detail=exc.detail, trace_id=exc.trace_id, metrics=exc.metrics).model_dump(exclude_none=True)
+
+
 @app.exception_handler(GatewayError)
 async def gateway_error(request: Request, exc: GatewayError):
-    error = ErrorResponse(detail=exc.detail, trace_id=exc.trace_id)
-    return JSONResponse(status_code=exc.http_status, content=error.model_dump())
+    return JSONResponse(status_code=exc.http_status, content=_error_data(exc))
 
 
 @app.get("/healthz")
@@ -84,3 +90,64 @@ async def explain_station_record(record_id: RecordId, request: Request):
     """Explain the bounded evidence submitted by the calling station."""
     station = request.client.host if request.client else None
     return await request.app.state.gateway.explain(record_id, station, lambda: _read_submission(request))
+
+
+@app.post("/v1/records/{record_id}/explain/stream", response_class=StreamingResponse)
+async def stream_station_record(record_id: RecordId, request: Request):
+    """Stream reasoning deltas, followed by one validated report or a terminal error."""
+    events = asyncio.Queue(maxsize=16)
+
+    async def read_evidence():
+        evidence = await _read_submission(request)
+        await events.put({"type": "start"})
+        return evidence
+
+    async def on_reasoning(text):
+        await events.put({"type": "reasoning", "text": text})
+
+    async def run():
+        try:
+            report = await request.app.state.gateway.explain(
+                record_id, request.client.host if request.client else None, read_evidence, on_reasoning=on_reasoning,
+            )
+            terminal = {"type": "result", "data": report.model_dump()}
+        except GatewayError as exc:
+            terminal = {"type": "error", "status": exc.http_status, "data": _error_data(exc)}
+        except Exception:
+            logging.getLogger(__name__).error("Unexpected explanation stream failure for record %s", record_id)
+            terminal = {"type": "error", "status": 500, "data": {"detail": "暫時無法完成解讀。"}}
+        await events.put(terminal)
+
+    worker = asyncio.create_task(run())
+
+    async def stop():
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
+
+    # Consume the request body before StreamingResponse starts watching for disconnects.
+    try:
+        first = await events.get()
+    except BaseException:
+        await stop()
+        raise
+    if first["type"] == "error":
+        await worker
+        return JSONResponse(status_code=first["status"], content=first["data"])
+
+    async def frames():
+        event = first
+        try:
+            while True:
+                yield json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+                if event["type"] in ("result", "error"):
+                    break
+                try:
+                    event = await asyncio.wait_for(events.get(), timeout=8)
+                except asyncio.TimeoutError:
+                    event = {"type": "waiting"}
+        finally:
+            await stop()
+
+    return StreamingResponse(frames(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

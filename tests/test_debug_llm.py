@@ -148,7 +148,7 @@ def test_both_record_pages_explain_on_demand_and_recover_from_sidecar_errors(mon
                 response = client.getresponse()
                 page = response.read().decode()
                 assert response.status == 200 and f'data-url="{url}"' in page
-                assert "AI 解讀此筆判定" in page and 'id="inference-log"' not in page
+                assert "開始解讀" in page and 'id="explain-thinking"' in page and 'id="inference-log"' not in page
             assert not sidecar.calls
             client.request("POST", "/api/record/x/explain")
             response = client.getresponse()
@@ -215,6 +215,57 @@ def test_center_follows_saved_ip_and_receives_each_stations_own_record(monkeypat
             click(b)
     assert [call[2]["evidence"]["record.final_result"] for call in first.calls] == ["OK"]
     assert [call[2]["evidence"]["record.final_result"] for call in second.calls] == ["OK", "NG"]
+
+
+@pytest.mark.parametrize("terminal", ["result", "error", "disconnect"])
+def test_station_forwards_thought_before_sidecar_finishes(monkeypatch, tmp_path, terminal):
+    station = station_with_record(tmp_path / "stream.db", "OK")
+    release = threading.Event()
+    metrics = {"latency_ms": 1500, "status": "ok", "token_usage": {
+        "prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42, "reasoning_tokens": 5}}
+    answer = {"trace_id": "live-17", "conclusion": "已驗證", "evidence_chain": [], "next_checks": [],
+              "missing_data": [], "metrics": metrics}
+
+    class StreamingCenter(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.submission = (self.path, body["evidence"]["record.final_result"])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+
+            def send(event):
+                self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode())
+                self.wfile.flush()
+
+            send({"type": "start"})
+            send({"type": "reasoning", "text": "即時文字\n<b>原文</b>"})
+            if not release.wait(5) or terminal == "disconnect":
+                return
+            if terminal == "error":
+                send({"type": "error", "status": 504, "data": {"detail": "internal", "trace_id": "live-17"}})
+            else:
+                send({"type": "result", "data": {**answer, "private": True}})
+
+    with running_server(StreamingCenter) as sidecar, running_server(station) as site:
+        monkeypatch.setenv("CAPI_AI_ASSISTANT_URL", f"http://127.0.0.1:{sidecar.server_port}")
+        with closing(HTTPConnection("127.0.0.1", site.server_port, timeout=4)) as browser:
+            browser.request("POST", "/api/record/1/explain/stream")
+            response = browser.getresponse()
+            assert response.status == 200 and response.headers.get_content_type() == "application/x-ndjson"
+            try:
+                assert json.loads(response.readline()) == {"type": "start"}
+                assert json.loads(response.readline()) == {"type": "reasoning", "text": "即時文字\n<b>原文</b>"}
+            finally:
+                release.set()
+            last = json.loads(response.read())
+            assert sidecar.submission == ("/v1/records/1/explain/stream", "OK")
+            if terminal == "result":
+                assert last == {"type": "result", "data": answer}
+            else:
+                assert last["type"] == "error" and "internal" not in str(last)
+                if terminal == "error":
+                    assert last["data"]["trace_id"] == "live-17"
 
 
 def test_explanation_service_unavailable_or_misconfigured(monkeypatch, tmp_path):

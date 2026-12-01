@@ -197,6 +197,45 @@ def test_panel_black_dot_keeps_compact_spot_but_filters_corner_stripe(tmp_path):
     assert result["suggestion"]
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("contrast", [0, 12])
+def test_source_measurement_distinguishes_a_dark_mark_from_a_fading_panel_corner(tmp_path, transpose, contrast):
+    y, x = np.indices((204, 204), dtype=np.float32)
+    # A rounded, dimming panel on a dark surround. The optional mark angles into its side.
+    radius = 34
+    distance = radius - np.hypot(np.maximum(x - (162 - radius), 0), np.maximum(y - (172 - radius), 0))
+    background = (104 - .4 * np.maximum(y - 90, 0) - .16 * np.maximum(x - 115, 0)
+                  - 1.9 * np.maximum(x - 155, 0))
+    mark_y = 136 + .3 * (x - 154)
+    mark = contrast * np.exp(-.5 * (((x - 154) / 4.5)**2 + ((y - mark_y) / 2.5)**2))
+    brightness = 2 + (background - mark - 2) * np.clip((distance + 1) / 3, 0, 1)
+    gray = np.rint(brightness).clip(0, 255).astype(np.uint8)
+    polygon = np.array([[12, 10], [158, 10], [158, 159], [12, 159]])
+    boxes = [(28, 32, 128, 128), (29, 32, 128, 128)]
+    if transpose:
+        gray, polygon = gray.T, polygon[:, ::-1]
+        boxes = [(y, x, h, w) for x, y, w, h in boxes]
+    detail = _panel_edge_detail(tmp_path / "W0F00000.png", cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), boxes)
+    detail["images"][0]["panel_polygon"] = polygon.tolist()
+    rules = _rules(threshold_mm=.2)
+    rules["default"]["dot_detection"].update(background_kernel=49, diff_threshold=3, morph_open=2,
+        min_area_px=30, min_aspect_ratio=.1, edge_margin_px=8, size_metric="bbox_diagonal", unit_per_px=.0245)
+
+    result = _evaluate_within_spec_suggestion_detail(detail, rules)
+    layers = [tile["types"]["black_dot"] for tile in result["dot_evidence"]]
+    if not contrast:
+        assert [layer["detected"] for layer in layers] == [0, 0]
+        return
+    assert [layer["detected"] for layer in layers] == [1, 1]
+    first, second = [layer["dots"][0] for layer in layers]
+    assert first["measurement_source"] == "original_image"
+    assert first["image_bbox"] == second["image_bbox"]
+    assert first["image_bbox"][1 if transpose else 0] <= 148  # The faint end is over 3 gray levels deep.
+    assert first["image_bbox"][3 if transpose else 2] == 159  # Last pixel is on the polygon, beyond both cuts.
+    assert first["size_mm"] == second["size_mm"] > .2
+    assert result["panel_totals"][0]["total_count"] == 1
+
+
 def test_panel_black_dot_requires_the_actual_polygon(tmp_path):
     image = np.full((150, 180, 3), 160, np.uint8)
     cv2.circle(image, (117, 43), 5, (40, 40, 40), -1)

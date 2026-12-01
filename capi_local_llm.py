@@ -22,6 +22,7 @@ REPLY_TIMEOUT = 60
 MAX_RESPONSE_BYTES = 64 * 1024
 
 EXPLAIN_TIMEOUT = 27
+EXPLAIN_STREAM_TIMEOUT = 130
 EXPLAIN_PORT = 8765
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(prefix) for prefix in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
@@ -29,6 +30,7 @@ PRIVATE_NETWORKS = tuple(ipaddress.ip_network(prefix) for prefix in (
 EXPLAIN_ERRORS = {
     403: "中控服務拒絕本站的解讀請求，請確認站點網路設定。",
     404: "中控服務找不到解讀端點，請確認服務版本與位址。",
+    422: "解讀服務無法接受這筆判定證據或解讀模式。",
     429: "服務忙碌中，請稍後重試。",
     502: "服務沒有傳回有效的判定說明。",
     503: "服務暫時無法使用，請稍後重試。",
@@ -36,7 +38,7 @@ EXPLAIN_ERRORS = {
 }
 
 
-def _sidecar_connection(load_center):
+def _sidecar_connection(load_center, timeout=EXPLAIN_TIMEOUT):
     override = os.environ.get("CAPI_AI_ASSISTANT_URL")
     if override is None:
         host, port, scheme = load_center()["ip"], EXPLAIN_PORT, "http"
@@ -51,10 +53,10 @@ def _sidecar_connection(load_center):
     if not address.is_loopback and not any(address in network for network in PRIVATE_NETWORKS):
         raise ValueError("Assistant must use an intranet address")
     client = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-    return client(str(address), port, timeout=EXPLAIN_TIMEOUT)
+    return client(str(address), port, timeout=timeout)
 
 
-def explain_record(record_id: str, db_path, load_center) -> tuple[dict, int]:
+def explain_record(record_id: str, db_path, load_center, *, on_event=None) -> tuple[dict, int]:
     """Assemble local read-only evidence and send it to this station's configured center."""
     from ai_assistant.evidence_builder import RecordNotFound, build_evidence
 
@@ -70,16 +72,19 @@ def explain_record(record_id: str, db_path, load_center) -> tuple[dict, int]:
     except (sqlite3.Error, OSError, ValueError):
         return {"error": "暫時無法從本站推論資料庫取得有效的判定證據。"}, 503
     try:
-        connection = _sidecar_connection(load_center)
+        connection = _sidecar_connection(load_center, EXPLAIN_STREAM_TIMEOUT if on_event else EXPLAIN_TIMEOUT)
     except (sqlite3.Error, OSError):
         return {"error": "暫時無法讀取本站保存的中心設定。"}, 503
     except ValueError:
         return {"error": "解讀服務位址無效，請確認中心 IP 或 CAPI_AI_ASSISTANT_URL。"}, 503
     try:
         with closing(connection):
-            connection.request("POST", f"/v1/records/{record_id}/explain", body=body,
-                               headers={"Accept": "application/json", "Content-Type": "application/json"})
+            path = f"/v1/records/{record_id}/explain" + ("/stream" if on_event else "")
+            accept = "application/x-ndjson" if on_event else "application/json"
+            connection.request("POST", path, body=body, headers={"Accept": accept, "Content-Type": "application/json"})
             with connection.getresponse() as response:
+                if on_event and response.status == 200:
+                    return _read_explanation_stream(response, on_event)
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
                 status = response.status
     except TimeoutError:
@@ -93,11 +98,36 @@ def explain_record(record_id: str, db_path, load_center) -> tuple[dict, int]:
         data = json.loads(raw)
     except (ValueError, RecursionError):
         data = None
+    return _explanation_result(data, status)
+
+
+def _response_metrics(value):
+    if not isinstance(value, dict) or type(value.get("latency_ms")) is not int or value["latency_ms"] < 0:
+        return {}
+    status = value.get("status")
+    if not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,32}", status):
+        return {}
+    metrics = {"latency_ms": value["latency_ms"], "status": status, "token_usage": None}
+    usage = value.get("token_usage")
+    keys = ("prompt_tokens", "completion_tokens", "total_tokens")
+    if isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] >= 0 for k in keys):
+        counts = {k: usage[k] for k in keys}
+        reasoning = usage.get("reasoning_tokens")
+        if type(reasoning) is int and 0 <= reasoning <= counts["completion_tokens"]:
+            counts["reasoning_tokens"] = reasoning
+        metrics["token_usage"] = counts
+    return {"metrics": metrics}
+
+
+def _explanation_result(data, status):
+    metrics = _response_metrics(data.get("metrics")) if isinstance(data, dict) else {}
     trace_id = data.get("trace_id") if isinstance(data, dict) else None
     valid_trace = isinstance(trace_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", trace_id)
     if status != 200:
         status = status if status in EXPLAIN_ERRORS else 502
-        error = {"error": EXPLAIN_ERRORS[status]}
+        error = {"error": EXPLAIN_ERRORS[status], **metrics}
+        if status == 422 and metrics.get("metrics", {}).get("status") == "thinking_rejected":
+            error["error"] = "模型無法接受這次思考模式的請求，可改用快速解讀。"
         if valid_trace:
             error["trace_id"] = trace_id
         return error, status
@@ -106,7 +136,36 @@ def explain_record(record_id: str, db_path, load_center) -> tuple[dict, int]:
             or not all(isinstance(data.get(key), list) and all(isinstance(s, str) for s in data[key])
                        for key in list_keys)):
         return {"error": EXPLAIN_ERRORS[502]}, 502
-    return {key: data[key] for key in ("trace_id", "conclusion", *list_keys)}, 200
+    return {**{key: data[key] for key in ("trace_id", "conclusion", *list_keys)}, **metrics}, 200
+
+
+def _read_explanation_stream(response, on_event):
+    invalid = ({"error": EXPLAIN_ERRORS[502]}, 502)
+    if response.headers.get_content_type() != "application/x-ndjson":
+        return invalid
+    deadline = time.monotonic() + EXPLAIN_STREAM_TIMEOUT
+    received = 0
+    while time.monotonic() < deadline:
+        line = response.readline(MAX_RESPONSE_BYTES + 1)
+        received += len(line)
+        if not line.endswith(b"\n") or len(line) > MAX_RESPONSE_BYTES or received > 2 * 1024 * 1024:
+            return invalid
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return invalid
+        kind = event.get("type") if isinstance(event, dict) else None
+        if kind in ("start", "waiting"):
+            on_event({"type": kind})
+        elif kind == "reasoning" and isinstance(event.get("text"), str):
+            on_event({"type": kind, "text": event["text"]})
+        elif kind == "result":
+            return _explanation_result(event.get("data"), 200)
+        elif kind == "error" and type(event.get("status")) is int and 400 <= event["status"] < 600:
+            return _explanation_result(event.get("data"), event["status"])
+        else:
+            return invalid
+    return {"error": EXPLAIN_ERRORS[504]}, 504
 
 
 def _read_reply(response: http.client.HTTPResponse) -> str:

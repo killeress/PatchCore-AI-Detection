@@ -68,7 +68,8 @@ def test_malformed_evidence_never_falls_back_to_central_database(body, monkeypat
     with station_client("10.2.3.4") as client:
         invalid = client.post(URL, content=body, headers={"Content-Type": "application/json"})
     assert invalid.status_code == 422 and invalid.json()["trace_id"]
-    assert "CONFIDENTIAL" not in invalid.text and set(invalid.json()) == {"detail", "trace_id"}
+    assert "CONFIDENTIAL" not in invalid.text and set(invalid.json()) == {"detail", "trace_id", "metrics"}
+    assert invalid.json()["metrics"]["status"] == "invalid_evidence"
 
 
 def test_station_submission_requires_json_media_type(station_client):

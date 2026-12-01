@@ -21,12 +21,15 @@ HISTORY = json.loads(
 
 @contextmanager
 def local_model():
+    requests = []
+
     class Model(BaseHTTPRequestHandler):
         def do_POST(self):
             if self.path != "/v1/chat/completions":
                 self.send_error(404)
                 return
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
             facts = json.loads(next(m["content"] for m in request["messages"] if m["role"] == "user"))
             keys = [key for key in ("record.total_images", "record.processing_seconds")
                     if facts.get(key) is not None]
@@ -49,7 +52,7 @@ def local_model():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}/v1"
+            yield f"http://127.0.0.1:{server.server_port}/v1", requests
         finally:
             server.shutdown()
             thread.join()
@@ -71,11 +74,28 @@ def golden_client(tmp_path_factory, station_client):
             with station_client("192.168.0.10") as client:
                 yield client, database
         else:
-            with local_model() as url:
+            with local_model() as (url, _):
                 env.setenv("CAPI_ASSISTANT_LLM_BASE_URL", url)
                 env.setenv("CAPI_ASSISTANT_LLM_API_KEY", "test")
                 with station_client("192.168.0.10") as client:
                     yield client, database
+
+
+def test_only_station_qwen_requests_non_thinking_mode(monkeypatch, station_client):
+    with local_model() as (url, requests):
+        monkeypatch.setenv("CAPI_ASSISTANT_LLM_BASE_URL", url)
+        monkeypatch.setenv("CAPI_ASSISTANT_LLM_API_KEY", "test")
+        for model in ("Qwen-27B", "other-model"):
+            monkeypatch.setenv("CAPI_ASSISTANT_LLM_MODEL", model)
+            with station_client() as client:
+                response = client.post("/v1/records/1/explain", json={"evidence": {"record.total_images": 3}})
+                assert response.status_code == 200, response.text
+
+    qwen, other = requests
+    assert qwen["model"] == "Qwen-27B"
+    assert qwen["chat_template_kwargs"] == {"enable_thinking": False}
+    assert other["model"] == "other-model"
+    assert "chat_template_kwargs" not in other
 
 
 @pytest.mark.parametrize("row", HISTORY, ids=[f"history-{row['id']}" for row in HISTORY])

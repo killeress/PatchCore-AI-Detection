@@ -21,6 +21,19 @@ class Selection(BaseModel):
     next_checks: list[Check] = Field(min_length=1, max_length=3)
 
 
+class TokenUsage(BaseModel):
+    prompt_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
+    reasoning_tokens: int | None = Field(default=None, ge=0)
+
+
+class RunMetrics(BaseModel):
+    latency_ms: int = Field(ge=0)
+    status: str
+    token_usage: TokenUsage | None = None
+
+
 class Explanation(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -29,11 +42,13 @@ class Explanation(BaseModel):
     next_checks: list[str]
     missing_data: list[str]
     trace_id: str
+    metrics: RunMetrics | None = None
 
 
 class ErrorResponse(BaseModel):
     detail: str
     trace_id: str
+    metrics: RunMetrics | None = None
 
 
 CHECKS = {

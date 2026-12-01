@@ -83,7 +83,31 @@
         if (modelNotice) decision = '檢測未完成 · 需要重新訓練模型';
         return {events, specs, timings, models: [...models.values()], alerts: [...alerts.values()], decision, overview, report, modelNotice};
     }
-    if (typeof module !== 'undefined' && module.exports) module.exports = {parseLog, describe, missingModelNotice};
+    async function readExplanationStream(response, onThought) {
+        if (!response.body || !response.body.getReader) throw new Error('此瀏覽器無法讀取串流，請使用快速解讀。');
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
+        try {
+            while (true) {
+                const {value, done} = await reader.read();
+                pending += done ? decoder.decode() : decoder.decode(value, {stream: true});
+                const lines = pending.split('\n');
+                pending = lines.pop();
+                for (const line of lines) {
+                    if (!line.trim()) continue;
+                    const event = JSON.parse(line);
+                    if (event.type === 'reasoning') onThought(event.text);
+                    if (event.type === 'result' || event.type === 'error') return event.data;
+                }
+                if (done) throw new Error('串流中斷，尚未收到完整的判定說明。');
+            }
+        } finally {
+            try { await reader.cancel(); } finally { reader.releaseLock(); }
+        }
+    }
+
+    if (typeof module !== 'undefined' && module.exports) module.exports = {parseLog, describe, missingModelNotice, readExplanationStream};
     if (typeof document === 'undefined') return;
     document.querySelectorAll('[data-inference-error]').forEach(card => {
         const original = card.querySelector('[data-error-raw]');
@@ -94,42 +118,105 @@
         const details = disclosure(card, '原始錯誤（供查修）');
         details.append(original);
     });
+    function showRunMetrics(footer, data, started) {
+        if (!footer) return;
+        const metrics = data?.metrics;
+        const elapsed = node('strong', `耗時 ${((performance.now() - started) / 1000).toFixed(2)} 秒`);
+        elapsed.title = '從按下解讀到收到結果的時間。';
+        if (metrics) elapsed.title += `解讀服務處理 ${(metrics.latency_ms / 1000).toFixed(2)} 秒。`;
+        footer.replaceChildren(elapsed);
+        const usage = metrics?.token_usage;
+        if (metrics?.status === 'cached' || metrics?.status === 'no_evidence') {
+            const source = metrics.status === 'cached' ? '快取' : '未呼叫模型';
+            footer.append(node('span', `本次 0 tokens（${source}）`));
+        } else if (usage) {
+            const number = n => n.toLocaleString('zh-TW');
+            const reasoning = Number.isInteger(usage.reasoning_tokens) ? `（含思考 ${number(usage.reasoning_tokens)}）` : '';
+            footer.append(node('strong', `總計 ${number(usage.total_tokens)} tokens`),
+                node('span', `輸入 ${number(usage.prompt_tokens)} · 輸出 ${number(usage.completion_tokens)}${reasoning}`));
+        } else {
+            footer.append(node('span', 'Token 用量未回報'));
+        }
+        if (data?.trace_id) footer.append(node('span', `追蹤編號 ${data.trace_id}`, 'il-trace'));
+        footer.hidden = false;
+    }
+
     const explainButton = document.getElementById('explain-record');
     if (explainButton) explainButton.addEventListener('click', async () => {
+        if (explainButton.disabled) return;
+        const mode = document.getElementById('explain-thinking');
+        const thinking = Boolean(mode?.checked);
+        const thoughts = document.getElementById('explain-thoughts');
+        const thoughtText = document.getElementById('explain-thought-text');
         const status = document.getElementById('explain-status');
         const result = document.getElementById('explain-result');
+        const footer = document.getElementById('explain-meta');
+        const started = performance.now();
+        let data, thoughtNode;
         explainButton.disabled = true;
+        explainButton.textContent = '解讀中…';
+        if (mode) mode.disabled = true;
+        if (footer) footer.hidden = true;
+        if (thoughts) {
+            thoughts.hidden = !thinking;
+            thoughts.open = thinking;
+            thoughtText.textContent = '等待模型輸出…';
+        }
         result.hidden = true;
         result.replaceChildren();
+        status.dataset.state = 'loading';
         status.textContent = '正在讀取判定證據並產生解讀…';
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 30000);
+        const timeout = setTimeout(() => controller.abort(), thinking ? 140000 : 30000);
         try {
-            const response = await fetch(explainButton.dataset.url, {method: 'POST', signal: controller.signal});
-            const data = await response.json();
-            if (!response.ok) {
-                const trace = data.trace_id ? `（追蹤編號 ${data.trace_id}）` : '';
+            const url = explainButton.dataset.url + (thinking ? '/stream' : '');
+            const response = await fetch(url, {method: 'POST', signal: controller.signal});
+            if (thinking && response.ok) {
+                data = await readExplanationStream(response, text => {
+                    if (!thoughtNode) {
+                        status.textContent = '模型思考中…';
+                        thoughtNode = document.createTextNode('');
+                        thoughtText.replaceChildren(thoughtNode);
+                    }
+                    const atBottom = thoughtText.scrollTop + thoughtText.clientHeight >= thoughtText.scrollHeight - 16;
+                    thoughtNode.appendData(text);
+                    if (atBottom) thoughtText.scrollTop = thoughtText.scrollHeight;
+                });
+            } else {
+                data = await response.json();
+            }
+            if (!response.ok || data.error) {
+                const trace = !footer && data.trace_id ? `（追蹤編號 ${data.trace_id}）` : '';
                 throw new Error((data.error || 'AI 解讀服務暫時無法使用。') + trace);
             }
-            result.append(node('strong', '判定說明'), node('p', data.conclusion));
+            if (thinking) {
+                if (!thoughtNode) thoughtText.textContent = '模型未提供思考文字。';
+                thoughts.open = false;
+            }
+            result.append(node('strong', '判定說明'), node('p', data.conclusion, 'il-conclusion'));
             for (const [key, label] of [['evidence_chain', '判定依據'], ['next_checks', '建議查核'], ['missing_data', '未保存的資料']]) {
                 if (!data[key].length) continue;
                 const list = node('ul');
                 data[key].forEach(text => list.append(node('li', text)));
                 result.append(node('strong', label), list);
             }
-            result.append(node('small', `追蹤編號 ${data.trace_id}`));
+            if (!footer) result.append(node('small', `追蹤編號 ${data.trace_id}`));
             result.hidden = false;
+            status.dataset.state = 'done';
             status.textContent = '解讀完成';
             explainButton.textContent = '重新解讀';
         } catch (error) {
             let message = error.message;
             if (error.name === 'AbortError') message = 'AI 解讀逾時，請稍後重試。';
             else if (error instanceof TypeError || error instanceof SyntaxError) message = '無法取得 AI 解讀，請稍後重試。';
+            if (thinking && !thoughtNode) thoughts.hidden = true;
+            status.dataset.state = 'error';
             status.textContent = message + ' 可繼續查看本頁的推論紀錄。';
             explainButton.textContent = '重試 AI 解讀';
         } finally {
             clearTimeout(timeout);
+            showRunMetrics(footer, data, started);
+            if (mode) mode.disabled = false;
             explainButton.disabled = false;
         }
     });
