@@ -336,6 +336,14 @@ start_server() {
     echo ""
     echo "Starting server in background..."
 
+    # 本機安裝程式會寫入這個 bind 設定，其他設備由 Web 讀取中央帳號中心位置。
+    local local_ai_config=/etc/systemd/system/capi-ai-assistant.service.d/local.env
+    if [ -z "${CAPI_AI_ASSISTANT_URL+x}" ] && [ -r "$local_ai_config" ] &&
+       grep -Fxq 'CAPI_ASSISTANT_BIND_IP=127.0.0.1' "$local_ai_config"; then
+        export CAPI_AI_ASSISTANT_URL=http://127.0.0.1:8765
+        echo "  AI 解讀服務 : $CAPI_AI_ASSISTANT_URL"
+    fi
+
     # 建立獨立 session，Ctrl+C 只停止目前的 log tail，不傳給背景 Server。
     if command -v setsid >/dev/null 2>&1; then
         nohup setsid "$PYTHON" capi_server.py --config "$CONFIG_FILE" \

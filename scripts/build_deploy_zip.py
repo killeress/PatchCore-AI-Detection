@@ -29,7 +29,15 @@ VERSION_FILE = PROJECT_ROOT / "VERSION"
 CHANGELOG_FILE = PROJECT_ROOT / "CHANGELOG.md"
 GIT_SAFE_DIR = PROJECT_ROOT.as_posix()
 
+# Stations assemble bounded SQLite evidence locally. The central FastAPI service
+# and its model dependencies have a separate deployment.
+STATION_ASSISTANT_FILES = (
+    "ai_assistant/__init__.py",
+    "ai_assistant/evidence_builder.py",
+)
+
 CODE_FILES = [
+    *STATION_ASSISTANT_FILES,
     "capi_version.py",
     "capi_auto_model_switch.py",
     "capi_config.py",
@@ -97,7 +105,6 @@ CODE_FILES = [
     "templates/dashboard_v3.html",
     "templates/_gpu_notice.html",
     "templates/debug_inference.html",
-    "templates/debug_llm.html",
     "templates/_debug_white_spot.html",
     "templates/_debug_white_spot.js",
     "templates/_white_frame_result.html",
@@ -188,6 +195,7 @@ PATCH_UTILITY_FILES = [
 ]
 
 PATCH_DEPLOY_ROOT_FILES = {
+    *STATION_ASSISTANT_FILES,
     "configs/aapi_mes_defect_codes.json",
     "VERSION",
     "CHANGELOG.md",
@@ -603,8 +611,16 @@ def _patch_files(changed_files: list[str] | None = None) -> tuple[list[str], lis
     if changed_files is None:
         changed_files = _git_changed_files()
 
+    # A station can receive its first evidence-client update as a delta patch.
+    # Ship the package and builder together whenever a caller or either file changes.
+    changed_files = [rel.replace("\\", "/") for rel in changed_files]
+    if {"capi_web.py", "capi_local_llm.py", *STATION_ASSISTANT_FILES}.intersection(changed_files):
+        missing = [rel for rel in STATION_ASSISTANT_FILES if not (PROJECT_ROOT / rel).is_file()]
+        if missing:
+            raise FileNotFoundError(f"required station evidence files missing: {', '.join(missing)}")
+        changed_files = [*changed_files, *STATION_ASSISTANT_FILES]
+
     for rel in [*changed_files, *PATCH_UTILITY_FILES]:
-        rel = rel.replace("\\", "/")
         if rel in seen:
             continue
         seen.add(rel)

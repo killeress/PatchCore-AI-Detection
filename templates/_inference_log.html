@@ -1,6 +1,12 @@
 <link rel="stylesheet" href="/static/css/inference-log.css">
+<section class="il il-explain card {{ 'il-light white-panel' if log_light else '' }}" aria-label="AI 判定解讀">
+  <button type="button" id="explain-record" data-url="/api/record/{{ detail.id | int }}/explain"
+          aria-controls="explain-result">AI 解讀此筆判定</button>
+  <span id="explain-status" role="status"></span>
+  <div id="explain-result" hidden></div>
+</section>
 {% if detail.inference_log %}
-<section class="il card {{ 'il-light white-panel' if log_light else '' }}" aria-label="推論 Log">
+<section class="il il-log card {{ 'il-light white-panel' if log_light else '' }}" aria-label="推論 Log">
   <button type="button" class="il-toggle" aria-expanded="false" aria-controls="log-panel">› &nbsp; 推論 Log <small>（點擊展開）</small></button>
   <div id="log-panel" hidden>
     <div class="il-toolbar">

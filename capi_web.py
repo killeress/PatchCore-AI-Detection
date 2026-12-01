@@ -4768,12 +4768,6 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             elif path == "/api/retrain-pool/file":
                 self._handle_retrain_pool_file(query)
                 return
-            elif path == "/debug/llm":
-                template = self.jinja_env.get_template("debug_llm.html")
-                self._send_response(200, template.render(
-                    request_path=path, endpoint=capi_local_llm.CHAT_COMPLETIONS_URL,
-                    probe=capi_local_llm.PROBE_REQUEST,
-                ))
             elif path == "/debug/scratch-batch":
                 self._handle_scratch_batch_page(path, query)
                 return
@@ -4966,6 +4960,12 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 if self._require_settings_user(api=True):
                     self._handle_auto_model_switch_rule_delete()
                 return
+            elif path.startswith("/api/record/") and path.endswith("/explain"):
+                record_id_str = path[len("/api/record/"):-len("/explain")]
+                result, status = capi_local_llm.explain_record(
+                    record_id_str, getattr(self.db, "db_path", None), self._load_central_account_location,
+                )
+                self._send_json(result, status=status, headers={"Cache-Control": "no-store"})
             elif path.startswith("/api/record/") and path.endswith("/rerun"):
                 record_id_str = path.split("/api/record/")[1].split("/rerun")[0]
                 self._handle_rerun_trigger(record_id_str)

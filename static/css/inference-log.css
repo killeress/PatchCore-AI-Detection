@@ -1,5 +1,10 @@
 .il{--il-bg:var(--surface,#1e293b);--il-text:var(--text,#e2e8f0);--il-muted:var(--text-muted,#94a3b8);--il-border:var(--border,#334155);color:var(--il-text);position:relative}
 .il.il-light{--il-bg:#fff;--il-text:#1e293b;--il-muted:#64748b;--il-border:#e2e8f0}
+.il-explain{line-height:1.6;overflow-wrap:anywhere}
+.il-explain button:disabled{cursor:wait;opacity:.7}
+#explain-status{margin-inline-start:.5rem;font-size:.875rem}
+#explain-result{margin-top:.75rem}
+#explain-result ul{padding-inline-start:1.5rem;margin:.25rem 0 .75rem}
 .il [hidden]{display:none!important}
 .il button,.il input,.il select{font:inherit;color:inherit}
 .il button{cursor:pointer;border:1px solid var(--il-border);border-radius:7px;background:var(--il-bg);padding:6px 10px}

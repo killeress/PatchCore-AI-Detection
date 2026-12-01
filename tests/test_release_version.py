@@ -152,6 +152,22 @@ def test_release_includes_carux_report_module(codeonly):
     assert "capi_carux_report.py" in build_deploy_zip._release_files(codeonly=codeonly)
 
 
+def test_station_releases_ship_only_the_shared_evidence_modules():
+    from scripts import build_deploy_zip as builder
+
+    expected = {"ai_assistant/__init__.py", "ai_assistant/evidence_builder.py"}
+    for codeonly in (True, False):
+        builder._validate_required_code_files(codeonly=codeonly)
+        selected = builder._release_files(codeonly=codeonly)
+        assert {path for path in selected if path.startswith("ai_assistant/")} == expected
+
+    changed = ["capi_local_llm.py", "ai_assistant/app.py", "ai_assistant/requirements.txt",
+               "ai_assistant/tests/test_evidence_builder.py"]
+    selected, skipped = builder._patch_files(changed)
+    assert {path for path in selected if path.startswith("ai_assistant/")} == expected
+    assert set(skipped) == set(changed[1:])
+
+
 def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(tmp_path, monkeypatch):
     from scripts import build_deploy_zip
 

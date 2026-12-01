@@ -1,0 +1,215 @@
+"""Isolation, field selection and missing-data behavior on current and legacy records."""
+
+import json
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from ai_assistant.evidence_builder import RecordNotFound, build_evidence, validate_evidence
+
+
+@pytest.mark.parametrize("facts", [
+    {}, [], {"record.raw_log": "text"}, {"record.total_images": True}, {"tile.1.is_dust": 1},
+    {"record.final_result": "ERR:SECRET"}, {"record.final_result": "NG\nextra text"},
+    {"tile.0.score": .2}, {"tile.7.score": .2}, {"image.4.is_ng": True},
+    {"tile.01.score": .2}, {"tile.1.score": float("nan")}, {"tile.1.score": float("inf")},
+    {"tile.1.image_index": 4}, {"record.ng_images": .5}, {"image.1.result_id": 0},
+    {"tile.1.tile_id": 2**80}, {"within_spec.reason": {"secret": 123}},
+    {"within_spec.status": ["within_spec"]}, {"within_spec.source": "x" * 256},
+])
+def test_wire_contract_rejects_unknown_fields_and_types(facts):
+    with pytest.raises(ValueError):
+        validate_evidence(facts)
+
+
+def test_partial_wire_evidence_round_trip():
+    facts = {
+        "record.final_result": "OK-i", "record.total_images": 3, "record.has_error": False,
+        "within_spec.reason": "未符合規格內條件", "within_spec.threshold_mm": None,
+        "image.3.result_id": 12, "tile.6.image_index": 3, "tile.6.tile_id": -1,
+        "tile.6.score_threshold": .23, "tile.6.detector": "patchcore",
+    }
+    assert validate_evidence(json.loads(json.dumps(facts))) == facts
+
+
+def test_bounded_snapshot_from_current_tables(tmp_path):
+    db_path = tmp_path / "case #.db"
+    log = (
+        "SECRET-PATH " * 2000
+        + "\n[WITHIN_SPEC_INFERENCE] 原始 AI=NG，一般缺陷已執行規格內檢查，結果=not_within_spec；整片判定合併側拍結果"
+        + "\n  matched_machine=SECRET-MACHINE；target_tiles=3；evaluated_tiles=2"
+        + "\n  明細：SECRET-URL"
+    )
+    detail = {
+        "inference_auto_decision": {"status": "not_within_spec", "reason": "未符合規格內條件"},
+        "panel_totals": [
+            {"within": True, "max_size_mm": 0.1},
+            {"within": False, "max_size_mm": 0.4, "threshold_mm": 0.3},
+        ],
+        "panel_summary": {"non_dot_residue_count": 0, "missed_dot_tile_count": 1},
+        "raw_data": "SECRET-DETAIL" * 5000,
+    }
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript("""
+            CREATE TABLE inference_records (id INTEGER PRIMARY KEY, ai_judgment, machine_judgment,
+                total_images, ng_images, omit_overexposed, error_message, inference_log, glass_id);
+            CREATE TABLE image_results (id INTEGER PRIMARY KEY, record_id, is_ng, max_score, image_path);
+            CREATE TABLE tile_results (id INTEGER PRIMARY KEY, image_result_id, tile_id,
+                is_anomaly, is_dust, score, dust_iou, decision_context);
+            CREATE TABLE within_spec_review_log (id INTEGER PRIMARY KEY, inference_record_id,
+                suggested, source, reason, detail_json);
+        """)
+        db.execute("INSERT INTO inference_records VALUES (1, 'NG', 'NG', 4, 1, 0, '', ?, 'SECRET-ID')", (log,))
+        db.executemany("INSERT INTO image_results VALUES (?, 1, ?, ?, 'SECRET-IMG')",
+                       [(1, 0, .02), (2, 0, .5), (3, 1, .84), (4, 0, .7)])
+        db.execute("INSERT INTO image_results VALUES (5, 2, 1, 99, 'OTHER CASE')")
+        db.executemany("INSERT INTO tile_results VALUES (?, 3, ?, ?, ?, ?, ?, ?)", [
+            (1, 9, 0, 0, .1, .2, ""),
+            (2, 10, 1, 1, .99, .95, "invalid"),
+            (3, 11, 1, 0, .84, .02, '{"score_threshold":0.6,"detector":"patchcore","extra":"SECRET-CONTEXT"}'),
+        ])
+        db.execute("INSERT INTO within_spec_review_log VALUES (1, 1, 0, 'inference', '', ?)", (json.dumps(detail),))
+        db.execute("INSERT INTO within_spec_review_log VALUES (2, 1, 1, 'review', 'SECRET-TEXT', '{}')")
+    before = db_path.read_bytes()
+    evidence = build_evidence(db_path, 1)
+    assert validate_evidence(json.loads(json.dumps(evidence))) == evidence
+    assert evidence["record.final_result"] == "NG"
+    assert evidence["record.has_error"] is False
+    assert evidence["image.1.max_score"] == .84
+    assert evidence["image.1.is_ng"] is True
+    assert evidence["image.1.result_id"] == 3
+    assert "image.4.is_ng" not in evidence
+    assert evidence["tile.1.image_index"] == 1
+    assert evidence["tile.1.tile_id"] == 11
+    assert evidence["tile.1.score_threshold"] == .6
+    assert evidence["tile.1.detector"] == "patchcore"
+    assert evidence["tile.2.is_dust"] is True
+    assert "tile.2.score_threshold" not in evidence
+    assert "tile.3.is_dust" not in evidence
+    assert evidence["within_spec.source"] == "inference"
+    assert evidence["within_spec.suggested"] is False
+    assert evidence["within_spec.reason"] == "未符合規格內條件"
+    assert evidence["within_spec.max_size_mm"] == .4
+    assert evidence["within_spec.threshold_mm"] == .3
+    assert evidence["within_spec.non_dot_residue_count"] == 0
+    assert evidence["within_spec.missed_dot_tile_count"] == 1
+    assert evidence["log.within_spec_status"] == "not_within_spec"
+    assert evidence["log.within_spec_scope"] == "front"
+    assert evidence["log.target_tiles"] == 3
+    assert evidence["log.evaluated_tiles"] == 2
+    assert "SECRET" not in json.dumps(evidence) and "OTHER CASE" not in json.dumps(evidence)
+    assert db_path.read_bytes() == before
+
+
+def test_missing_tables_and_unstructured_error_are_safe(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE inference_records(id INTEGER PRIMARY KEY, ai_judgment TEXT)")
+        db.execute("INSERT INTO inference_records VALUES (7, 'ERR:INFERENCE_FAILED (SECRET host/path)')")
+    facts = build_evidence(db_path, 7)
+    assert facts["record.final_result"] == "ERR:INFERENCE_FAILED"
+    assert all(value is None for key, value in facts.items() if key != "record.final_result")
+    with pytest.raises(RecordNotFound):
+        build_evidence(db_path, 8)
+    missing_db = tmp_path / "missing.db"
+    with pytest.raises(sqlite3.OperationalError):
+        build_evidence(missing_db, 8)
+    assert not missing_db.exists()
+    empty = tmp_path / "empty.db"
+    empty.touch()
+    with pytest.raises(sqlite3.OperationalError):
+        build_evidence(empty, 8)
+
+
+def test_corrupt_review_and_unrelated_log_lines(tmp_path):
+    db_path = tmp_path / "bad-fields.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript("""
+            CREATE TABLE inference_records (id INTEGER PRIMARY KEY, ai_judgment TEXT, inference_log TEXT);
+            CREATE TABLE within_spec_review_log (id INTEGER PRIMARY KEY, inference_record_id,
+                suggested INTEGER, source TEXT, reason TEXT, detail_json TEXT);
+            INSERT INTO inference_records VALUES (1, 'OK-s', 'unknown text target_tiles=42；evaluated_tiles=42');
+            INSERT INTO within_spec_review_log VALUES (1, 1, 1, 'review', 'SECRET free text', '{bad');
+        """)
+    facts = build_evidence(db_path, 1)
+    assert facts["record.final_result"] == "OK-s"
+    assert facts["within_spec.source"] == "review"
+    assert facts["within_spec.suggested"] is True
+    assert "within_spec.reason" not in facts
+    assert "within_spec.status" not in facts
+    assert "log.target_tiles" not in facts
+    assert facts["log.recognized_event_in_excerpt"] is False
+
+
+def test_regenerated_calculation_keeps_its_own_provenance(tmp_path):
+    db_path = tmp_path / "regenerated.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE inference_records(id INTEGER PRIMARY KEY, ai_judgment, inference_log)")
+        db.execute("CREATE TABLE within_spec_review_log(id INTEGER PRIMARY KEY, inference_record_id, "
+                   "source, suggested, detail_json)")
+        db.execute("INSERT INTO inference_records VALUES (1, 'NG', ?)", (
+            "[WITHIN_SPEC_INFERENCE] 原始 AI=NG，已執行規格內檢查，結果=not_within_spec",
+        ))
+        # The UI saves a recalculation with the same source; a later record cannot
+        # override the authoritative inference note attached to the main row.
+        for suggested, status in [(0, "not_within_spec"), (1, "within_spec")]:
+            detail = {"inference_auto_decision": {"status": status}}
+            db.execute("INSERT INTO within_spec_review_log(inference_record_id, source, suggested, detail_json) "
+                       "VALUES (1, 'inference', ?, ?)", (suggested, json.dumps(detail)))
+    facts = build_evidence(db_path, 1)
+    assert facts["record.final_result"] == "NG"
+    assert facts["log.within_spec_status"] == "not_within_spec"
+    assert facts["within_spec.status"] == "within_spec"
+    assert facts["within_spec.source"] == "inference"
+
+
+def test_station_sqlite_without_json_functions(tmp_path, monkeypatch):
+    from ai_assistant.evidence_builder import _LEGACY_DETAIL_BYTES
+
+    db_path = tmp_path / "legacy-json.db"
+    summary = {"inference_auto_decision": {"status": "not_within_spec", "reason": "未符合規格內條件"},
+               "panel_summary": {"missed_dot_tile_count": 2},
+               "panel_totals": [{"within": False, "max_size_mm": .4, "threshold_mm": .3}]}
+    raw = [
+        json.dumps(summary), "{broken", json.dumps(dict(summary, diagnostics="X" * _LEGACY_DETAIL_BYTES)),
+        json.dumps({"inference_auto_decision": {"reason": ["sensitive"], "status": {"bad": 1}}}),
+        '{"panel_summary":{"missed_dot_tile_count":NaN}}',
+    ]
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript("""
+            CREATE TABLE inference_records (id INTEGER PRIMARY KEY, ai_judgment);
+            CREATE TABLE within_spec_review_log (id INTEGER PRIMARY KEY, inference_record_id, source, suggested, detail_json);
+        """)
+        for i, saved in enumerate(raw, 1):
+            db.execute("INSERT INTO inference_records VALUES (?, 'NG')", (i,))
+            db.execute("INSERT INTO within_spec_review_log VALUES (?, ?, 'inference', 0, ?)", (i, i, saved))
+    modern = [build_evidence(db_path, i) for i in range(1, len(raw) + 1)]
+
+    class NoJSON(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if "json_valid(" in sql:
+                raise sqlite3.OperationalError("no such function: json_valid")
+            return super().execute(sql, *args)
+
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, **kw, factory=NoJSON))
+    legacy = [build_evidence(db_path, i) for i in range(1, len(raw) + 1)]
+    for i in (0, 1, 3, 4):
+        assert legacy[i] == modern[i]
+    assert legacy[0]["within_spec.max_size_mm"] == .4 and legacy[0]["within_spec.missed_dot_tile_count"] == 2
+    assert modern[2]["within_spec.status"] == "not_within_spec"
+    assert {k: v for k, v in legacy[2].items() if k.startswith("within_spec.")} == {
+        "within_spec.source": "inference", "within_spec.suggested": False}
+
+
+def test_budget_stops_legacy_full_scan(tmp_path, monkeypatch):
+    db_path = tmp_path / "unindexed.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("CREATE TABLE inference_records(id INTEGER PRIMARY KEY, ai_judgment)")
+        db.execute("INSERT INTO inference_records VALUES (1, 'NG')")
+        db.execute("CREATE TABLE image_results(id INTEGER PRIMARY KEY, record_id, max_score)")
+        db.executemany("INSERT INTO image_results VALUES (?, 1, ?)", ((i, i / 1000) for i in range(1, 1001)))
+    monkeypatch.setattr("ai_assistant.evidence_builder._QUERY_BUDGET_SECONDS", 0)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        build_evidence(db_path, 1)

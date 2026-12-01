@@ -12,11 +12,12 @@ import numpy as np
 
 from capi_config import normalize_side_white_params
 
-ALGORITHM = "side-white-cv-v7"
+ALGORITHM = "side-white-cv-v8"
 logger = logging.getLogger("capi.side_white")
 _SIDE_NAME = re.compile(r"^(.*?)SW0F00000(_?\d{6})?$", re.IGNORECASE)
 _FRONT_NAME = re.compile(r"^(.*?)W0F00000(_?\d{6})?$", re.IGNORECASE)
 _IMAGE_EXTENSIONS = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp"}
+_PANEL_EDGES = ("top", "right", "bottom", "left")
 
 
 def inspect_side_white_folder(folder, output_dir, *, rotate_180=False, params=None, context=None,
@@ -128,6 +129,53 @@ def _curved_panel_edge(edge, start, end, radius, limit):
     return chord, curve, diagnostics
 
 
+def _ordered_panel_corners(outline):
+    top, bottom = np.array_split(outline[np.argsort(outline[:, 1])], 2)
+    return np.array([top[np.argmin(top[:, 0])], top[np.argmax(top[:, 0])],
+                     bottom[np.argmax(bottom[:, 0])], bottom[np.argmin(bottom[:, 0])]], np.float32)
+
+
+def _panel_background_threshold(blurred, otsu):
+    border = np.concatenate((blurred[0], blurred[-1], blurred[:, 0], blurred[:, -1]))
+    background = float(np.median(border))
+    mad = float(np.median(np.abs(border - background)))
+    # Use this frame's background noise and contrast. A quarter of the Otsu gap
+    # keeps headroom for a shadow while staying above the typical dark surround.
+    return int(np.ceil(background + max(3 * 1.4826 * mad, (otsu - background) * .25)))
+
+
+def _shadow_panel_outline(blurred, seed, coarse, threshold, failure, radius):
+    """Grow the same Otsu component into dim panel pixels above the surrounding background."""
+    _, mask = cv2.threshold(blurred, threshold, 255, cv2.THRESH_BINARY)
+    _, _, _, (x, y, w, h) = cv2.floodFill(mask, None, tuple(map(int, seed[0, 0])), 127, flags=8)
+    if x == 0 or y == 0 or x + w == blurred.shape[1] or y + h == blurred.shape[0]:
+        return None
+    component = cv2.compare(mask[y:y + h, x:x + w], 127, cv2.CMP_EQ)
+    # Ignore holes already inside the bright seed. A newly enclosed dark gap
+    # means the growth reached a surrounding fixture through a bright bridge.
+    cv2.drawContours(component, [seed], -1, 255, cv2.FILLED, offset=(-x, -y))
+    contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x, y))
+    grown = contours[0]
+    area = cv2.contourArea(grown)
+    if area - cv2.countNonZero(component) > .2 * (area - cv2.contourArea(seed)):
+        return None
+    outline = cv2.approxPolyDP(grown, .015 * cv2.arcLength(grown, True), True).reshape(-1, 2)
+    if len(outline) != 4 or not cv2.isContourConvex(outline):
+        return None
+    if failure.get("edge"):
+        # Retry only when the new contour actually extends outward on the
+        # failed edge. A notch, excessive bow, or a failed line fit by itself
+        # is not evidence that Otsu clipped the panel.
+        old, new = _ordered_panel_corners(coarse), _ordered_panel_corners(outline)
+        i = _PANEL_EDGES.index(failure["edge"])
+        ends = [i, (i + 1) % 4]
+        dx, dy = old[ends[1]] - old[i]
+        outward = np.array([dy, -dx]) / np.hypot(dx, dy)
+        if np.max((new[ends] - old[ends]) @ outward) < radius * .5:
+            return None
+    return outline
+
+
 def detect_panel_quad(gray: np.ndarray, *, source_name="", view="unknown", rotate_180=False,
                       localization=None) -> np.ndarray:
     """Return TL/TR/BR/BL; optionally expose validated curved boundary evidence."""
@@ -135,26 +183,79 @@ def detect_panel_quad(gray: np.ndarray, *, source_name="", view="unknown", rotat
         diagnostics = {"source_image": source_name, "view": view, "stage": stage,
                        "image_size": [gray.shape[1], gray.shape[0]],
                        "rotation_applied": bool(rotate_180), **metrics}
-        logger.warning("[SIDE_WHITE_LOCALIZATION] status=failed reason=%s details=%s", reason, diagnostics)
-        if "edge" in metrics:
+        if stage == "edge_fit":
             reason += (f"（{metrics['edge']} 邊，p95={metrics['residual_p95_px']:.2f}px，"
                        f"門檻={metrics['limit_px']:.2f}px）")
         raise PanelLocalizationError(reason, diagnostics)
 
     blurred = cv2.GaussianBlur(gray, (9, 9), 1.5)
-    _, binary = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    otsu, binary = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     contour = max(contours, key=cv2.contourArea) if contours else None
-    if contour is None or cv2.contourArea(contour) < gray.size * .05:
-        fail("找不到完整白畫面面板", "foreground")
-    coarse = cv2.approxPolyDP(contour, .015 * cv2.arcLength(contour, True), True).reshape(-1, 2)
+    radius = max(8, min(65, min(gray.shape) * .025))
+    side_view = view in {"unknown", "side", "side_omit"}
+    shadow_threshold = _panel_background_threshold(blurred, otsu) if side_view else None
+
+    def fit(outline):
+        quad, edges, boundary = _fit_panel_outline(blurred, outline, radius, shadow_threshold, fail)
+        if localization is not None:
+            localization.update(edges=edges, boundary=boundary.tolist(),
+                                method="bounded_curved_edges" if len(boundary) > 4 else "straight_edges")
+        for edge in edges:
+            if edge["model"] == "quadratic":
+                logger.info("[SIDE_WHITE_LOCALIZATION] source=%s view=%s rotation=%s "
+                            "status=curved_edge details=%s", source_name, view, rotate_180, edge)
+        return quad
+
+    try:
+        if contour is None or cv2.contourArea(contour) < gray.size * .05:
+            fail("找不到完整白畫面面板", "foreground")
+        coarse = cv2.approxPolyDP(contour, .015 * cv2.arcLength(contour, True), True).reshape(-1, 2)
+        return fit(coarse)
+    except PanelLocalizationError as first:
+        if (side_view and shadow_threshold < otsu
+                and first.diagnostics["stage"] in {"coarse_quad", "edge_fit", "edge_contrast"}):
+            outline = _shadow_panel_outline(blurred, contour, coarse, shadow_threshold, first.diagnostics, radius)
+            if outline is not None:
+                try:
+                    quad = fit(outline)
+                except PanelLocalizationError as second:
+                    first.diagnostics["adaptive_failure"] = second.diagnostics
+                else:
+                    info = {"method": "background_relative", "otsu_threshold": otsu,
+                            "threshold": shadow_threshold, "initial_stage": first.diagnostics["stage"]}
+                    if localization is not None:
+                        localization["coarse_localization"] = info
+                    logger.info("[SIDE_WHITE_LOCALIZATION] source=%s view=%s status=recovered details=%s",
+                                source_name, view, info)
+                    return quad
+        logger.warning("[SIDE_WHITE_LOCALIZATION] status=failed reason=%s details=%s", first, first.diagnostics)
+        raise
+
+
+def _min_segment_edge_support(profiles, peaks, radius, shadow_threshold):
+    """Fraction of dark-to-light samples in the least supported eighth of the edge."""
+    # A sharp step dominates the brightness ramp on either side of the peak.
+    # Profiles are sampled about every half pixel, from outside the panel inward.
+    span = min(6, int(radius / 2))
+    indices = np.clip(peaks[:, None] + np.array([-3, -1, 1, 3]) * span, 0, profiles.shape[1] - 1)
+    outer, before, after, inner = np.take_along_axis(profiles, indices, axis=1).T
+    contrast = after - before - np.maximum(np.abs(before - outer), np.abs(inner - after))
+    # On a soft optical edge the total rise can still dominate any excess of
+    # the outside sample above the measured background threshold.
+    outside = profiles[:, :4].mean(axis=1)
+    inside = profiles[:, -4:].mean(axis=1)
+    broad_step = (inside > shadow_threshold) & (inside - outside >= np.maximum(1, 2 * (outside - shadow_threshold)))
+    supported = (contrast >= 1) | broad_step
+    return float(supported.reshape(8, -1).mean(axis=1).min())
+
+
+def _fit_panel_outline(blurred, coarse, radius, shadow_threshold, fail):
     if len(coarse) != 4 or not cv2.isContourConvex(coarse):
         fail("面板邊界不是完整四邊形", "coarse_quad", vertices=len(coarse))
-    top, bottom = np.array_split(coarse[np.argsort(coarse[:, 1])], 2)
-    quad = np.array([top[np.argmin(top[:, 0])], top[np.argmax(top[:, 0])],
-                     bottom[np.argmax(bottom[:, 0])], bottom[np.argmin(bottom[:, 0])]], np.float32)
+    quad = _ordered_panel_corners(coarse)
     lines, curves, edge_diagnostics = [], [], []
-    radius = max(8, min(65, min(gray.shape) * .025))
+    gray_float = blurred.astype(np.float32)
     offsets = np.linspace(-radius, radius, int(radius * 4) + 1)
     for index in range(4):
         start, end = quad[index], quad[(index + 1) % 4]
@@ -163,7 +264,7 @@ def detect_panel_quad(gray: np.ndarray, *, source_name="", view="unknown", rotat
         normal = np.array([-direction[1], direction[0]])
         centers = start + (end - start) * np.linspace(.07, .93, 400)[:, None]
         samples = centers[:, None, :] + offsets[None, :, None] * normal
-        profiles = cv2.remap(blurred.astype(np.float32), samples[:, :, 0].astype(np.float32),
+        profiles = cv2.remap(gray_float, samples[:, :, 0].astype(np.float32),
                              samples[:, :, 1].astype(np.float32), cv2.INTER_LINEAR,
                              borderMode=cv2.BORDER_REPLICATE)
         gradient = np.abs(np.gradient(profiles, axis=1))
@@ -173,7 +274,7 @@ def detect_panel_quad(gray: np.ndarray, *, source_name="", view="unknown", rotat
         line = np.array([-vy, vx, vy * x - vx * y])
         residual_p95 = float(np.percentile(np.abs(edge @ line[:2] + line[2]), 95))
         limit = max(3, radius * .1)
-        metrics = dict(edge=("top", "right", "bottom", "left")[index],
+        metrics = dict(edge=_PANEL_EDGES[index],
                        residual_p95_px=residual_p95, limit_px=limit, samples=len(edge), radius_px=radius)
         curve = None
         if residual_p95 > limit:
@@ -182,8 +283,10 @@ def detect_panel_quad(gray: np.ndarray, *, source_name="", view="unknown", rotat
             if chord is None:
                 fail("面板邊線不穩定，無法可靠定位", "edge_fit", **metrics)
             line = chord
-            logger.info("[SIDE_WHITE_LOCALIZATION] source=%s view=%s rotation=%s "
-                        "status=curved_edge details=%s", source_name, view, rotate_180, metrics)
+        if shadow_threshold is not None:
+            metrics["min_segment_support"] = _min_segment_edge_support(profiles, peaks, radius, shadow_threshold)
+            if metrics["min_segment_support"] < .5:
+                fail("面板邊線缺乏穩定的明暗交界", "edge_contrast", **metrics)
         lines.append(line)
         curves.append(curve)
         edge_diagnostics.append({"model": "quadratic" if curve is not None else "line", **metrics})
@@ -192,8 +295,8 @@ def detect_panel_quad(gray: np.ndarray, *, source_name="", view="unknown", rotat
         fail("面板邊線無法相交", "intersection")
     quad = np.array([point[:2] / point[2] for point in intersections], np.float32)
     if (not np.isfinite(quad).all() or not cv2.isContourConvex(quad)
-            or np.any(quad < -2) or np.any(quad[:, 0] > gray.shape[1] + 1)
-            or np.any(quad[:, 1] > gray.shape[0] + 1)):
+            or np.any(quad < -2) or np.any(quad[:, 0] > blurred.shape[1] + 1)
+            or np.any(quad[:, 1] > blurred.shape[0] + 1)):
         fail("面板邊界超出影像或形狀無效", "quad_validation", polygon=quad.tolist())
     if any(curve is not None for curve in curves):
         # Keep actual bowed pixels in the inspection region. A quadrilateral
@@ -203,15 +306,12 @@ def detect_panel_quad(gray: np.ndarray, *, source_name="", view="unknown", rotat
             for i, curve in enumerate(curves)
         ]).astype(np.float32)
         if (not np.isfinite(boundary).all() or np.any(boundary < -2)
-                or np.any(boundary[:, 0] > gray.shape[1] + 1)
-                or np.any(boundary[:, 1] > gray.shape[0] + 1)):
+                or np.any(boundary[:, 0] > blurred.shape[1] + 1)
+                or np.any(boundary[:, 1] > blurred.shape[0] + 1)):
             fail("面板曲線超出影像或形狀無效", "boundary_validation")
     else:
         boundary = quad
-    if localization is not None:
-        localization.update(edges=edge_diagnostics, boundary=boundary.tolist(),
-                            method="bounded_curved_edges" if len(boundary) > 4 else "straight_edges")
-    return quad
+    return quad, edge_diagnostics, boundary
 
 
 def _validated_front_quad(polygon, image_size):

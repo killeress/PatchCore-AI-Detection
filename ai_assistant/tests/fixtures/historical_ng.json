@@ -1,0 +1,62 @@
+[
+  {
+    "id": 1,
+    "ai_judgment": "NG",
+    "total_images": 3,
+    "processing_seconds": 1.9065978527069092
+  },
+  {
+    "id": 2,
+    "ai_judgment": "NG",
+    "total_images": 2,
+    "processing_seconds": 2.1205945014953613
+  },
+  {
+    "id": 3,
+    "ai_judgment": "NG",
+    "total_images": 4,
+    "processing_seconds": 2.1948020458221436
+  },
+  {
+    "id": 4,
+    "ai_judgment": "NG",
+    "total_images": 2,
+    "processing_seconds": 1.5684993267059326
+  },
+  {
+    "id": 5,
+    "ai_judgment": "NG",
+    "total_images": 3,
+    "processing_seconds": 1.6908717155456543
+  },
+  {
+    "id": 6,
+    "ai_judgment": "NG",
+    "total_images": 3,
+    "processing_seconds": 1.839123010635376
+  },
+  {
+    "id": 7,
+    "ai_judgment": "NG",
+    "total_images": 3,
+    "processing_seconds": 2.0547308921813965
+  },
+  {
+    "id": 8,
+    "ai_judgment": "NG",
+    "total_images": 2,
+    "processing_seconds": 1.3605642318725586
+  },
+  {
+    "id": 9,
+    "ai_judgment": "NG",
+    "total_images": 1,
+    "processing_seconds": 1.4351708889007568
+  },
+  {
+    "id": 10,
+    "ai_judgment": "NG",
+    "total_images": 1,
+    "processing_seconds": 2.0105650424957275
+  }
+]

@@ -118,7 +118,7 @@ AOI@<玻璃ID>;<機種ID>;<機台編號>;<機檢判定>;<AI判定>
 |---|---|
 | `/` | 即時儀表板與當班狀態 |
 | `/search` | 搜尋與匯出推論記錄 |
-| `/record/<id>` | 單筆記錄、圖片、Tile 與熱力圖 |
+| `/record/<id>`、`/v3/record/<id>` | 單筆記錄、圖片、Tile、熱力圖與按需 AI 判定解讀 |
 | `/ric` | RIC、過檢、漏檢、MES 比對與相關報表 |
 | `/ric/within-spec-logs` | 規格內複核清單與詳情 |
 | `/training` | 模型訓練入口 |
@@ -163,6 +163,7 @@ python -m pytest tests/
 - [客戶端通訊協議](./docs/client_communication_protocol.zh-TW.md)
 - [新機種模型訓練 SOP](./docs/new_system_model_training_sop.zh-TW.md)
 - [PatchCore 訓練架構](./docs/patchcore_training_architecture.zh-TW.md)
+- [單筆 AI 判定解讀的本機安裝、中央服務部署與驗收](./ai_assistant/README.md)
 - [實驗版 pull 模式自動更新流程](./docs/experimental_auto_update.zh-TW.md)
 - [Code-only 發行包打包 SOP](./docs/codeonly_release_sop.zh-TW.md)
 - [部署 ZIP 產生器](./scripts/build_deploy_zip.py)

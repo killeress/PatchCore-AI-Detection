@@ -3,6 +3,62 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {parseLog, missingModelNotice} = require('../static/js/inference-log.js');
 
+test('explanation is requested only on click, remains retryable, and renders model text literally without a log', async () => {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const source = fs.readFileSync(require.resolve('../static/js/inference-log.js'), 'utf8');
+    const url = '/api/record/17/explain';
+    const calls = [];
+    const button = {dataset: {url}, addEventListener(event, fn) { this[event] = fn; }};
+    const status = {};
+    const element = () => ({
+        children: [], append(...items) { this.children.push(...items); }, replaceChildren() { this.children = []; },
+        set innerHTML(_) { throw new Error('explanation must be rendered as text'); },
+    });
+    const result = element();
+    const document = {
+        createElement: element,
+        getElementById: id => ({'explain-record': button, 'explain-status': status, 'explain-result': result})[id],
+        querySelectorAll: () => [], querySelector: () => null,
+    };
+    const literal = '<b>source text</b>';
+    let expire;
+    vm.runInNewContext(source, {document, AbortController,
+        setTimeout: (callback, delay) => { assert.equal(delay, 30000); expire = callback; return 1; },
+        clearTimeout: () => { expire = null; },
+        window: {CAPIInferenceErrors: {missingModelNotice}},
+        fetch: async (path, init) => {
+            calls.push([path, init.method]);
+            if (calls.length === 1) return {ok: false, json: async () => ({error: '忙碌', trace_id: 'request-id'})};
+            if (calls.length === 3) return new Promise((resolve, reject) => {
+                init.signal.addEventListener('abort', () => reject(init.signal.reason));
+            });
+            return {ok: true, json: async () => ({conclusion: literal, evidence_chain: ['score = 0.5'],
+                next_checks: [], missing_data: ['比例未保存'], trace_id: 'request-id-2'})};
+        }});
+    assert.equal(calls.length, 0);
+    const first = button.click();
+    assert.equal(button.disabled, true);
+    await first;
+    assert.equal(button.disabled, false);
+    assert.equal(result.hidden, true);
+    assert.match(status.textContent, /忙碌.*request-id.*查看/);
+    assert.match(button.textContent, /重試/);
+    await button.click();
+    assert.equal(result.hidden, false);
+    assert.equal(result.children[1].textContent, literal);
+    assert.equal(result.children[3].children[0].textContent, 'score = 0.5');
+    assert.equal(result.children[5].children[0].textContent, '比例未保存');
+    assert.match(result.children.at(-1).textContent, /request-id-2/);
+    const third = button.click();
+    expire();
+    await third;
+    assert.equal(expire, null);
+    assert.match(status.textContent, /逾時/);
+    assert.equal(button.disabled, false);
+    assert.deepEqual(calls, [[url, 'POST'], [url, 'POST'], [url, 'POST']]);
+});
+
 test('stage NG counts do not become final panel decisions', () => {
     const result = parseLog('[v2] W0F00000: tiles=15 (inner=15, edge=0), NG=15, infer 0.33s\nPanel X 總耗時 57.92s | 前置=10.51s | 6 lighting(s), 6 NG');
     assert.match(result.decision, /未提供/);

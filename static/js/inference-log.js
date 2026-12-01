@@ -94,7 +94,46 @@
         const details = disclosure(card, '原始錯誤（供查修）');
         details.append(original);
     });
-    const root = document.querySelector('.il');
+    const explainButton = document.getElementById('explain-record');
+    if (explainButton) explainButton.addEventListener('click', async () => {
+        const status = document.getElementById('explain-status');
+        const result = document.getElementById('explain-result');
+        explainButton.disabled = true;
+        result.hidden = true;
+        result.replaceChildren();
+        status.textContent = '正在讀取判定證據並產生解讀…';
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 30000);
+        try {
+            const response = await fetch(explainButton.dataset.url, {method: 'POST', signal: controller.signal});
+            const data = await response.json();
+            if (!response.ok) {
+                const trace = data.trace_id ? `（追蹤編號 ${data.trace_id}）` : '';
+                throw new Error((data.error || 'AI 解讀服務暫時無法使用。') + trace);
+            }
+            result.append(node('strong', '判定說明'), node('p', data.conclusion));
+            for (const [key, label] of [['evidence_chain', '判定依據'], ['next_checks', '建議查核'], ['missing_data', '未保存的資料']]) {
+                if (!data[key].length) continue;
+                const list = node('ul');
+                data[key].forEach(text => list.append(node('li', text)));
+                result.append(node('strong', label), list);
+            }
+            result.append(node('small', `追蹤編號 ${data.trace_id}`));
+            result.hidden = false;
+            status.textContent = '解讀完成';
+            explainButton.textContent = '重新解讀';
+        } catch (error) {
+            let message = error.message;
+            if (error.name === 'AbortError') message = 'AI 解讀逾時，請稍後重試。';
+            else if (error instanceof TypeError || error instanceof SyntaxError) message = '無法取得 AI 解讀，請稍後重試。';
+            status.textContent = message + ' 可繼續查看本頁的推論紀錄。';
+            explainButton.textContent = '重試 AI 解讀';
+        } finally {
+            clearTimeout(timeout);
+            explainButton.disabled = false;
+        }
+    });
+    const root = document.querySelector('.il-log');
     if (!root) return;
     const find = selector => root.querySelector(selector);
     const raw = find('#inference-log').textContent;

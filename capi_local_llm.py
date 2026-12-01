@@ -1,8 +1,13 @@
-"""Probe the station's local chat-completions service from the Web host."""
+"""Lightweight HTTP clients for the station's model probe and explanation sidecar."""
 
 import http.client
+import ipaddress
 import json
+import os
+import re
+import sqlite3
 import time
+from contextlib import closing
 from urllib.parse import urlsplit
 
 
@@ -15,6 +20,93 @@ PROBE_REQUEST = {
 CONNECT_TIMEOUT = 5
 REPLY_TIMEOUT = 60
 MAX_RESPONSE_BYTES = 64 * 1024
+
+EXPLAIN_TIMEOUT = 27
+EXPLAIN_PORT = 8765
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(prefix) for prefix in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
+EXPLAIN_ERRORS = {
+    403: "中控服務拒絕本站的解讀請求，請確認站點網路設定。",
+    404: "中控服務找不到解讀端點，請確認服務版本與位址。",
+    429: "服務忙碌中，請稍後重試。",
+    502: "服務沒有傳回有效的判定說明。",
+    503: "服務暫時無法使用，請稍後重試。",
+    504: "服務逾時，請稍後重試。",
+}
+
+
+def _sidecar_connection(load_center):
+    override = os.environ.get("CAPI_AI_ASSISTANT_URL")
+    if override is None:
+        host, port, scheme = load_center()["ip"], EXPLAIN_PORT, "http"
+    else:
+        target = urlsplit(override)
+        if (not target.hostname or target.scheme not in ("http", "https")
+                or target.username is not None or target.password is not None
+                or target.path not in ("", "/") or target.query or target.fragment):
+            raise ValueError("Invalid assistant URL")
+        host, port, scheme = target.hostname, target.port, target.scheme
+    address = ipaddress.ip_address("127.0.0.1" if host == "localhost" else host)
+    if not address.is_loopback and not any(address in network for network in PRIVATE_NETWORKS):
+        raise ValueError("Assistant must use an intranet address")
+    client = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    return client(str(address), port, timeout=EXPLAIN_TIMEOUT)
+
+
+def explain_record(record_id: str, db_path, load_center) -> tuple[dict, int]:
+    """Assemble local read-only evidence and send it to this station's configured center."""
+    from ai_assistant.evidence_builder import RecordNotFound, build_evidence
+
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", record_id) or int(record_id) > 2**63 - 1:
+        return {"error": "推論紀錄編號無效。"}, 400
+    if not db_path:
+        return {"error": "暫時無法讀取本站推論資料庫。"}, 503
+    try:
+        evidence = build_evidence(db_path, int(record_id))
+        body = json.dumps({"evidence": evidence}, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except RecordNotFound:
+        return {"error": "本站找不到此筆推論紀錄。"}, 404
+    except (sqlite3.Error, OSError, ValueError):
+        return {"error": "暫時無法從本站推論資料庫取得有效的判定證據。"}, 503
+    try:
+        connection = _sidecar_connection(load_center)
+    except (sqlite3.Error, OSError):
+        return {"error": "暫時無法讀取本站保存的中心設定。"}, 503
+    except ValueError:
+        return {"error": "解讀服務位址無效，請確認中心 IP 或 CAPI_AI_ASSISTANT_URL。"}, 503
+    try:
+        with closing(connection):
+            connection.request("POST", f"/v1/records/{record_id}/explain", body=body,
+                               headers={"Accept": "application/json", "Content-Type": "application/json"})
+            with connection.getresponse() as response:
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                status = response.status
+    except TimeoutError:
+        return {"error": EXPLAIN_ERRORS[504]}, 504
+    except (OSError, http.client.HTTPException):
+        return {"error": EXPLAIN_ERRORS[503]}, 503
+
+    if len(raw) > MAX_RESPONSE_BYTES:
+        return {"error": EXPLAIN_ERRORS[502]}, 502
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        data = None
+    trace_id = data.get("trace_id") if isinstance(data, dict) else None
+    valid_trace = isinstance(trace_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", trace_id)
+    if status != 200:
+        status = status if status in EXPLAIN_ERRORS else 502
+        error = {"error": EXPLAIN_ERRORS[status]}
+        if valid_trace:
+            error["trace_id"] = trace_id
+        return error, status
+    list_keys = ("evidence_chain", "next_checks", "missing_data")
+    if (not valid_trace or not isinstance(data.get("conclusion"), str) or not data["conclusion"].strip()
+            or not all(isinstance(data.get(key), list) and all(isinstance(s, str) for s in data[key])
+                       for key in list_keys)):
+        return {"error": EXPLAIN_ERRORS[502]}, 502
+    return {key: data[key] for key in ("trace_id", "conclusion", *list_keys)}, 200
 
 
 def _read_reply(response: http.client.HTTPResponse) -> str:

@@ -1,0 +1,16 @@
+[Unit]
+Description=CAPI central inference explanation service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/capi-ai-assistant
+EnvironmentFile=/etc/capi-ai-assistant.env
+ExecStart=/opt/capi-ai-assistant/.venv/bin/python -m uvicorn ai_assistant.app:app --host ${CAPI_ASSISTANT_BIND_IP} --port 8765 --workers 1 --no-proxy-headers
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
