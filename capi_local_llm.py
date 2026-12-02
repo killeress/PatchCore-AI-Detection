@@ -8,7 +8,8 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from urllib.parse import urlsplit
+from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 
 CHAT_COMPLETIONS_URL = "http://10.93.129.193:8000/v1/chat/completions"
@@ -57,7 +58,42 @@ def _sidecar_connection(load_center, timeout=EXPLAIN_TIMEOUT):
     return client(str(address), port, timeout=timeout)
 
 
-def explain_record(record_id: str, db_path, load_center, *, on_request=None) -> tuple[dict, int]:
+def _build_visual_previews(evidence, visual_meta, heatmap_base_dir):
+    if not visual_meta or not heatmap_base_dir:
+        return []
+    from ai_assistant.schemas import format_tile_label
+
+    try:
+        base = Path(heatmap_base_dir).resolve()
+    except OSError:
+        return []
+    previews = []
+    for entry in visual_meta:
+        raw_path = entry.get("heatmap_path")
+        tile_key = entry.get("tile_key")
+        if not raw_path or not tile_key:
+            continue
+        try:
+            rel = Path(raw_path).resolve().relative_to(base).as_posix()
+        except (OSError, ValueError):
+            continue
+        if not rel or rel.startswith("/"):
+            continue
+        previews.append({
+            "label": format_tile_label(evidence, tile_key),
+            "url": "/heatmaps/" + quote(rel, safe="/"),
+        })
+    return previews
+
+
+def explain_record(
+    record_id: str,
+    db_path,
+    load_center,
+    *,
+    on_request=None,
+    heatmap_base_dir=None,
+) -> tuple[dict, int]:
     """Assemble local read-only evidence (+ optional tile visuals) and send to configured center."""
     from ai_assistant import evidence_builder
 
@@ -73,9 +109,11 @@ def explain_record(record_id: str, db_path, load_center, *, on_request=None) -> 
             evidence, images, visual_meta = evidence_builder.build_evidence_with_visuals(db_path, int(record_id))
         wire_payload = {"evidence": evidence, "images": images} if images else {"evidence": evidence}
         body = json.dumps(wire_payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        # Persist metadata only (never raw base64 image blobs) in the station call log.
-        snapshot_payload = {"evidence": evidence, "visual_tiles": visual_meta} if visual_meta else {"evidence": evidence}
+        # Persist metadata only (never raw base64 image blobs or filesystem paths) in the station call log.
+        sanitized_meta = [{k: v for k, v in item.items() if k != "heatmap_path"} for item in visual_meta]
+        snapshot_payload = {"evidence": evidence, "visual_tiles": sanitized_meta} if sanitized_meta else {"evidence": evidence}
         snapshot_body = json.dumps(snapshot_payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        visual_previews = _build_visual_previews(evidence, visual_meta, heatmap_base_dir)
     except evidence_builder.RecordNotFound:
         return {"error": "本站找不到此筆推論紀錄。"}, 404
     except (sqlite3.Error, OSError, ValueError):
@@ -118,7 +156,10 @@ def explain_record(record_id: str, db_path, load_center, *, on_request=None) -> 
         data = json.loads(raw)
     except (ValueError, RecursionError):
         data = None
-    return _explanation_result(data, status, target)
+    result, result_status = _explanation_result(data, status, target)
+    if result_status == 200 and visual_previews:
+        result["visual_previews"] = visual_previews
+    return result, result_status
 
 
 def _response_metrics(value):

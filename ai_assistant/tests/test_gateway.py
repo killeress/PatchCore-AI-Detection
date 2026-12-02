@@ -80,7 +80,8 @@ def test_white_frame_bypass_precedes_later_review_and_incomplete_limits_are_not_
 def test_multimodal_diagnosis_fields_and_no_hallucinated_visual_without_images():
     facts = {
         "record.final_result": "OK", "record.machine_judgment": "NG",
-        "tile.1.tile_id": 5, "tile.1.image_index": 1, "image.1.result_id": 11,
+        "image.1.result_id": 11, "image.1.lighting": "G0F00000",
+        "tile.1.tile_id": 0, "tile.1.aoi_point_number": 1, "tile.1.image_index": 1,
         "tile.1.is_aoi_coord": True, "tile.1.is_anomaly": False,
         "tile.1.score": 0.44, "tile.1.score_threshold": 0.5, "tile.1.score_ratio": 0.88,
         "tile.1.aoi_peak_distance_px": 5.0,
@@ -91,14 +92,15 @@ def test_multimodal_diagnosis_fields_and_no_hallucinated_visual_without_images()
         suspected_cause="detected_low_score",
         visual_summary="Heatmap 熱區集中且對準 AOI 座標，原圖可見微弱暗點。",
         diagnostic_summary="熱區位置吻合但分數低於門檻，初步偏向門檻偏高導致漏檢。",
-        focus_target="影像樣本 1 切片 5（核對門檻與原圖暗點）",
+        focus_target="G0F00000 · AOI 點位 #1（核對門檻與原圖暗點）",
     )
     text_only = render_explanation(facts, plan, "trace-1")
     assert text_only.suspected_cause_code == "detected_low_score"
     assert "分數偏低" in text_only.suspected_cause
     assert text_only.visual_summary == ""  # Never keep visual text when no image was sent
     assert text_only.visual_tiles == []
-    assert "優先核對：影像樣本 1 切片 5" in text_only.next_checks[0]
+    assert "優先核對：G0F00000 · AOI 點位 #1" in text_only.next_checks[0]
+    assert "G0F00000 · AOI 點位 #1" in text_only.conclusion
     assert "熱區峰值距 AOI 座標 5.0 px" in text_only.conclusion
 
     with_visual = render_explanation(
@@ -106,7 +108,7 @@ def test_multimodal_diagnosis_fields_and_no_hallucinated_visual_without_images()
         images=[{"tile_key": "tile.1", "mime_type": "image/jpeg", "data_b64": "/9j/"}],
     )
     assert with_visual.visual_summary == "Heatmap 熱區集中且對準 AOI 座標，原圖可見微弱暗點。"
-    assert with_visual.visual_tiles == ["切片 5（影像樣本 1）"]
+    assert with_visual.visual_tiles == ["G0F00000 · AOI 點位 #1"]
 
 
 def test_saved_error_is_explained_without_internal_codes():

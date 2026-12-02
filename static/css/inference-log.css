@@ -62,6 +62,10 @@
 .il-visual-badge { background: var(--il-tint); color: var(--il-accent); border: 1px solid var(--il-border); font-weight: 600; }
 #explain-result .il-conclusion, #explain-result .il-visual-summary { margin: 6px 0 16px; padding: 10px 14px; border-inline-start: 3px solid var(--il-accent); background: var(--il-tint); border-radius: 0 6px 6px 0; white-space: pre-line; line-height: 1.7; }
 #explain-result .il-visual-summary { border-inline-start-color: #38bdf8; }
+.il-visual-gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 12px; margin: 0 0 16px; }
+.il-visual-card { margin: 0; padding: 8px; border: 1px solid var(--il-border); border-radius: 8px; background: var(--il-bg); }
+.il-visual-card figcaption { margin-bottom: 6px; font-size: .82rem; font-weight: 600; color: var(--il-accent); }
+.il-visual-card img { display: block; width: 100%; height: auto; border-radius: 4px; cursor: zoom-in; }
 #explain-result ul { padding-inline-start: 1.4rem; margin: 4px 0 14px; font-size: .9rem; }
 .il-rating-form { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--il-border); font-size: .9rem; }
 .il-rating-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }

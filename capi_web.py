@@ -16442,6 +16442,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         result, status = capi_local_llm.explain_record(
             record_id, getattr(self.db, "db_path", None), self._load_central_account_location,
             on_request=record_request,
+            heatmap_base_dir=getattr(self, "heatmap_base_dir", ""),
         )
         if call_id is not None:
             try:

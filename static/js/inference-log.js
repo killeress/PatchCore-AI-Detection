@@ -245,8 +245,33 @@
                 result.append(row);
             }
             result.append(node('strong', '判定說明'), node('p', data.conclusion, 'il-conclusion'));
-            if (data.visual_summary) {
-                result.append(node('strong', '影像視覺判讀'), node('p', data.visual_summary, 'il-visual-summary'));
+            const previews = Array.isArray(data.visual_previews)
+                ? data.visual_previews.filter(item => typeof item?.url === 'string' && item.url.startsWith('/heatmaps/'))
+                : [];
+            if (data.visual_summary || previews.length) {
+                result.append(node('strong', '影像視覺判讀'));
+                if (data.visual_summary) {
+                    result.append(node('p', data.visual_summary, 'il-visual-summary'));
+                }
+                if (previews.length) {
+                    const gallery = node('div', undefined, 'il-visual-gallery');
+                    previews.forEach(item => {
+                        const figure = node('figure', undefined, 'il-visual-card');
+                        const caption = node('figcaption', item.label || '切片熱力組合圖');
+                        const img = node('img');
+                        img.src = item.url;
+                        img.alt = item.label ? `${item.label} 熱力組合圖` : '切片熱力組合圖';
+                        img.loading = 'lazy';
+                        img.title = '點擊放大檢視熱力組合圖';
+                        img.addEventListener?.('click', () => {
+                            if (typeof window.openLightbox === 'function') window.openLightbox(img.src);
+                            else window.open?.(img.src, '_blank', 'noopener');
+                        });
+                        figure.append(caption, img);
+                        gallery.append(figure);
+                    });
+                    result.append(gallery);
+                }
             }
             const sections = [['key_points', '判定依據'], ['next_checks', '建議排查']];
             // Older services return lists of internal field names for missing data.

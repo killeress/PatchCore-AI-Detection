@@ -2,6 +2,8 @@
 
 import json
 
+from .schemas import format_tile_label
+
 
 SYSTEM_PROMPT = """你是面板光學檢測（CAPI / PatchCore）產線工程師的過檢與漏檢初步定因助手。
 使用者訊息提供一筆已保存的結構化 JSON 證據，若站端有保存關鍵切片熱力組合圖，也會附上 1 到 2 張圖片。
@@ -26,14 +28,15 @@ SYSTEM_PROMPT = """你是面板光學檢測（CAPI / PatchCore）產線工程師
 
 【嚴格約束】
 - 數值一律以 JSON 證據為準，絕對不可捏造或自行推算 JSON 中沒有的數字、門檻或單位。
+- 提到畫面與切片位置時，請優先使用附圖標題與 JSON 中的「光源前綴＋點位編號」（例如「R0F00000 · AOI 點位 #1」），讓現場人員直接對應紀錄頁，避免只寫「影像樣本 1 切片 0」。
 - image 與 tile 僅為有限樣本，請勿由單一樣本推估整片其他未列出區塊。事後複檢（source=review）與當時自動判定需分開看待。
 - 若本次沒有附圖，visual_summary 必須輸出空字串 ""，不可臆測畫面內容。
 - 只輸出單一純 JSON 物件（不要輸出 Markdown 程式碼區塊標記或額外說明），欄位必須精確為：
 {
   "suspected_cause": "上述代碼之一",
-  "visual_summary": "有附圖時用繁體中文 1～2 句描述熱區集中度、形態、與 AOI 對位及原圖/OMIT 外觀；無附圖則填 \"\"",
+  "visual_summary": "有附圖時用繁體中文 1～2 句描述熱區集中度、形態、與 AOI 對位及原圖/OMIT 外觀（標明光源前綴與點位）；無附圖則填 \"\"",
   "diagnostic_summary": "用繁體中文 1～2 句說明最可能的過漏檢原因與關鍵衝突點（勿重複唸最終判定）",
-  "focus_target": "優先核對的切片或項目，例如「影像樣本 1 切片 5（核對熱區與灰塵遮罩）」；無特定對象則填 \"\"",
+  "focus_target": "優先核對的畫面光源與點位／切片及項目，例如「R0F00000 · AOI 點位 #1（核對熱區與灰塵遮罩）」；無特定對象則填 \"\"",
   "evidence_keys": ["1 到 6 個值非 null 的完整欄位鍵"],
   "next_checks": ["1 到 3 個代碼：review_images、review_tiles、review_within_spec、review_log"]
 }"""
@@ -52,16 +55,10 @@ def messages_for(evidence, *, images=None):
         tile_key = image["tile_key"] if isinstance(image, dict) else image.tile_key
         mime_type = image["mime_type"] if isinstance(image, dict) else image.mime_type
         data_b64 = image["data_b64"] if isinstance(image, dict) else image.data_b64
-        tile_id = evidence.get(tile_key + ".tile_id")
-        img_idx = evidence.get(tile_key + ".image_index")
-        caption_parts = [f"附圖 {idx} 對應 {tile_key}"]
-        if tile_id is not None:
-            caption_parts.append(f"切片編號 {tile_id}")
-        if img_idx is not None:
-            caption_parts.append(f"影像樣本 {img_idx}")
+        display_label = format_tile_label(evidence, tile_key)
         content.append({
             "type": "text",
-            "text": "（" + "、".join(caption_parts) + "，組合圖通常含 Original / Preprocessed / Heatmap / OMIT / Dust Mask）：",
+            "text": f"（附圖 {idx} 對應 {tile_key}：{display_label}，組合圖通常含 Original / Preprocessed / Heatmap / OMIT / Dust Mask）：",
         })
         content.append({
             "type": "image_url",

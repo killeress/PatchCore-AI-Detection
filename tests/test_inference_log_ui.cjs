@@ -85,8 +85,10 @@ test('multimodal diagnosis renders suspected cause, visual summary, and token br
         querySelectorAll: () => [], querySelector: () => null,
     };
     let now = 100;
+    const lightboxOpened = [];
     vm.runInNewContext(fs.readFileSync(require.resolve('../static/js/inference-log.js'), 'utf8'), {
-        document, AbortController, performance: {now: () => now}, window: {CAPIInferenceErrors: {missingModelNotice}},
+        document, AbortController, performance: {now: () => now},
+        window: {CAPIInferenceErrors: {missingModelNotice}, openLightbox: src => lightboxOpened.push(src)},
         setTimeout: (_, delay) => { assert.equal(delay, 45000); return 1; }, clearTimeout() {},
         fetch: async (url, options) => {
             assert.equal(url, '/api/record/17/explain');
@@ -95,11 +97,15 @@ test('multimodal diagnosis renders suspected cause, visual summary, and token br
             return {ok: true, json: async () => ({
                 suspected_cause: '疑似漏檢：有檢出但分數偏低',
                 suspected_cause_code: 'detected_low_score',
-                visual_tiles: ['切片 5（影像樣本 1）'],
+                visual_tiles: ['R0F00000 · AOI 點位 #1'],
                 visual_summary: 'Heatmap 熱區集中於中央偏右，<b>原文</b>。',
-                conclusion: '這片判為 OK。切片 5 低於門檻。',
-                key_points: ['切片 5 分數 0.44 低於門檻 0.5'],
-                next_checks: ['優先核對：影像樣本 1 切片 5'],
+                visual_previews: [
+                    {label: 'R0F00000 · AOI 點位 #1', url: '/heatmaps/20261202/G1/heatmap_R0F_tile0.png'},
+                    {label: '惡意連結', url: 'javascript:alert(1)'},
+                ],
+                conclusion: '這片判為 OK。R0F00000 · AOI 點位 #1 低於門檻。',
+                key_points: ['R0F00000 · AOI 點位 #1 分數 0.44 低於門檻 0.5'],
+                next_checks: ['優先核對：R0F00000 · AOI 點位 #1'],
                 evidence_chain: [],
                 missing_data: [],
                 trace_id: 'mm-live',
@@ -114,9 +120,11 @@ test('multimodal diagnosis renders suspected cause, visual summary, and token br
     assert.equal(footer.hidden, false);
     const rendered = JSON.stringify(result);
     assert.match(rendered, /初步定因：疑似漏檢：有檢出但分數偏低/);
-    assert.match(rendered, /已檢視組合圖：切片 5（影像樣本 1）/);
+    assert.match(rendered, /已檢視組合圖：R0F00000 · AOI 點位 #1/);
     assert.match(rendered, /影像視覺判讀/);
     assert.match(rendered, /Heatmap 熱區集中於中央偏右，<b>原文<\/b>。/);
+    assert.match(rendered, /\/heatmaps\/20261202\/G1\/heatmap_R0F_tile0\.png/);
+    assert.doesNotMatch(rendered, /javascript:alert/);
     const summary = footer.children.map(child => child.textContent).join(' ');
     assert.match(summary, /5\.46 秒.*1,550 tokens.*輸入 1,400.*輸出 150.*mm-live/);
 });

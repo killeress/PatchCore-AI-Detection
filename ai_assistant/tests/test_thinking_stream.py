@@ -58,8 +58,10 @@ def test_multimodal_request_disables_thinking_parses_fenced_json_and_caches_by_v
         "record.final_result": "OK",
         "record.machine_judgment": "NG",
         "image.1.result_id": 10,
+        "image.1.lighting": "R0F00000",
         "tile.1.image_index": 1,
-        "tile.1.tile_id": 5,
+        "tile.1.tile_id": 0,
+        "tile.1.aoi_point_number": 1,
         "tile.1.is_aoi_coord": True,
         "tile.1.is_anomaly": False,
         "tile.1.score": 0.44,
@@ -92,7 +94,8 @@ def test_multimodal_request_disables_thinking_parses_fenced_json_and_caches_by_v
     assert first["suspected_cause_code"] == "detected_low_score"
     assert "分數偏低" in first["suspected_cause"]
     assert first["visual_summary"] == diagnosis["visual_summary"]
-    assert first["visual_tiles"] == ["切片 5（影像樣本 1）"]
+    assert first["visual_tiles"] == ["R0F00000 · AOI 點位 #1"]
+    assert any("R0F00000 · AOI 點位 #1" in p.get("text", "") for p in user_parts if p.get("type") == "text")
     assert "優先核對：影像樣本 1 切片 5" in first["next_checks"][0]
     assert cached["metrics"]["status"] == "cached" and cached["visual_summary"] == first["visual_summary"]
     # Text-only request uses separate cache key and never keeps visual_summary.

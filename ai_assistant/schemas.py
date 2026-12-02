@@ -108,14 +108,15 @@ LABELS = {
     "processing_seconds": "處理秒數", "omit_overexposed": "OMIT 影像過曝",
     "has_error": "有錯誤訊息", "edge_defect_count": "CV 邊緣缺陷數",
     "side_white_status": "側拍白畫面狀態", "side_white_candidate_count": "側拍候選數",
-    "is_ng": "判為 NG", "is_dust_only": "僅灰塵",
+    "is_ng": "判為 NG", "is_dust_only": "僅灰塵", "lighting": "光源畫面",
     "anomaly_count": "異常數", "max_score": "最高分數",
     "image_index": "所屬影像樣本序號", "tile_id": "切片編號", "score": "分數",
     "score_ratio": "分數／門檻比值", "is_anomaly": "異常標記",
     "is_dust": "疑似灰塵／刮痕標記", "dust_iou": "灰塵遮罩重疊指標",
     "is_bomb": "炸彈模擬缺陷標記", "scratch_filtered": "刮傷已過濾",
     "scratch_score": "刮痕分類分數", "is_exclude_zone": "位於排除區",
-    "is_aoi_coord": "AOI 座標切片", "aoi_peak_distance_px": "熱區峰值距 AOI 座標（px）",
+    "is_aoi_coord": "AOI 座標切片", "aoi_point_number": "AOI 點位編號",
+    "aoi_peak_distance_px": "熱區峰值距 AOI 座標（px）",
     "zone": "區域", "edge_light_leak_rescued": "邊緣漏光 Rescue 觸發",
     "has_heatmap": "已保存熱力組合圖", "detector": "檢測器", "score_threshold": "分數門檻",
     "source": "來源", "suggested": "建議規格內", "status": "狀態", "reason": "理由",
@@ -308,11 +309,36 @@ def _sample_locators(keys, evidence):
         group, index, _ = parts
         if group == "tile":
             prefix = f"tile.{index}."
-            locators.extend([prefix + "tile_id", prefix + "image_index"])
+            locators.extend([prefix + "tile_id", prefix + "aoi_point_number", prefix + "image_index"])
             index = evidence.get(prefix + "image_index")
         if group in ("image", "tile") and index is not None:
-            locators.append(f"image.{index}.result_id")
+            locators.extend([f"image.{index}.result_id", f"image.{index}.lighting"])
     return [key for key in locators if evidence.get(key) is not None]
+
+
+def format_tile_label(evidence, tile_key):
+    """Build a human-friendly tile label using lighting prefix and 1-based point/tile numbering."""
+    prefix = tile_key + "."
+    img_idx = evidence.get(prefix + "image_index")
+    lighting = evidence.get(f"image.{img_idx}.lighting") if img_idx is not None else None
+    point_num = evidence.get(prefix + "aoi_point_number")
+    is_aoi = evidence.get(prefix + "is_aoi_coord") is True
+    tile_id = evidence.get(prefix + "tile_id")
+
+    if isinstance(point_num, int) and point_num >= 1:
+        unit = f"AOI 點位 #{point_num}"
+    elif is_aoi and isinstance(tile_id, int) and tile_id >= 0:
+        unit = f"AOI 點位 #{tile_id + 1}"
+    elif isinstance(tile_id, int):
+        unit = f"切片 #{tile_id + 1}" if tile_id == 0 else f"切片 #{tile_id}"
+    else:
+        unit = tile_key
+
+    if lighting:
+        return f"{lighting} · {unit}"
+    if img_idx is not None:
+        return f"影像樣本 {img_idx} · {unit}"
+    return unit
 
 
 def _tile_prefixes(evidence, selected_keys):
@@ -326,7 +352,16 @@ def _tile_observation(evidence, selected_keys):
     # Prioritize explicitly cited tile first, then any informative tile (filtered, AOI below-threshold, or anomaly).
     for prefix in prefixes:
         tile_id = evidence.get(prefix + ".tile_id")
-        sample = f"影像中編號 {tile_id} 的區塊" if tile_id is not None else "影像中有一個區塊"
+        img_idx = evidence.get(prefix + ".image_index")
+        lighting = evidence.get(f"image.{img_idx}.lighting") if img_idx is not None else None
+        point_num = evidence.get(prefix + ".aoi_point_number")
+        is_aoi = evidence.get(prefix + ".is_aoi_coord") is True
+        if lighting or point_num is not None or (is_aoi and tile_id == 0):
+            sample = format_tile_label(evidence, prefix)
+        elif tile_id is not None:
+            sample = f"影像中編號 {tile_id + 1 if tile_id == 0 else tile_id} 的區塊"
+        else:
+            sample = "影像中有一個區塊"
         score_key, limit_key = prefix + ".score", prefix + ".score_threshold"
         score, limit = evidence.get(score_key), evidence.get(limit_key)
         dist_key = prefix + ".aoi_peak_distance_px"
@@ -491,13 +526,7 @@ def _visual_tile_labels(evidence, images):
     labels = []
     for item in images or ():
         tile_key = item["tile_key"] if isinstance(item, dict) else item.tile_key
-        tile_id = evidence.get(tile_key + ".tile_id")
-        img_idx = evidence.get(tile_key + ".image_index")
-        tile_name = f"切片 {tile_id}" if tile_id is not None else tile_key
-        if img_idx is not None:
-            labels.append(f"{tile_name}（影像樣本 {img_idx}）")
-        else:
-            labels.append(tile_name)
+        labels.append(format_tile_label(evidence, tile_key))
     return labels
 
 

@@ -35,8 +35,8 @@ _CORE_TILE_FIELDS = (
     "is_bomb", "scratch_filtered", "is_exclude_zone",
 )
 _OPTIONAL_TILE_FIELDS = (
-    "is_aoi_coord", "aoi_peak_distance_px", "score_ratio", "scratch_score",
-    "zone", "edge_light_leak_rescued", "has_heatmap",
+    "is_aoi_coord", "aoi_point_number", "aoi_peak_distance_px", "score_ratio",
+    "scratch_score", "zone", "edge_light_leak_rescued", "has_heatmap",
 )
 _TILE_FIELDS = _CORE_TILE_FIELDS
 _FLAGS = {
@@ -47,6 +47,12 @@ _FLAGS = {
 _STATUSES = {"within_spec", "not_within_spec", "not_evaluable", "check_failed"}
 _SIDE_WHITE_STATUSES = {"NO_IMAGE", "ERROR", "CANDIDATES", "FILTERED", "NO_CANDIDATES"}
 _ZONES = {"inner", "edge"}
+_LIGHTING_PREFIXES = (
+    "STANDARD", "U0F00000", "WGF50500", "WGF00000", "G0F00000",
+    "R0F00000", "W0F00000", "B0F00000", "WHITEFRA", "BWFHALF0",
+    "WBFHALF0", "OMIT0000", "PINIGBI",
+)
+_LIGHTING_PREFIX_SET = set(_LIGHTING_PREFIXES)
 _ERROR_CODES = {
     "AOI_REPORT_FAILED", "DIR_NOT_FOUND", "HY", "INFERENCE_FAILED", "INTERNAL_ERROR",
     "MODEL_NOT_LOADED", "NO_IMAGES_FOUND", "NOT_A_DIR", "PROTOCOL_ERROR", "UNKNOWN",
@@ -71,7 +77,7 @@ _WIRE_FIELDS = {
     **{f"within_spec.{key}": key for key in _SPEC_FIELDS},
     **{f"log.{key}": key for key in _LOG_FIELDS},
     **{f"image.{i}.{key}": key for i in range(1, IMAGE_LIMIT + 1)
-       for key in ("result_id", *_IMAGE_FIELDS)},
+       for key in ("result_id", "lighting", *_IMAGE_FIELDS)},
     **{f"tile.{i}.{key}": key for i in range(1, IMAGE_LIMIT * TILES_PER_IMAGE + 1)
        for key in ("image_index", "detector", "score_threshold", *_CORE_TILE_FIELDS, *_OPTIONAL_TILE_FIELDS)},
 }
@@ -82,6 +88,7 @@ _ENUMS = {
     "detector": {"patchcore", "bright_spot", "half_spot"}, "source": {"inference", "review"},
     "within_spec_scope": {"front"}, "status": _STATUSES, "within_spec_status": _STATUSES,
     "reason": _REASONS, "side_white_status": _SIDE_WHITE_STATUSES, "zone": _ZONES,
+    "lighting": _LIGHTING_PREFIX_SET,
 }
 _WIRE_FLAGS = _FLAGS | {"has_error", "white_frame_bypassed_within_spec", "recognized_event_in_excerpt"}
 _COUNT_FIELDS = {
@@ -131,6 +138,8 @@ def _valid_wire_value(field, value):
         return False
     if field == "result_id":
         return value > 0
+    if field == "aoi_point_number":
+        return value >= 1
     if field == "image_index":
         return 1 <= value <= IMAGE_LIMIT
     return field == "tile_id" or (field in _COUNT_FIELDS and value >= 0)
@@ -391,6 +400,69 @@ def _aoi_peak_distance(tile):
     return round(math.hypot(px - ax, py - ay), 1)
 
 
+def _extract_lighting_prefix(*raw_names):
+    for raw in raw_names:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        stem = Path(raw.strip().replace("\\", "/")).stem.upper()
+        if stem.startswith("OVERVIEW_"):
+            stem = stem[len("OVERVIEW_"):]
+        for prefix in _LIGHTING_PREFIXES:
+            if stem == prefix or stem.startswith(prefix + "_"):
+                return prefix
+            suffix = stem[len(prefix):]
+            if stem.startswith(prefix) and len(suffix) == 6 and suffix.isdigit():
+                return prefix
+    return None
+
+
+def _match_aoi_point_numbers(conn, image_result_id, tile_columns, coords_by_prefix, lighting_prefix):
+    """Map tile_results.id -> 1-based AOI point number matching the record detail page."""
+    if "is_aoi_coord" not in tile_columns or "id" not in tile_columns:
+        return {}
+    fields = ("id", "tile_id", "is_aoi_coord", "aoi_product_x", "aoi_product_y",
+              "aoi_image_x", "aoi_image_y", "aoi_defect_code")
+    rows = _rows(conn, "tile_results", "image_result_id", image_result_id, tile_columns,
+                 fields, (("tile_id", "tile_id ASC"),), 256)
+    aoi_rows = [row for row in rows if _saved_value("is_aoi_coord", row["is_aoi_coord"]) is True]
+    if not aoi_rows:
+        return {}
+    coords = (coords_by_prefix.get(lighting_prefix) if isinstance(coords_by_prefix, dict) and lighting_prefix else None) or []
+    result = {}
+    used = set()
+    for row in aoi_rows:
+        matches = []
+        for number, coord in enumerate(coords, 1):
+            if not isinstance(coord, dict) or number in used:
+                continue
+            use_image = coord.get("coordinate_space", "product") == "image" and coord.get("product_x", -1) < 0
+            space = "image" if use_image else "product"
+            cx = coord.get(f"{space}_x", coord.get("source_x", -1) if use_image else -1)
+            cy = coord.get(f"{space}_y", coord.get("source_y", -1) if use_image else -1)
+            if cx is None or cy is None or cx < 0 or cy < 0:
+                continue
+            tx, ty = row[f"aoi_{space}_x"], row[f"aoi_{space}_y"]
+            if (cx, cy) == (tx, ty):
+                matches.append((number, coord))
+        if matches:
+            number, _ = next(
+                ((n, c) for n, c in matches if c.get("defect_code") == row["aoi_defect_code"]),
+                matches[0],
+            )
+            result[row["id"]] = number
+            used.add(number)
+    # Fall back to 1-based creation order for any unmatched AOI tiles so operators never see "0".
+    next_ordinal = 1
+    for row in aoi_rows:
+        if row["id"] in result:
+            continue
+        while next_ordinal in used:
+            next_ordinal += 1
+        result[row["id"]] = next_ordinal
+        used.add(next_ordinal)
+    return result
+
+
 def _edge_light_leak_rescued(raw_value):
     parsed = _decoded(raw_value, dict)
     if parsed is None:
@@ -517,15 +589,18 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
             raise sqlite3.OperationalError("Missing inference_records schema")
         counts = ("total_images", "ng_images", "processing_seconds", "omit_overexposed")
         rows = _rows(conn, "inference_records", "id", record_id, columns,
-                     ("ai_judgment", "machine_judgment", *counts, "error_message", "inference_log"), (), 1, {
+                     ("ai_judgment", "machine_judgment", *counts, "error_message", "inference_log", "aoi_machine_coords"),
+                     (), 1, {
                          "ai_judgment": "substr(ai_judgment, 1, 100)",
                          "machine_judgment": "substr(machine_judgment, 1, 100)",
                          "error_message": "length(error_message) > 0",
                          "inference_log": f"substr(inference_log, -{_LOG_CHARS})",
+                         "aoi_machine_coords": "substr(aoi_machine_coords, 1, 65536)",
                      })
         if not rows:
             raise RecordNotFound(record_id)
         row = rows[0]
+        coords_by_prefix = _decoded(row["aoi_machine_coords"], dict) or {}
         evidence = _fact("record.final_result", row["ai_judgment"], _judgment(row["ai_judgment"]))
         evidence.update(_fact("record.machine_judgment", row["machine_judgment"], _judgment(row["machine_judgment"])))
         for key in counts:
@@ -540,19 +615,25 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
         evidence.update(_within_spec(conn, record_id))
         evidence.update(_log_evidence(row["inference_log"]))
         images = _rows(conn, "image_results", "record_id", record_id, image_columns,
-                       ("id", *_IMAGE_FIELDS), (("is_ng", "is_ng DESC"), ("max_score", "max_score DESC")),
-                       IMAGE_LIMIT)
+                       ("id", "image_name", "image_path", *_IMAGE_FIELDS),
+                       (("is_ng", "is_ng DESC"), ("max_score", "max_score DESC")),
+                       IMAGE_LIMIT,
+                       {"image_name": "substr(image_name, 1, 256)", "image_path": "substr(image_path, 1, 512)"})
         tile_index = 0
         extra_tile_cols = (
-            "decision_context", "is_aoi_coord", "peak_x", "peak_y",
+            "id", "decision_context", "is_aoi_coord", "peak_x", "peak_y",
             "aoi_image_x", "aoi_image_y", "scratch_score", "zone",
             "edge_light_leak_result", "heatmap_path",
         )
         for image_index, img in enumerate(images, 1):
             if type(img["id"]) is int and img["id"] > 0:
                 evidence[f"image.{image_index}.result_id"] = img["id"]
+            lighting = _extract_lighting_prefix(img["image_name"], img["image_path"])
+            if lighting is not None:
+                evidence[f"image.{image_index}.lighting"] = lighting
             for key in _IMAGE_FIELDS:
                 evidence.update(_fact(f"image.{image_index}.{key}", img[key], _saved_value(key, img[key])))
+            aoi_point_map = _match_aoi_point_numbers(conn, img["id"], tile_columns, coords_by_prefix, lighting)
             tiles = _rows(
                 conn, "tile_results", "image_result_id", img["id"], tile_columns,
                 (*_CORE_TILE_FIELDS, *extra_tile_cols),
@@ -579,6 +660,9 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
                     aoi_flag = _saved_value("is_aoi_coord", tile["is_aoi_coord"])
                     if aoi_flag is not None:
                         evidence[prefix + "is_aoi_coord"] = aoi_flag
+                point_number = aoi_point_map.get(tile["id"])
+                if isinstance(point_number, int) and point_number >= 1:
+                    evidence[prefix + "aoi_point_number"] = point_number
                 if "scratch_score" in tile_columns:
                     scratch_val = _number(tile["scratch_score"])
                     if scratch_val is not None:
@@ -615,6 +699,8 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
                         "tile_index": tile_index,
                         "tile_key": tile_key,
                         "tile_id": evidence.get(prefix + "tile_id"),
+                        "aoi_point_number": evidence.get(prefix + "aoi_point_number"),
+                        "lighting": lighting,
                         "image_index": image_index,
                         "heatmap_path": heatmap_path.strip(),
                         "is_anomaly": evidence.get(prefix + "is_anomaly"),
@@ -648,7 +734,7 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
             "mime_type": encoded["mime_type"],
             "data_b64": encoded["data_b64"],
         })
-        visual_meta.append({
+        meta_entry = {
             "tile_key": candidate["tile_key"],
             "tile_id": candidate["tile_id"],
             "image_index": candidate["image_index"],
@@ -656,7 +742,15 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
             "width": encoded["width"],
             "height": encoded["height"],
             "bytes": encoded["bytes"],
-        })
+            "heatmap_path": candidate["heatmap_path"],
+        }
+        if candidate["lighting"] is not None:
+            meta_entry["lighting"] = candidate["lighting"]
+        if candidate["aoi_point_number"] is not None:
+            meta_entry["aoi_point_number"] = candidate["aoi_point_number"]
+        if candidate["is_aoi_coord"] is True:
+            meta_entry["is_aoi_coord"] = True
+        visual_meta.append(meta_entry)
     validated_images = validate_images(wire_images, validated_evidence)
     return validated_evidence, validated_images, visual_meta
 

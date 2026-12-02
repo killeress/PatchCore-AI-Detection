@@ -241,35 +241,42 @@ def test_over_miss_clues_and_tile_visuals(tmp_path):
     with closing(sqlite3.connect(db_path)) as db, db:
         db.executescript("""
             CREATE TABLE inference_records (id INTEGER PRIMARY KEY, ai_judgment, machine_judgment,
-                total_images, ng_images, omit_overexposed, error_message, inference_log);
-            CREATE TABLE image_results (id INTEGER PRIMARY KEY, record_id, is_ng, max_score);
+                total_images, ng_images, omit_overexposed, error_message, inference_log, aoi_machine_coords);
+            CREATE TABLE image_results (id INTEGER PRIMARY KEY, record_id, image_name, is_ng, max_score);
             CREATE TABLE tile_results (id INTEGER PRIMARY KEY, image_result_id, tile_id,
                 is_anomaly, is_dust, score, dust_iou, is_bomb, scratch_filtered, is_exclude_zone,
-                is_aoi_coord, peak_x, peak_y, aoi_image_x, aoi_image_y, scratch_score, zone,
+                is_aoi_coord, aoi_product_x, aoi_product_y, aoi_defect_code,
+                peak_x, peak_y, aoi_image_x, aoi_image_y, scratch_score, zone,
                 edge_light_leak_result, heatmap_path, decision_context);
             CREATE TABLE edge_defect_results (id INTEGER PRIMARY KEY, image_result_id);
             CREATE TABLE side_white_results (id INTEGER PRIMARY KEY, record_id, status, candidate_count);
         """)
-        db.execute("INSERT INTO inference_records VALUES (1, 'OK', 'NG', 2, 0, 0, '', '')")
-        db.execute("INSERT INTO image_results VALUES (10, 1, 0, 0.44)")
-        db.executemany("INSERT INTO tile_results VALUES (?, 10, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
-            (1, 5, 0, 0, 0.44, 0.0, 1, 103, 204, 100, 200, 0.02, "INNER", "", str(hm_aoi),
+        aoi_coords = json.dumps({"R0F00000": [
+            {"product_x": 10, "product_y": 20, "defect_code": "A1"},
+            {"product_x": 300, "product_y": 400, "defect_code": "B2"},
+        ]})
+        db.execute("INSERT INTO inference_records VALUES (1, 'OK', 'NG', 2, 0, 0, '', '', ?)", (aoi_coords,))
+        db.execute("INSERT INTO image_results VALUES (10, 1, 'R0F00000_074754.tif', 0, 0.44)")
+        db.executemany("INSERT INTO tile_results VALUES (?, 10, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            (1, 0, 0, 0, 0.44, 0.0, 1, 300, 400, "B2", 103, 204, 100, 200, 0.02, "INNER", "", str(hm_aoi),
              '{"detector":"patchcore","score_threshold":0.5}'),
-            (2, 8, 1, 1, 0.78, 0.45, 0, 50, 50, -1, -1, 0.1, "edge", "", str(hm_dust),
+            (2, 8, 1, 1, 0.78, 0.45, 0, -1, -1, "", 50, 50, -1, -1, 0.1, "edge", "", str(hm_dust),
              '{"detector":"patchcore","score_threshold":0.5}'),
         ])
         db.execute("INSERT INTO edge_defect_results VALUES (1, 10)")
         db.execute("INSERT INTO side_white_results VALUES (1, 1, 'NO_CANDIDATES', 0)")
 
     evidence, images, meta = build_evidence_with_visuals(db_path, 1)
+    assert evidence["image.1.lighting"] == "R0F00000"
     assert evidence["record.edge_defect_count"] == 1
     assert evidence["record.side_white_status"] == "NO_CANDIDATES"
     assert evidence["record.side_white_candidate_count"] == 0
-    # Tile 8 (dust-filtered anomaly) and Tile 5 (AOI-coord below threshold) are both captured.
+    # Tile 8 (dust-filtered anomaly) and Tile 0 (AOI-coord below threshold, matched to AOI point #2) are both captured.
     by_id = {evidence[f"tile.{i}.tile_id"]: f"tile.{i}" for i in (1, 2)}
-    assert set(by_id) == {5, 8}
-    aoi_prefix = by_id[5]
+    assert set(by_id) == {0, 8}
+    aoi_prefix = by_id[0]
     assert evidence[aoi_prefix + ".is_aoi_coord"] is True
+    assert evidence[aoi_prefix + ".aoi_point_number"] == 2
     assert evidence[aoi_prefix + ".is_anomaly"] is False
     assert evidence[aoi_prefix + ".aoi_peak_distance_px"] == 5.0
     assert evidence[aoi_prefix + ".score_ratio"] == 0.88
@@ -277,6 +284,7 @@ def test_over_miss_clues_and_tile_visuals(tmp_path):
     assert evidence[aoi_prefix + ".has_heatmap"] is True
     assert len(images) == 2 and len(meta) == 2
     assert images[0]["tile_key"] == aoi_prefix  # AOI tile prioritized ahead of dust-filtered tile
+    assert meta[0]["lighting"] == "R0F00000" and meta[0]["aoi_point_number"] == 2
     assert validate_images(images, evidence) == images
     # Reject invalid magic bytes or unknown tile key
     bad_b64 = base64.b64encode(b"not an image").decode("ascii")

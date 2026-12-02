@@ -246,11 +246,11 @@ def test_retired_thinking_stream_route_returns_410_and_multimodal_snapshots_excl
     )
     with closing(sqlite3.connect(station.db.db_path)) as conn, conn:
         conn.execute(
-            "INSERT INTO image_results (id, record_id, image_path, image_name, is_ng, max_score) VALUES (1, 1, 'x', 'R0F', 0, 0.44)"
+            "INSERT INTO image_results (id, record_id, image_path, image_name, is_ng, max_score) VALUES (1, 1, 'x', 'R0F00000_074754.tif', 0, 0.44)"
         )
         conn.execute(
             "INSERT INTO tile_results (id, image_result_id, tile_id, score, is_anomaly, is_aoi_coord, peak_x, peak_y, aoi_image_x, aoi_image_y, heatmap_path, decision_context) "
-            "VALUES (1, 1, 5, 0.44, 0, 1, 100, 100, 103, 104, ?, '{\"detector\":\"patchcore\",\"score_threshold\":0.5}')",
+            "VALUES (1, 1, 0, 0.44, 0, 1, 100, 100, 103, 104, ?, '{\"detector\":\"patchcore\",\"score_threshold\":0.5}')",
             (str(hm_path),),
         )
     answer = {
@@ -258,11 +258,11 @@ def test_retired_thinking_stream_route_returns_410_and_multimodal_snapshots_excl
         "suspected_cause": "疑似漏檢：有檢出但分數偏低",
         "suspected_cause_code": "detected_low_score",
         "visual_summary": "熱區集中於 AOI 標記處。",
-        "visual_tiles": ["切片 5（影像樣本 1）"],
+        "visual_tiles": ["R0F00000 · AOI 點位 #1"],
         "conclusion": "熱區對位但分數偏低。",
         "evidence_chain": [],
-        "key_points": ["切片 5 分數 0.44 低於門檻 0.5"],
-        "next_checks": ["優先核對：切片 5"],
+        "key_points": ["R0F00000 · AOI 點位 #1 分數 0.44 低於門檻 0.5"],
+        "next_checks": ["優先核對：R0F00000 · AOI 點位 #1"],
         "missing_data": [],
     }
     with running_server(ExplanationCenter) as sidecar, running_server(station) as site:
@@ -280,16 +280,21 @@ def test_retired_thinking_stream_route_returns_410_and_multimodal_snapshots_excl
             data = json.load(resp)
             assert resp.status == 200
             feedback = data.pop("feedback")
+            previews = data.pop("visual_previews")
             assert feedback["call_id"] == 1
+            assert previews == [{"label": "R0F00000 · AOI 點位 #1", "url": "/heatmaps/heatmap_R0F_tile5.png"}]
             assert data == answer
             assert len(sidecar.calls) == 1
             wire_body = sidecar.calls[0][2]
             assert len(wire_body["images"]) == 1 and wire_body["images"][0]["tile_key"] == "tile.1"
+            assert wire_body["evidence"]["image.1.lighting"] == "R0F00000"
+            assert wire_body["evidence"]["tile.1.aoi_point_number"] == 1
             assert wire_body["evidence"]["tile.1.aoi_peak_distance_px"] == 5.0
             saved = station.db.get_ai_explanation_call(1)
             assert saved["mode"] == "multimodal"
             saved_req = json.loads(saved["request_json"])
             assert "images" not in saved_req and len(saved_req["visual_tiles"]) == 1
+            assert "heatmap_path" not in saved["request_json"]
             assert "data_b64" not in saved["request_json"]
 
 
