@@ -81,6 +81,7 @@ def _remove_history_feature(path):
 def test_first_request_time_uses_history_and_orders_mixed_timestamp_formats(tmp_path):
     db = CAPIDatabase(tmp_path / "first-request.db")
     assert db.get_first_inference_request_time() is None
+    assert db.get_first_inference_by_machine() == []
 
     for timestamp in ("", "09:00:00", "invalid", "2026-07-02 11:00:00",
                       "2026-07-02T09:00:00.540", "2026-07-02 09:00:00.820"):
@@ -88,8 +89,50 @@ def test_first_request_time_uses_history_and_orders_mixed_timestamp_formats(tmp_
         _set_age(db, record_id, 120)
 
     assert db.get_first_inference_request_time() == "2026-07-02 09:00:00.540"
+    assert db.get_first_inference_by_machine() == [{
+        "machine_no": "M1",
+        "first_request_time": "2026-07-02 09:00:00.540",
+        "last_request_time": "2026-07-02 11:00:00.000",
+        "count": 3,
+    }]
     assert _cleanup(db)["inference_records_deleted"] == 6
     assert db.get_first_inference_request_time() == "2026-07-02 09:00:00.540"
+    assert db.get_first_inference_by_machine() == [{
+        "machine_no": "M1",
+        "first_request_time": "2026-07-02 09:00:00.540",
+        "last_request_time": "2026-07-02 11:00:00.000",
+        "count": 3,
+    }]
+
+
+def test_first_inference_by_machine_separates_cloned_source_history(tmp_path):
+    db = CAPIDatabase(tmp_path / "cloned.db")
+    records = [
+        ("AAPI0503", "2026-07-14 10:41:20.916"),
+        ("AAPI0503 ", "2026-11-10 18:00:00"),
+        ("AAPI0703", "2026-11-20T09:15:00.250"),
+        ("AAPI0703", "2026-12-01 14:30:00"),
+        ("AAPI0703", "invalid"),
+    ]
+    for idx, (machine_no, ts) in enumerate(records):
+        rid = _save_record(db, f"G{idx}", machine_no=machine_no, request_time=ts)
+        _set_age(db, rid, 90)
+
+    summary = db.get_first_inference_by_machine()
+    assert summary == [
+        {
+            "machine_no": "AAPI0703",
+            "first_request_time": "2026-11-20 09:15:00.250",
+            "last_request_time": "2026-12-01 14:30:00.000",
+            "count": 2,
+        },
+        {
+            "machine_no": "AAPI0503",
+            "first_request_time": "2026-07-14 10:41:20.916",
+            "last_request_time": "2026-11-10 18:00:00.000",
+            "count": 2,
+        },
+    ]
 
 
 def test_differential_retention_preserves_every_inference_report_section(tmp_path):

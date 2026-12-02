@@ -32,7 +32,7 @@ import mimetypes
 from dataclasses import replace
 from capi_aoi_alignment import TiltedPanel, crop_tile_image, tile_image_pixel, tile_local_points, tile_outline
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from itertools import chain
@@ -116,6 +116,10 @@ CENTRAL_UPDATE_APPLY_PATH = "/api/update/apply-central"
 CENTRAL_UPDATE_TIMEOUT_SECONDS = 8.0
 CENTRAL_RAM_ACK_HEADER = "X-CAPI-Central-RAM-Ack"
 CENTRAL_RAM_ACK_PATH = "/api/ram-capacity/acknowledge-central"
+CENTRAL_RIC_HOST = "10.174.37.180"
+CENTRAL_RIC_PATH = "/MOD2_WEBAPI/api/capi/getriccfmdata"
+CENTRAL_RIC_TIMEOUT_SECONDS = 4.0
+CENTRAL_RIC_TIMEZONE = timezone(timedelta(hours=8))
 
 
 def _build_edge_light_leak_debug_config(
@@ -4703,6 +4707,8 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     self._handle_api_central_dashboard_config_all()
             elif path == "/api/central-dashboard/config":
                 self._handle_api_central_dashboard_config()
+            elif path == "/api/central-dashboard/ric":
+                self._handle_api_central_dashboard_ric()
             elif path == "/api/central-dashboard/ok-s-config":
                 self._handle_api_central_dashboard_ok_s_config()
             elif path == "/settings/login":
@@ -6530,12 +6536,20 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             self._send_json({"error": "資料庫未初始化"}, status=503, headers=headers)
             return
         try:
-            first = self.db.get_first_inference_request_time()
+            by_machine = self.db.get_first_inference_by_machine()
+            first = (
+                min(item["first_request_time"] for item in by_machine)
+                if by_machine
+                else None
+            )
         except Exception:
             logger.exception("Failed to read first inference request time")
             self._send_json({"error": "無法讀取推論歷史"}, status=500, headers=headers)
             return
-        self._send_json({"first_request_time": first}, headers=headers)
+        self._send_json(
+            {"first_request_time": first, "by_machine": by_machine},
+            headers=headers,
+        )
 
     def _handle_api_shift_report(self, query: Dict[str, Any]):
         """API: 歷史班報（指定日期＋班別的統計），供中控看板跨來源唯讀查詢。"""
@@ -7136,6 +7150,77 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 {"error": "無法讀取中控看板設定"},
                 status=500,
             )
+
+    def _handle_api_central_dashboard_ric(self):
+        """讀取 MOD2 CAPI 當班各線的 RIC 複判 OK 數。"""
+        from capi_database import CAPIDatabase
+
+        headers = {"Cache-Control": "no-store"}
+        webserver_ip = self._detect_central_dashboard_webserver_ip()
+        prefix = self._central_dashboard_network_prefix(webserver_ip)
+        if prefix and prefix != "10.174":
+            self._send_json({"error": "此廠區無 MOD2 CAPI RIC 資料"}, status=404, headers=headers)
+            return
+
+        shift_name, shift_start, shift_end = CAPIDatabase._get_shift_window(
+            datetime.now(CENTRAL_RIC_TIMEZONE)
+        )
+        # 日期沿用看板的起班日，夜班跨午夜後仍查詢同一日。
+        shift_date = shift_start.date().isoformat()
+        query = urllib.parse.urlencode({"dayTime": shift_date})
+        try:
+            connection = http.client.HTTPConnection(
+                CENTRAL_RIC_HOST, timeout=CENTRAL_RIC_TIMEOUT_SECONDS
+            )
+            with closing(connection):
+                connection.request(
+                    "GET", f"{CENTRAL_RIC_PATH}?{query}", headers={"Accept": "application/json"}
+                )
+                response = connection.getresponse()
+                if response.status != 200:
+                    raise ValueError(f"HTTP {response.status}")
+                rows = json.loads(response.read())
+                if not isinstance(rows, list):
+                    raise ValueError("expected a JSON array")
+        except TimeoutError:
+            self._send_json({"error": "RIC API 查詢逾時"}, status=504, headers=headers)
+            return
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            logger.warning("Central dashboard RIC query failed for %s: %s", shift_date, exc)
+            self._send_json({"error": "無法取得 RIC API 資料"}, status=502, headers=headers)
+            return
+
+        if datetime.now(CENTRAL_RIC_TIMEZONE) >= shift_end:
+            self._send_json({"error": "正在換班，等待當班 RIC 資料"}, status=409, headers=headers)
+            return
+
+        day_classes = {"白班"} if shift_name == "白班" else {"晚班", "夜班"}
+        matching_rows = [
+            row for row in rows
+            if isinstance(row, dict)
+            and row.get("DAY_TIME") == shift_date
+            and str(row.get("DAY_CLASS", "")).strip() in day_classes
+        ]
+        if rows and not matching_rows:
+            self._send_json({"error": "RIC 資料日期或班別與看板不同"}, status=409, headers=headers)
+            return
+
+        ok_counts = {}
+        for row in matching_rows:
+            line = str(row.get("MACH_ID") or "").strip().upper()[:6]
+            if not re.fullmatch(r"CAPI[0-9]{2}", line):
+                continue
+            count = str(row.get("RIC_OK_COUNT", "")).strip()
+            # 同一線別出現多筆時無法確定能否相加。
+            unique_count = line not in ok_counts and re.fullmatch(r"[0-9]{1,16}", count) is not None
+            ok_counts[line] = int(count) if unique_count else None
+
+        self._send_json({
+            "shiftName": shift_name,
+            "timeRange": f"{shift_start:%m/%d %H:%M} ~ {shift_end:%m/%d %H:%M}",
+            "shiftEndsAt": shift_end.isoformat(timespec="seconds"),
+            "okCounts": ok_counts,
+        }, headers=headers)
 
     def _handle_api_central_dashboard_ok_s_config(self):
         """OK-s 效益看板：同廠區的唯讀清單，包含各製程與停用線體。"""

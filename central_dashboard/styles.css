@@ -397,6 +397,7 @@ main {
 .process-tabs[hidden],
 .process-tab-list[hidden],
 .overview-table tr[hidden],
+.overview-table .overview-ric-rate-cell[hidden],
 .line-card[hidden],
 .factory-group[hidden],
 #history-section[hidden] {
@@ -739,6 +740,10 @@ body[data-mode="milestones"] #process-tab-list {
     border: 1px solid var(--line-strong);
     border-radius: 14px;
     box-shadow: var(--shadow-strong);
+}
+
+.overview-table-wrap:has(#overview-ric-rate-header:not([hidden])) {
+    overflow-x: auto;
 }
 
 .overview-table,
@@ -1111,6 +1116,10 @@ body[data-mode="milestones"] #process-tab-list {
 
 .overview-rate-ai {
     color: var(--cyan);
+}
+
+.overview-rate-ric {
+    color: var(--green);
 }
 
 .overview-activity {
@@ -2004,6 +2013,12 @@ body[data-mode="milestones"] #process-tab-list {
     }
 }
 
+@media (min-width: 1321px) and (max-width: 1440px) {
+    .overview-table:has(#overview-ric-rate-header:not([hidden])) :is(th, td) {
+        padding-inline: 10px;
+    }
+}
+
 @media (max-width: 1320px) {
     .overview-table,
     .overview-table tbody,
@@ -2071,6 +2086,7 @@ body[data-mode="milestones"] #process-tab-list {
         justify-self: end;
     }
 
+    .overview-ric-rate-cell,
     .overview-activity-cell,
     .overview-alert-cell,
     .overview-update-cell,

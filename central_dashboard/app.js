@@ -26,6 +26,9 @@
     let clockTimer = null;
     let nextRefreshAt = null;
     let isRefreshing = false;
+    let isRefreshingOverviewRic = false;
+    let overviewRic = null;
+    let overviewRicError = "";
     let activeMode = "realtime";
     let historyInitialized = false;
     let historyShift = "day";
@@ -194,6 +197,11 @@
         return String(line.line || "").trim().toUpperCase().startsWith("AAPI") ? "aapi" : "capi";
     }
 
+    function overviewRicLineCode(line) {
+        const code = textValue(line.line).toUpperCase();
+        return textValue(line.factory).toUpperCase() === "MOD2" && /^CAPI[0-9]{2}$/.test(code) ? code : "";
+    }
+
     function createLineCard(line, lineGrid) {
         const template = document.getElementById("line-card-template");
         const card = template.content.firstElementChild.cloneNode(true);
@@ -261,6 +269,7 @@
                 (card) => !card.hidden
             );
         }
+        updateOverviewRicColumn();
         updateSummary();
         renderAlerts();
         // 歷史班報模式下切換製程類別：結果表與趨勢圖跟著重查
@@ -297,6 +306,7 @@
         }
         activeMode = mode;
         document.body.dataset.mode = mode;
+        updateOverviewRicColumn();
         for (const tab of document.querySelectorAll("#mode-tabs [data-mode]")) {
             tab.setAttribute("aria-pressed", String(tab.dataset.mode === mode));
         }
@@ -339,7 +349,11 @@
             });
             if (response.status === 404) return { message: "線體版本未支援" };
             if (!response.ok) return { message: "查詢失敗" };
-            const { first_request_time: time } = await response.json();
+            const payload = await response.json();
+            if (window.CAPIMilestoneTimeline?.resolveFirstInference) {
+                return window.CAPIMilestoneTimeline.resolveFirstInference(payload, line);
+            }
+            const time = payload?.first_request_time;
             if (time === null) return { message: "尚無推論紀錄" };
             if (typeof time !== "string" || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(time)) {
                 return { message: "設備回應格式異常" };
@@ -1128,6 +1142,15 @@
         aiRate.textContent = "AI —";
         aiRateCell.appendChild(aiRate);
 
+        const ricRateCell = document.createElement("td");
+        ricRateCell.className = "overview-rate-cell overview-ric-rate-cell";
+        ricRateCell.hidden = true;
+        const ricRate = document.createElement("span");
+        ricRate.className = "overview-rate overview-rate-ric";
+        ricRate.dataset.field = "ric-rate";
+        ricRate.textContent = "RIC —";
+        ricRateCell.appendChild(ricRate);
+
         const totalCell = document.createElement("td");
         totalCell.className = "overview-total-cell";
         const total = document.createElement("span");
@@ -1193,6 +1216,7 @@
             aoiCell,
             aoiRateCell,
             aiRateCell,
+            ricRateCell,
             totalCell,
             activityCell,
             alertCell,
@@ -1229,12 +1253,87 @@
         nextRefreshAt = null;
         updateRefreshStatus();
 
+        refreshOverviewRic();
         await Promise.all(Array.from(lineStates.values(), refreshLine));
 
         isRefreshing = false;
         updateSummary();
         renderAlerts();
         scheduleNextRefresh();
+    }
+
+    function updateOverviewRicColumn() {
+        const header = document.getElementById("overview-ric-rate-header");
+        if (!header) {
+            return;
+        }
+        const capiLines = Array.from(lineStates.values()).filter((state) => state.processZone === "capi");
+        const visible = activeMode === "realtime" && activeProcessZone === "capi" &&
+            window.location.protocol !== "file:" &&
+            capiLines.every(({line}) => textValue(line.factory).toUpperCase() === "MOD2") &&
+            capiLines.some(({line}) => overviewRicLineCode(line));
+        const becameVisible = visible && header.hidden;
+        header.hidden = !visible;
+        for (const state of lineStates.values()) {
+            const cell = state.overviewRow.querySelector(".overview-ric-rate-cell");
+            cell.hidden = !visible || state.processZone !== "capi";
+        }
+        if (becameVisible) {
+            overviewRic = null;
+            overviewRicError = "";
+            renderOverviewRicRates();
+            refreshOverviewRic();
+        }
+    }
+
+    async function refreshOverviewRic() {
+        const header = document.getElementById("overview-ric-rate-header");
+        if (!header || header.hidden || isRefreshingOverviewRic) {
+            return;
+        }
+        isRefreshingOverviewRic = true;
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(
+            () => controller.abort(),
+            config.requestTimeoutSeconds * 1000
+        );
+        try {
+            const response = await fetch("/api/central-dashboard/ric", {
+                method: "GET",
+                headers: { "Accept": "application/json" },
+                cache: "no-store",
+                credentials: "same-origin",
+                signal: controller.signal
+            });
+            const payload = await response.json();
+            if (!response.ok) {
+                throw new Error(payload?.error || `RIC 查詢失敗（HTTP ${response.status}）`);
+            }
+            const shiftEndMs = Date.parse(payload?.shiftEndsAt);
+            if (!Number.isFinite(shiftEndMs) || !payload.shiftName || !payload.timeRange ||
+                !payload.okCounts || typeof payload.okCounts !== "object" || Array.isArray(payload.okCounts)) {
+                throw new Error("RIC API 回傳格式錯誤");
+            }
+            overviewRic = {
+                shiftName: payload.shiftName,
+                timeRange: payload.timeRange,
+                shiftEndMs,
+                okCounts: payload.okCounts
+            };
+            overviewRicError = "";
+        } catch (error) {
+            overviewRic = null;
+            overviewRicError = "無法讀取 RIC 複判資料";
+            if (error.name === "AbortError") {
+                overviewRicError = "RIC API 查詢逾時";
+            } else if (error.name === "Error") {
+                overviewRicError = error.message;
+            }
+        } finally {
+            clearTimeout(timeoutId);
+            isRefreshingOverviewRic = false;
+            renderOverviewRicRates();
+        }
     }
 
     async function refreshLine(state) {
@@ -1325,6 +1424,8 @@
             aoiNg: optionalNumber(stats.aoi_ng_count),
             aiNg: optionalNumber(stats.ai_ng_count ?? stats.total_ng ?? stats.ng_count),
             err: numberValue(stats.total_err ?? stats.err_count),
+            shiftName: textValue(stats.shift_name).replace("晚班", "夜班"),
+            shiftTimeRange: textValue(stats.time_range),
             overexposed: optionalNumber(stats.overexposed_count),
             avgTime: optionalNumber(
                 stats.avg_time ??
@@ -1641,6 +1742,7 @@
             renderOverviewRejectRate(row, "aoi-rate", "AOI", null, 0);
             renderOverviewRejectRate(row, "ai-rate", "AI", null, 0);
         }
+        renderOverviewRicRate(state);
 
         const totalEl = row.querySelector('[data-field="overview-total"]');
         if (data && state.status !== "offline" && state.status !== "checking") {
@@ -2104,6 +2206,50 @@
             : `${label} 當班尚無可計算資料`;
     }
 
+    function renderOverviewRicRates() {
+        for (const state of lineStates.values()) {
+            renderOverviewRicRate(state);
+        }
+    }
+
+    function renderOverviewRicRate(state) {
+        const cell = state.overviewRow?.querySelector(".overview-ric-rate-cell");
+        if (!cell || cell.hidden) {
+            return;
+        }
+        const element = cell.querySelector('[data-field="ric-rate"]');
+        const lineCode = overviewRicLineCode(state.line);
+        const data = state.data;
+        const okCount = overviewRic?.okCounts[lineCode];
+        let reason;
+        if (!lineCode) {
+            reason = "此線體無 MOD2 CAPI RIC 資料";
+        } else if (!data || state.status === "offline" || state.status === "checking") {
+            reason = "尚未取得線體當班 AI 資料";
+        } else if (data.total <= 0) {
+            reason = "線體當班投入為 0";
+        } else if (!Number.isSafeInteger(data.aiNg) || data.aiNg < 0 ||
+            !Number.isSafeInteger(data.total) || data.aiNg > data.total) {
+            reason = "線體當班 AI NG 或投入數有誤";
+        } else if (!overviewRic) {
+            reason = overviewRicError || "正在讀取 RIC 複判資料";
+        } else if (Date.now() >= overviewRic.shiftEndMs ||
+            data.shiftName !== overviewRic.shiftName || data.shiftTimeRange !== overviewRic.timeRange) {
+            reason = "RIC 資料與線體 AI 班次不同";
+        } else if (!Number.isSafeInteger(okCount) || okCount < 0) {
+            reason = "此線體缺少有效的當班 RIC 複判 OK 數";
+        } else if (okCount > data.aiNg) {
+            reason = "RIC 複判 OK 數超過當班 AI NG 數";
+        } else {
+            const rate = formatRate(data.aiNg - okCount, data.total);
+            setText(element, `RIC ${rate}`);
+            element.title = `當班 RIC 排片率 ${rate}（AI NG ${formatNumber(data.aiNg)} − RIC 複判 OK ${formatNumber(okCount)}）÷ 總投入 ${formatNumber(data.total)}`;
+            return;
+        }
+        setText(element, "RIC —");
+        element.title = reason;
+    }
+
     function renderOverviewActivity(state, now = new Date()) {
         const row = state.overviewRow;
         if (!row) {
@@ -2549,6 +2695,11 @@
 
     function updateClock() {
         const now = new Date();
+        if (overviewRic && now.getTime() >= overviewRic.shiftEndMs) {
+            overviewRic = null;
+            overviewRicError = "正在換班，等待當班 RIC 資料";
+            renderOverviewRicRates();
+        }
         setText(
             document.getElementById("current-date"),
             new Intl.DateTimeFormat("zh-TW", {

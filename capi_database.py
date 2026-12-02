@@ -1314,6 +1314,10 @@ class CAPIDatabase:
             ON inference_statistics_history(datetime(request_time))
         """)
         conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_inference_statistics_machine_time
+            ON inference_statistics_history(machine_no, datetime(request_time))
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS inference_statistics_metadata (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 initialized_at TEXT NOT NULL
@@ -4875,6 +4879,34 @@ class CAPIDatabase:
                 LIMIT 1
             """).fetchone()
             return row[0] if row else None
+        finally:
+            conn.close()
+
+    def get_first_inference_by_machine(self) -> List[Dict[str, Any]]:
+        """依機台編號取得各自最早與最後一次推論請求時間，供看板區分整機複製遺留紀錄。"""
+        conn = self._get_conn()
+        try:
+            rows = conn.execute("""
+                SELECT
+                    TRIM(COALESCE(machine_no, '')) AS machine_no,
+                    MIN(strftime('%Y-%m-%d %H:%M:%f', request_time)) AS first_request_time,
+                    MAX(strftime('%Y-%m-%d %H:%M:%f', request_time)) AS last_request_time,
+                    COUNT(*) AS count
+                FROM inference_statistics_history
+                WHERE datetime(request_time) > ''
+                  AND request_time GLOB '????-??-??*'
+                GROUP BY TRIM(COALESCE(machine_no, ''))
+                ORDER BY last_request_time DESC, first_request_time ASC, machine_no ASC
+            """).fetchall()
+            return [
+                {
+                    "machine_no": row["machine_no"],
+                    "first_request_time": row["first_request_time"],
+                    "last_request_time": row["last_request_time"],
+                    "count": int(row["count"]),
+                }
+                for row in rows
+            ]
         finally:
             conn.close()
 

@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {buildReport, calendarAxis} = require('../central_dashboard/milestone-timeline.js');
+const {buildReport, calendarAxis, resolveFirstInference} = require('../central_dashboard/milestone-timeline.js');
 
 function station(name, device, testTime, productionDate) {
     return {line: {line: name, factory: 'MOD2'}, device, process: name.startsWith('AAPI') ? 'AAPI' : 'CAPI',
@@ -47,4 +47,104 @@ test('multi-month and cross-year axes use real calendar boundaries and proportio
     assert.deepEqual(isoTicks, ['2024-01-01', '2024-02-01', '2024-03-01', '2024-04-01']);
     assert.equal(axis.ticks[2] - axis.ticks[1], 29);
     assert.equal(report.rows[0].live - report.rows[0].test, 98);
+});
+
+test('resolveFirstInference filters cloned mother-machine records by exact and safe prefix machine_no', () => {
+    const clonedPayload = {
+        first_request_time: '2026-07-14 10:41:20.916',
+        by_machine: [
+            {machine_no: 'AAPI0703', first_request_time: '2026-11-20 09:15:00.250', last_request_time: '2026-12-01 18:00:00.000', count: 320},
+            {machine_no: 'AAPI0503', first_request_time: '2026-07-14 10:41:20.916', last_request_time: '2026-11-10 17:00:00.000', count: 9000},
+        ],
+    };
+    assert.deepEqual(
+        resolveFirstInference(clonedPayload, {line: 'AAPI0703', factory: 'MOD2'}),
+        {time: '2026-11-20 09:15:00.250'},
+    );
+
+    // Line prefix matches multiple machines of the same line while excluding cloned source.
+    const multiMachine = {
+        first_request_time: '2026-07-02 08:00:00.000',
+        by_machine: [
+            {machine_no: 'CAPI1403', first_request_time: '2026-09-12 08:00:00.000', last_request_time: '2026-12-01 12:00:00.000', count: 500},
+            {machine_no: 'CAPI1401', first_request_time: '2026-09-10 08:00:00.000', last_request_time: '2026-12-01 11:00:00.000', count: 400},
+            {machine_no: 'CAPI0301', first_request_time: '2026-07-02 08:00:00.000', last_request_time: '2026-09-01 12:00:00.000', count: 2000},
+        ],
+    };
+    assert.deepEqual(
+        resolveFirstInference(multiMachine, {line: 'CAPI14', factory: 'MOD2'}),
+        {time: '2026-09-10 08:00:00.000'},
+    );
+
+    // Single-digit line CAPI1 must not match CAPI12.
+    const singleDigit = {
+        first_request_time: '2026-07-02 08:00:00.000',
+        by_machine: [
+            {machine_no: 'CAPI1', first_request_time: '2026-11-01 08:00:00.000', last_request_time: '2026-12-01 12:00:00.000', count: 100},
+            {machine_no: 'CAPI12', first_request_time: '2026-07-02 08:00:00.000', last_request_time: '2026-10-15 12:00:00.000', count: 800},
+        ],
+    };
+    assert.deepEqual(
+        resolveFirstInference(singleDigit, {line: 'CAPI1', factory: 'MOD2'}),
+        {time: '2026-11-01 08:00:00.000'},
+    );
+});
+
+test('resolveFirstInference handles reverse prefix, HM tags, unstarted clones, active fallback, and legacy API', () => {
+    // Reverse prefix: line AAPI0703 matching shorter machine_no AAPI07.
+    assert.deepEqual(
+        resolveFirstInference({
+            first_request_time: '2026-07-14 10:41:20.916',
+            by_machine: [
+                {machine_no: 'AAPI07', first_request_time: '2026-10-15 08:00:00.000', last_request_time: '2026-12-01 10:00:00.000', count: 50},
+                {machine_no: 'AAPI05', first_request_time: '2026-07-14 10:41:20.916', last_request_time: '2026-10-01 10:00:00.000', count: 500},
+            ],
+        }, {line: 'AAPI0703', factory: 'MOD2'}),
+        {time: '2026-10-15 08:00:00.000'},
+    );
+
+    // Pure alphabetic tag HM matching CAPI07HM-P4 while ignoring cloned CAPI03.
+    assert.deepEqual(
+        resolveFirstInference({
+            first_request_time: '2026-07-02 08:00:00.000',
+            by_machine: [
+                {machine_no: 'CAPI07HM-P4', first_request_time: '2026-09-05 09:00:00.000', last_request_time: '2026-12-01 10:00:00.000', count: 200},
+                {machine_no: 'CAPI03', first_request_time: '2026-07-02 08:00:00.000', last_request_time: '2026-08-20 10:00:00.000', count: 900},
+            ],
+        }, {line: 'HM', factory: 'MOD2'}),
+        {time: '2026-09-05 09:00:00.000'},
+    );
+
+    // Fresh clone that has not received its own machine_no yet must not show mother-machine date.
+    const unstartedClone = resolveFirstInference({
+        first_request_time: '2026-07-14 10:41:20.916',
+        by_machine: [
+            {machine_no: 'AAPI0503', first_request_time: '2026-07-14 10:41:20.916', last_request_time: '2026-11-18 17:00:00.000', count: 9000},
+        ],
+    }, {line: 'AAPI0803', factory: 'MOD2'});
+    assert.equal(unstartedClone.time, undefined);
+    assert.match(unstartedClone.message, /AAPI0503/);
+
+    // Unrelated line alias falls back to active machines within 7-day window and ignores test/manual entries.
+    assert.deepEqual(
+        resolveFirstInference({
+            first_request_time: '2026-07-14 10:41:20.916',
+            by_machine: [
+                {machine_no: '手動資料夾', first_request_time: '2026-07-01 08:00:00.000', last_request_time: '2026-12-01 10:00:00.000', count: 5},
+                {machine_no: 'EQ_NEW', first_request_time: '2026-10-15 08:00:00.000', last_request_time: '2026-12-01 09:00:00.000', count: 300},
+                {machine_no: 'EQ_OLD', first_request_time: '2026-07-14 10:41:20.916', last_request_time: '2026-10-01 18:00:00.000', count: 1000},
+            ],
+        }, {line: '一號測試機', factory: 'MOD2'}),
+        {time: '2026-10-15 08:00:00.000'},
+    );
+
+    // Legacy station without by_machine continues to work.
+    assert.deepEqual(
+        resolveFirstInference({first_request_time: '2026-07-14 10:41:20.916'}, {line: 'AAPI0703'}),
+        {time: '2026-07-14 10:41:20.916'},
+    );
+    assert.deepEqual(
+        resolveFirstInference({first_request_time: null, by_machine: []}, {line: 'AAPI0703'}),
+        {message: '尚無推論紀錄'},
+    );
 });

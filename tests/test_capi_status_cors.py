@@ -65,16 +65,30 @@ def test_first_inference_route_distinguishes_no_records_from_database_failure():
     handler, captured = _handler_with_capture(None)
     handler.path = "/api/first-inference"
     handler.db = Mock()
-    for timestamp in ("2026-07-02 09:00:00.540", None):
-        handler.db.get_first_inference_request_time.return_value = timestamp
+    machines = [
+        {
+            "machine_no": "AAPI0703",
+            "first_request_time": "2026-11-20 09:15:00.000",
+            "last_request_time": "2026-12-01 14:30:00.000",
+            "count": 120,
+        },
+        {
+            "machine_no": "AAPI0503",
+            "first_request_time": "2026-07-02 09:00:00.540",
+            "last_request_time": "2026-11-10 18:00:00.000",
+            "count": 500,
+        },
+    ]
+    for by_machine, expected_first in ((machines, "2026-07-02 09:00:00.540"), ([], None)):
+        handler.db.get_first_inference_by_machine.return_value = by_machine
         handler.do_GET()
         assert captured == {
-            "payload": {"first_request_time": timestamp},
+            "payload": {"first_request_time": expected_first, "by_machine": by_machine},
             "status": 200,
             "headers": {"Access-Control-Allow-Origin": "*"},
         }
 
-    handler.db.get_first_inference_request_time.side_effect = RuntimeError("unavailable")
+    handler.db.get_first_inference_by_machine.side_effect = RuntimeError("unavailable")
     handler.do_GET()
     assert captured["status"] == 500
     assert captured["headers"]["Access-Control-Allow-Origin"] == "*"

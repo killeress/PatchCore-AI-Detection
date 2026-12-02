@@ -2,6 +2,10 @@
     "use strict";
 
     const DAY = 86400000;
+    const ACTIVE_MACHINE_WINDOW_MS = 7 * DAY;
+    const TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+    const IGNORED_MACHINES = new Set(["", "TEST", "手動資料夾"]);
+    const IP_ADDRESS_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
     const FONT = 'Inter, "Segoe UI", "Microsoft JhengHei", sans-serif';
     const LIGHT = { paper: "#ffffff", ink: "#17364a", muted: "#536c7c", grid: "#dce6eb",
         stripe: "#f6f9fb", test: "#21669b", live: "#08785b", link: "#79a8a7" };
@@ -208,9 +212,136 @@
         report = null;
     }
 
+    function isValidTimestamp(value) {
+        return typeof value === "string" && TIMESTAMP_RE.test(value);
+    }
+
+    function parseTimestampMs(value) {
+        return Date.parse(value.replace(" ", "T") + "Z");
+    }
+
+    function earliestTime(items) {
+        let best = items[0].first;
+        for (let i = 1; i < items.length; i++) {
+            if (items[i].first < best) best = items[i].first;
+        }
+        return best;
+    }
+
+    function stripSeparators(value) {
+        return value.replace(/[-_\s/]+/g, "");
+    }
+
+    function lineTokens(line) {
+        const rawLine = typeof line?.line === "string" ? line.line.trim() : "";
+        const rawPc = typeof line?.pcName === "string" ? line.pcName.trim() : "";
+        const primary = rawLine || (rawPc && !IP_ADDRESS_RE.test(rawPc) ? rawPc : "");
+        if (!primary) return [];
+        const upper = primary.toUpperCase();
+        const tokens = [upper];
+        const factory = typeof line?.factory === "string" ? line.factory.trim().toUpperCase() : "";
+        if (factory) {
+            const stripped = upper.replace(new RegExp("^" + factory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[-_\\s/]+"), "");
+            if (stripped && stripped !== upper) tokens.push(stripped);
+        }
+        return tokens;
+    }
+
+    function isSafePrefixMatch(full, prefix) {
+        const f = full.toUpperCase();
+        const p = prefix.toUpperCase();
+        if (!f || !p) return false;
+        const sf = stripSeparators(f);
+        const sp = stripSeparators(p);
+        if (f === p || sf === sp) return true;
+        if (f.startsWith(p) && /^[-_\s/]/.test(f.slice(p.length))) return true;
+        if (!sf.startsWith(sp)) return false;
+        const rest = sf.slice(sp.length);
+        if (!rest) return true;
+        if (/[A-Z]$/.test(sp)) return /^\d/.test(rest);
+        if (/\d$/.test(sp)) {
+            if (/^[A-Z]/.test(rest)) return true;
+            if (/^\d/.test(rest)) return /\d{2}$/.test(sp);
+        }
+        return false;
+    }
+
+    function seriesPrefix(value) {
+        const match = stripSeparators(value.toUpperCase()).match(/^([A-Z]{2,})(\d+)/);
+        return match ? match[1] : "";
+    }
+
+    function resolveFirstInference(payload, line) {
+        if (!payload || typeof payload !== "object") return { message: "設備回應格式異常" };
+        if (!Array.isArray(payload.by_machine)) {
+            const time = payload.first_request_time;
+            if (time === null) return { message: "尚無推論紀錄" };
+            if (!isValidTimestamp(time)) return { message: "設備回應格式異常" };
+            return { time };
+        }
+        const machines = [];
+        for (const item of payload.by_machine) {
+            if (!item || typeof item !== "object") continue;
+            const first = item.first_request_time;
+            const last = item.last_request_time || first;
+            if (!isValidTimestamp(first) || !isValidTimestamp(last)) continue;
+            machines.push({
+                machineNo: typeof item.machine_no === "string" ? item.machine_no.trim() : "",
+                first,
+                last
+            });
+        }
+        if (!machines.length) {
+            if (payload.first_request_time === null || payload.by_machine.length === 0) {
+                return { message: "尚無推論紀錄" };
+            }
+            return isValidTimestamp(payload.first_request_time)
+                ? { time: payload.first_request_time }
+                : { message: "設備回應格式異常" };
+        }
+        const validMachines = machines.filter((m) => !IGNORED_MACHINES.has(m.machineNo.toUpperCase()));
+        if (!validMachines.length) return { time: earliestTime(machines) };
+
+        const tokens = lineTokens(line);
+        if (tokens.length) {
+            // 1. 正向比對：machine_no 與線體名稱相符或安全前綴相符（如 CAPI14 -> CAPI1403）。
+            const forward = validMachines.filter((m) => tokens.some((t) => isSafePrefixMatch(m.machineNo, t)));
+            if (forward.length) return { time: earliestTime(forward) };
+
+            // 2. 反向安全前綴（如線體 AAPI0703 對應機台 AAPI07）或純字母標籤包含（如 HM -> CAPI07HM-P4）。
+            const reverse = validMachines.filter((m) =>
+                /\d/.test(m.machineNo) && tokens.some((t) => isSafePrefixMatch(t, m.machineNo))
+            );
+            if (reverse.length) return { time: earliestTime(reverse) };
+
+            const alphaTokens = tokens.filter((t) => /^[A-Z]{2,6}$/.test(t));
+            if (alphaTokens.length) {
+                const tagged = validMachines.filter((m) => {
+                    const upper = m.machineNo.toUpperCase();
+                    return alphaTokens.some((t) => new RegExp("(^|[^A-Z])" + t + "([^A-Z]|$)").test(upper));
+                });
+                if (tagged.length) return { time: earliestTime(tagged) };
+            }
+
+            // 3. 線體帶具體製程編號（如 AAPI0803），但設備歷史只見同製程其他編號（如 AAPI0503）時，
+            //    視為整機 Clone 遺留且尚未收到本機推論，避免誤採用母機日期。
+            const lineSeries = tokens.map(seriesPrefix).find(Boolean) || "";
+            if (lineSeries && validMachines.some((m) => seriesPrefix(m.machineNo) === lineSeries)) {
+                const seen = validMachines.map((m) => m.machineNo).slice(0, 2).join("、");
+                const suffix = validMachines.length > 2 ? " 等" : "";
+                return { message: "尚無本機推論紀錄（僅見 " + seen + suffix + "）" };
+            }
+        }
+
+        // 4. 名稱體系不同時，以最近活躍機台為準排除已停止的 Clone 母機舊紀錄。
+        const latestLastMs = Math.max(...validMachines.map((m) => parseTimestampMs(m.last)));
+        const active = validMachines.filter((m) => latestLastMs - parseTimestampMs(m.last) <= ACTIVE_MACHINE_WINDOW_MS);
+        return { time: earliestTime(active.length ? active : validMachines) };
+    }
+
     function sourceNote(model) {
         const missing = model.total - model.tests;
-        const note = ["首次測試採設備最早留存的推論請求，正式上線採設備設定日期。"];
+        const note = ["首次測試依機台編號取設備最早留存的推論請求，正式上線採設備設定日期。"];
         if (missing && !model.pending) note.push(missing + " 條線未取得首次測試日期。");
         return note.join("");
     }
@@ -272,9 +403,11 @@
         }
     }
 
-    if (typeof module !== "undefined" && module.exports) module.exports = { buildReport, calendarAxis };
+    if (typeof module !== "undefined" && module.exports) {
+        module.exports = { buildReport, calendarAxis, resolveFirstInference };
+    }
     if (typeof window !== "undefined") {
-        window.CAPIMilestoneTimeline = { render, redraw, clear };
+        window.CAPIMilestoneTimeline = { render, redraw, clear, resolveFirstInference };
         document.addEventListener("DOMContentLoaded", () => {
             document.getElementById("milestone-download").addEventListener("click", download);
         });

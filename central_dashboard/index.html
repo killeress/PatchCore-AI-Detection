@@ -140,6 +140,7 @@
                             <th scope="col">AOI 連線</th>
                             <th scope="col">AOI 排片率</th>
                             <th scope="col">AI 排片率</th>
+                            <th id="overview-ric-rate-header" class="overview-ric-rate-cell" scope="col" hidden>RIC 排片率</th>
                             <th scope="col">當班投入</th>
                             <th scope="col">最近生產活動</th>
                             <th scope="col">異常摘要</th>
@@ -276,7 +277,7 @@
                         <tbody id="milestone-rows" aria-live="polite"></tbody>
                     </table>
                 </div>
-                <p class="milestone-note">首次測試取自設備推論歷史中最早的請求時間。若啟用歷史紀錄前曾清除明細，實際測試可能更早。</p>
+                <p class="milestone-note">首次測試依機台編號取設備推論歷史中最早的請求時間，自動排除整機複製遺留的舊機台紀錄。若啟用歷史紀錄前曾清除明細，實際測試可能更早。</p>
             </details>
         </section>
 
