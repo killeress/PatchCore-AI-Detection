@@ -52,7 +52,16 @@
 #explain-thought-text { max-height: 14rem; overflow: auto; overscroll-behavior: contain; padding: 10px 14px; border-radius: 8px; background: var(--il-tint); color: var(--il-text); }
 #explain-result { margin-top: 14px; border-top: 1px solid var(--il-border); padding-top: 14px; }
 #explain-result > strong { display: block; font-size: .9rem; }
-#explain-result .il-conclusion { margin: 6px 0 16px; padding: 10px 14px; border-inline-start: 3px solid var(--il-accent); background: var(--il-tint); border-radius: 0 6px 6px 0; white-space: pre-line; line-height: 1.7; }
+.il-cause-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.il-cause-badge, .il-visual-badge { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: .82rem; font-weight: 650; }
+.il-cause-badge { background: #3b2f16; color: #fde68a; border: 1px solid #92400e; }
+.il-light .il-cause-badge { background: #fef3c7; color: #92400e; border-color: #f59e0b; }
+.il-cause-badge[data-cause="confirmed_defect"] { background: #451a1a; color: #fecaca; border-color: #b91c1c; }
+.il-light .il-cause-badge[data-cause="confirmed_defect"] { background: #fee2e2; color: #991b1b; border-color: #ef4444; }
+.il-cause-badge[data-cause="insufficient_evidence"] { background: var(--il-tint); color: var(--il-muted); border-color: var(--il-border); }
+.il-visual-badge { background: var(--il-tint); color: var(--il-accent); border: 1px solid var(--il-border); font-weight: 600; }
+#explain-result .il-conclusion, #explain-result .il-visual-summary { margin: 6px 0 16px; padding: 10px 14px; border-inline-start: 3px solid var(--il-accent); background: var(--il-tint); border-radius: 0 6px 6px 0; white-space: pre-line; line-height: 1.7; }
+#explain-result .il-visual-summary { border-inline-start-color: #38bdf8; }
 #explain-result ul { padding-inline-start: 1.4rem; margin: 4px 0 14px; font-size: .9rem; }
 .il-rating-form { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--il-border); font-size: .9rem; }
 .il-rating-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }

@@ -5008,10 +5008,14 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 if self._require_settings_user(api=True):
                     self._handle_auto_model_switch_rule_delete()
                 return
-            elif path.startswith("/api/record/") and path.endswith(("/explain", "/explain/stream")):
-                thinking = path.endswith("/explain/stream")
-                suffix = "/explain/stream" if thinking else "/explain"
-                self._handle_record_explanation(path[len("/api/record/"):-len(suffix)], thinking)
+            elif path.startswith("/api/record/") and path.endswith("/explain"):
+                self._handle_record_explanation(path[len("/api/record/"):-len("/explain")])
+            elif path.startswith("/api/record/") and path.endswith("/explain/stream"):
+                self._send_json(
+                    {"error": "思考模式已停用，請重新整理頁面並直接點擊「開始解讀」。"},
+                    status=410,
+                    headers={"Cache-Control": "no-store"},
+                )
             elif path.startswith("/api/record/") and path.endswith("/rerun"):
                 record_id_str = path.split("/api/record/")[1].split("/rerun")[0]
                 self._handle_rerun_trigger(record_id_str)
@@ -5418,7 +5422,6 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             total_count=total_count,
             total_pages=total_pages,
             auto_refresh_seconds=auto_refresh_seconds,
-            can_view_ai_usage=bool((self._current_settings_user() or {}).get("can_manage_accounts")),
         )
         self._send_response(200, html, headers={"Vary": "Cookie", "Cache-Control": "private, no-cache"})
 
@@ -16420,38 +16423,25 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         page = self.jinja_env.get_template("ai_usage.html").render(request_path=path, **context)
         self._send_response(200, page, headers={"Cache-Control": "no-store"})
 
-    def _handle_record_explanation(self, record_id: str, thinking: bool):
-        streaming = False
+    def _handle_record_explanation(self, record_id: str):
         call_id = None
         feedback_token = secrets.token_urlsafe(32) if self.headers.get("X-CAPI-Feedback") == "1" else None
 
         def record_request(body: bytes):
             nonlocal call_id
             try:
+                decoded = body.decode("utf-8")
+                mode = "multimodal" if '"visual_tiles"' in decoded else "quick"
                 call_id = self.db.start_ai_explanation_call(
-                    _get_host_identity(), int(record_id), "thinking" if thinking else "quick", body.decode("utf-8"),
+                    _get_host_identity(), int(record_id), mode, decoded,
                     feedback_token_hash=hashlib.sha256(feedback_token.encode("ascii")).hexdigest() if feedback_token else None,
                 )
             except sqlite3.Error:
                 logger.exception("Cannot record explanation request for record %s", record_id)
 
-        def send_event(event):
-            nonlocal streaming
-            if not streaming:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
-                self.send_header("Cache-Control", "no-store, no-transform")
-                self.send_header("X-Accel-Buffering", "no")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.close_connection = True
-                streaming = True
-            self.wfile.write((json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-            self.wfile.flush()
-
         result, status = capi_local_llm.explain_record(
             record_id, getattr(self.db, "db_path", None), self._load_central_account_location,
-            on_event=send_event if thinking else None, on_request=record_request,
+            on_request=record_request,
         )
         if call_id is not None:
             try:
@@ -16460,10 +16450,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     result = {**result, "feedback": {"call_id": call_id, "token": feedback_token}}
             except sqlite3.Error:
                 logger.exception("Cannot record the response for explanation call %s", call_id)
-        if streaming or (thinking and status == 200):
-            send_event({"type": "result" if status == 200 else "error", "data": result})
-        else:
-            self._send_json(result, status=status, headers={"Cache-Control": "no-store"})
+        self._send_json(result, status=status, headers={"Cache-Control": "no-store"})
 
     def _handle_rerun_status_sse(self, record_id_str: str):
         """SSE: 串流重跑進度"""

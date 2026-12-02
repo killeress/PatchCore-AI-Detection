@@ -21,7 +21,7 @@
 </style>
 {% endblock %}
 
-{% macro mode(row) %}{{ '思考' if row.mode == 'thinking' else '快速' }}{% endmacro %}
+{% macro mode(row) %}{{ {'multimodal': '多模態', 'thinking': '思考', 'quick': '快速'}.get(row.mode, '快速') }}{% endmacro %}
 {% macro feedback_label(rating) -%}
     {{ {'helpful': '有幫助', 'needs_improvement': '需要改善'}.get(rating, '尚無回饋') }}
 {%- endmacro %}

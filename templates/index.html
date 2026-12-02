@@ -75,7 +75,6 @@
             </span>
         </h3>
         <form method="GET" action="/" style="display:flex;align-items:center;gap:8px;">
-            {% if can_view_ai_usage %}<a href="/ai-usage">AI 解讀呼叫紀錄</a>{% endif %}
             <label style="font-size:0.85rem;color:var(--text-muted);">每頁</label>
             <select name="limit" onchange="this.form.submit()"
                 style="background:var(--surface);border:1px solid var(--border);color:var(--text);padding:6px 10px;border-radius:6px;font-size:0.9rem;cursor:pointer;">

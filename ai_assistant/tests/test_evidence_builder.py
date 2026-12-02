@@ -6,7 +6,9 @@ from contextlib import closing
 
 import pytest
 
-from ai_assistant.evidence_builder import RecordNotFound, build_evidence, validate_evidence
+from ai_assistant.evidence_builder import (
+    RecordNotFound, build_evidence, build_evidence_with_visuals, validate_evidence, validate_images,
+)
 
 
 @pytest.mark.parametrize("facts", [
@@ -213,3 +215,72 @@ def test_budget_stops_legacy_full_scan(tmp_path, monkeypatch):
     monkeypatch.setattr("ai_assistant.evidence_builder._QUERY_BUDGET_SECONDS", 0)
     with pytest.raises(sqlite3.OperationalError, match="interrupted"):
         build_evidence(db_path, 1)
+
+
+def test_over_miss_clues_and_tile_visuals(tmp_path):
+    import base64
+    import struct
+    import zlib
+
+    def make_png(path):
+        w = h = 64
+        raw = b"".join(b"\x00" + b"\xff\x00\x00" * w for _ in range(h))
+        chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(raw, 9))
+               + chunk(b"IEND", b""))
+        path.write_bytes(png)
+
+    hm_aoi = tmp_path / "heatmap_aoi_low.png"
+    hm_dust = tmp_path / "heatmap_dust.png"
+    make_png(hm_aoi)
+    make_png(hm_dust)
+
+    db_path = tmp_path / "miss.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript("""
+            CREATE TABLE inference_records (id INTEGER PRIMARY KEY, ai_judgment, machine_judgment,
+                total_images, ng_images, omit_overexposed, error_message, inference_log);
+            CREATE TABLE image_results (id INTEGER PRIMARY KEY, record_id, is_ng, max_score);
+            CREATE TABLE tile_results (id INTEGER PRIMARY KEY, image_result_id, tile_id,
+                is_anomaly, is_dust, score, dust_iou, is_bomb, scratch_filtered, is_exclude_zone,
+                is_aoi_coord, peak_x, peak_y, aoi_image_x, aoi_image_y, scratch_score, zone,
+                edge_light_leak_result, heatmap_path, decision_context);
+            CREATE TABLE edge_defect_results (id INTEGER PRIMARY KEY, image_result_id);
+            CREATE TABLE side_white_results (id INTEGER PRIMARY KEY, record_id, status, candidate_count);
+        """)
+        db.execute("INSERT INTO inference_records VALUES (1, 'OK', 'NG', 2, 0, 0, '', '')")
+        db.execute("INSERT INTO image_results VALUES (10, 1, 0, 0.44)")
+        db.executemany("INSERT INTO tile_results VALUES (?, 10, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            (1, 5, 0, 0, 0.44, 0.0, 1, 103, 204, 100, 200, 0.02, "INNER", "", str(hm_aoi),
+             '{"detector":"patchcore","score_threshold":0.5}'),
+            (2, 8, 1, 1, 0.78, 0.45, 0, 50, 50, -1, -1, 0.1, "edge", "", str(hm_dust),
+             '{"detector":"patchcore","score_threshold":0.5}'),
+        ])
+        db.execute("INSERT INTO edge_defect_results VALUES (1, 10)")
+        db.execute("INSERT INTO side_white_results VALUES (1, 1, 'NO_CANDIDATES', 0)")
+
+    evidence, images, meta = build_evidence_with_visuals(db_path, 1)
+    assert evidence["record.edge_defect_count"] == 1
+    assert evidence["record.side_white_status"] == "NO_CANDIDATES"
+    assert evidence["record.side_white_candidate_count"] == 0
+    # Tile 8 (dust-filtered anomaly) and Tile 5 (AOI-coord below threshold) are both captured.
+    by_id = {evidence[f"tile.{i}.tile_id"]: f"tile.{i}" for i in (1, 2)}
+    assert set(by_id) == {5, 8}
+    aoi_prefix = by_id[5]
+    assert evidence[aoi_prefix + ".is_aoi_coord"] is True
+    assert evidence[aoi_prefix + ".is_anomaly"] is False
+    assert evidence[aoi_prefix + ".aoi_peak_distance_px"] == 5.0
+    assert evidence[aoi_prefix + ".score_ratio"] == 0.88
+    assert evidence[aoi_prefix + ".zone"] == "inner"
+    assert evidence[aoi_prefix + ".has_heatmap"] is True
+    assert len(images) == 2 and len(meta) == 2
+    assert images[0]["tile_key"] == aoi_prefix  # AOI tile prioritized ahead of dust-filtered tile
+    assert validate_images(images, evidence) == images
+    # Reject invalid magic bytes or unknown tile key
+    bad_b64 = base64.b64encode(b"not an image").decode("ascii")
+    with pytest.raises(ValueError):
+        validate_images([{"tile_key": aoi_prefix, "mime_type": "image/jpeg", "data_b64": bad_b64}], evidence)
+    with pytest.raises(ValueError):
+        validate_images([{"tile_key": "tile.6", "mime_type": images[0]["mime_type"], "data_b64": images[0]["data_b64"]}], evidence)

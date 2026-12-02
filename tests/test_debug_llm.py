@@ -2,8 +2,9 @@ import json
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -149,7 +150,7 @@ def test_both_record_pages_explain_on_demand_and_recover_from_sidecar_errors(mon
                 response = client.getresponse()
                 page = response.read().decode()
                 assert response.status == 200 and f'data-url="{url}"' in page
-                assert "開始解讀" in page and 'id="explain-thinking"' in page and 'id="inference-log"' not in page
+                assert "開始解讀" in page and 'id="explain-thinking"' not in page and 'id="inference-log"' not in page
             assert not sidecar.calls
             client.request("POST", "/api/record/x/explain")
             response = client.getresponse()
@@ -228,69 +229,68 @@ def test_center_follows_saved_ip_and_receives_each_stations_own_record(monkeypat
     assert station_b.db.get_ai_explanation_usage()["total"] == 1
 
 
-@pytest.mark.parametrize("terminal", ["result", "error", "disconnect"])
-def test_station_forwards_thought_before_sidecar_finishes(monkeypatch, tmp_path, terminal):
-    station = station_with_record(tmp_path / "stream.db", "OK")
-    release = threading.Event()
-    metrics = {"latency_ms": 1500, "status": "ok", "token_usage": {
-        "prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42, "reasoning_tokens": 5}}
-    answer = {"trace_id": "live-17", "conclusion": "已驗證", "evidence_chain": [], "next_checks": [],
-              "key_points": ["共檢查 2 張影像。"], "missing_data": [], "metrics": metrics}
+def test_retired_thinking_stream_route_returns_410_and_multimodal_snapshots_exclude_base64(monkeypatch, tmp_path):
+    import struct
+    import zlib
 
-    class StreamingCenter(BaseHTTPRequestHandler):
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            self.server.submission = (self.path, body["evidence"]["record.final_result"])
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
-            self.end_headers()
-
-            def send(event):
-                self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode())
-                self.wfile.flush()
-
-            send({"type": "start"})
-            send({"type": "reasoning", "text": "即時文字\n<b>原文</b>"})
-            if not release.wait(5) or terminal == "disconnect":
-                return
-            if terminal == "error":
-                send({"type": "error", "status": 504, "data": {"detail": "internal", "trace_id": "live-17"}})
-            else:
-                send({"type": "result", "data": {**answer, "private": True}})
-
-    with running_server(StreamingCenter) as sidecar, running_server(station) as site:
+    station = station_with_record(tmp_path / "visual.db", "OK")
+    hm_path = tmp_path / "heatmap_R0F_tile5.png"
+    w = h = 64
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * w for _ in range(h))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    hm_path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+    with closing(sqlite3.connect(station.db.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO image_results (id, record_id, image_path, image_name, is_ng, max_score) VALUES (1, 1, 'x', 'R0F', 0, 0.44)"
+        )
+        conn.execute(
+            "INSERT INTO tile_results (id, image_result_id, tile_id, score, is_anomaly, is_aoi_coord, peak_x, peak_y, aoi_image_x, aoi_image_y, heatmap_path, decision_context) "
+            "VALUES (1, 1, 5, 0.44, 0, 1, 100, 100, 103, 104, ?, '{\"detector\":\"patchcore\",\"score_threshold\":0.5}')",
+            (str(hm_path),),
+        )
+    answer = {
+        "trace_id": "mm-1",
+        "suspected_cause": "疑似漏檢：有檢出但分數偏低",
+        "suspected_cause_code": "detected_low_score",
+        "visual_summary": "熱區集中於 AOI 標記處。",
+        "visual_tiles": ["切片 5（影像樣本 1）"],
+        "conclusion": "熱區對位但分數偏低。",
+        "evidence_chain": [],
+        "key_points": ["切片 5 分數 0.44 低於門檻 0.5"],
+        "next_checks": ["優先核對：切片 5"],
+        "missing_data": [],
+    }
+    with running_server(ExplanationCenter) as sidecar, running_server(station) as site:
         monkeypatch.setenv("CAPI_AI_ASSISTANT_URL", f"http://127.0.0.1:{sidecar.server_port}")
-        with closing(HTTPConnection("127.0.0.1", site.server_port, timeout=4)) as browser:
-            browser.request("POST", "/api/record/1/explain/stream", headers={"X-CAPI-Feedback": "1"})
-            response = browser.getresponse()
-            assert response.status == 200 and response.headers.get_content_type() == "application/x-ndjson"
-            try:
-                assert json.loads(response.readline()) == {"type": "start"}
-                assert json.loads(response.readline()) == {"type": "reasoning", "text": "即時文字\n<b>原文</b>"}
-                pending = station.db.get_ai_explanation_call(1)
-                assert pending["mode"] == "thinking" and pending["http_status"] is None
-            finally:
-                release.set()
-            last = json.loads(response.read())
-            assert sidecar.submission == ("/v1/records/1/explain/stream", "OK")
-            call = station.db.get_ai_explanation_call(1)
-            if terminal == "result":
-                feedback = last["data"].pop("feedback")
-                assert feedback["call_id"] == 1
-                browser.request("POST", "/api/ai-usage/feedback", json.dumps({**feedback, "rating": "helpful"}),
-                                headers={"Content-Type": "application/json"})
-                assert json.load(browser.getresponse()) == {"ok": True}
-            else:
-                assert "feedback" not in last["data"]
-            assert json.loads(call["response_json"]) == last["data"]
-            assert "即時文字" not in call["response_json"]
-            assert station.db.get_ai_explanation_usage()["total"] == 1
-            if terminal == "result":
-                assert last == {"type": "result", "data": answer}
-            else:
-                assert last["type"] == "error" and "internal" not in str(last)
-                if terminal == "error":
-                    assert last["data"]["trace_id"] == "live-17"
+        sidecar.calls = []
+        sidecar.answer = (200, json.dumps(answer).encode())
+        with closing(HTTPConnection("127.0.0.1", site.server_port, timeout=5)) as client:
+            client.request("POST", "/api/record/1/explain/stream")
+            retired = client.getresponse()
+            assert retired.status == 410 and "思考模式已停用" in json.load(retired)["error"]
+            assert not sidecar.calls
+
+            client.request("POST", "/api/record/1/explain", headers={"X-CAPI-Feedback": "1"})
+            resp = client.getresponse()
+            data = json.load(resp)
+            assert resp.status == 200
+            feedback = data.pop("feedback")
+            assert feedback["call_id"] == 1
+            assert data == answer
+            assert len(sidecar.calls) == 1
+            wire_body = sidecar.calls[0][2]
+            assert len(wire_body["images"]) == 1 and wire_body["images"][0]["tile_key"] == "tile.1"
+            assert wire_body["evidence"]["tile.1.aoi_peak_distance_px"] == 5.0
+            saved = station.db.get_ai_explanation_call(1)
+            assert saved["mode"] == "multimodal"
+            saved_req = json.loads(saved["request_json"])
+            assert "images" not in saved_req and len(saved_req["visual_tiles"]) == 1
+            assert "data_b64" not in saved["request_json"]
 
 
 def test_usage_summary_and_authenticated_snapshots_survive_restart(monkeypatch, tmp_path):
@@ -479,7 +479,7 @@ def test_dashboard_ai_usage_delegates_only_an_admin_read(monkeypatch, tmp_path):
                     browser.request("GET", path, headers={"Cookie": cookie})
                     page = browser.getresponse()
                     assert page.status == 200
-                    assert (b'href="/ai-usage' in page.read()) == (expected == 200)
+                    assert (b'href="/ai-usage' in page.read()) == (path != "/" and expected == 200)
             browser.request("GET", "/api/central-dashboard/ai-usage?lineId=off", headers={"Cookie": cookie})
             response = browser.getresponse()
             assert response.status == 404 and len(delegated) == 1
@@ -535,11 +535,72 @@ def test_explanation_service_unavailable_or_misconfigured(monkeypatch, tmp_path)
         patch.setattr("ai_assistant.evidence_builder.build_evidence", invalid_evidence)
         error, status = capi_local_llm.explain_record("1", station.db.db_path, load_center)
         assert status == 503 and "判定證據" in error["error"]
-    for failure, expected in [(TimeoutError, 504), (ConnectionRefusedError, 503)]:
-        def fail(connection):
-            assert connection.host == "127.0.0.1" and connection.timeout <= 30
-            raise failure("simulated")
 
-        monkeypatch.setattr(HTTPConnection, "connect", fail)
-        error, status = capi_local_llm.explain_record("1", station.db.db_path, load_center)
-        assert status == expected and "error" in error
+
+def test_station_records_failed_connection_to_its_saved_center(monkeypatch, tmp_path):
+    station = station_with_record(tmp_path / "refused.db", "NG")
+    center = "192.168.7.21"
+    assert station.db.update_config_param("central_account_location", {"facility": "MOD1", "ip": center})
+    monkeypatch.delenv("CAPI_AI_ASSISTANT_URL", raising=False)
+    monkeypatch.setattr(station, "_current_settings_user", lambda self: {"can_manage_accounts": True})
+    original_connect = HTTPConnection.connect
+
+    def refuse_center(connection):
+        if connection.host == center:
+            raise ConnectionRefusedError("unfiltered transport detail")
+        return original_connect(connection)
+
+    monkeypatch.setattr(HTTPConnection, "connect", refuse_center)
+    with running_server(station) as site, closing(HTTPConnection("127.0.0.1", site.server_port, timeout=5)) as client:
+        client.request("POST", "/api/record/1/explain")
+        response = client.getresponse()
+        result = json.load(response)
+        assert response.status == 503
+        assert f"{center}:{capi_local_llm.EXPLAIN_PORT}" in result["error"] and "無法連線" in result["error"]
+        assert "unfiltered transport detail" not in result["error"]
+
+        call = station.db.get_ai_explanation_call(1)
+        assert call["http_status"] == 503 and json.loads(call["response_json"]) == result
+        assert json.loads(call["request_json"])["evidence"]["record.final_result"] == "NG"
+        client.request("GET", "/ai-usage?record_id=1&call_id=1")
+        response = client.getresponse()
+        assert response.status == 200 and result["error"] in response.read().decode()
+
+
+@pytest.mark.parametrize(("stage", "label"), [
+    ("connect", "建立連線"), ("request", "傳送請求"), ("getresponse", "讀取回覆"),
+])
+def test_station_identifies_timeout_stage_and_validated_override(monkeypatch, tmp_path, stage, label):
+    station = station_with_record(tmp_path / "timeout.db", "OK")
+    monkeypatch.setenv("CAPI_AI_ASSISTANT_URL", "https://[fd00::5]:9000")
+    monkeypatch.setattr(HTTPSConnection, "connect", lambda self: None)
+    monkeypatch.setattr(HTTPSConnection, "request", lambda *args, **kwargs: None)
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError("unfiltered timeout detail")
+
+    monkeypatch.setattr(HTTPSConnection, stage, timeout)
+    result, status = capi_local_llm.explain_record("1", station.db.db_path, lambda: {"ip": "192.168.7.21"})
+    assert status == 504 and label in result["error"] and "逾時" in result["error"]
+    assert "[fd00::5]:9000" in result["error"] and "unfiltered timeout detail" not in result["error"]
+
+
+@pytest.mark.parametrize("model_config", [False, True])
+def test_station_identifies_upstream_503_and_preserves_model_diagnostics(monkeypatch, tmp_path, model_config):
+    station = station_with_record(tmp_path / "upstream.db", "OK")
+    metrics = {"status": "model_config", "latency_ms": 12, "token_usage": None}
+    with running_server(ExplanationCenter) as sidecar:
+        target = f"127.0.0.1:{sidecar.server_port}"
+        monkeypatch.setenv("CAPI_AI_ASSISTANT_URL", f"http://{target}")
+        sidecar.calls = []
+        body = b"private proxy detail"
+        if model_config:
+            body = json.dumps({"trace_id": "model-1", "detail": "private model detail", "metrics": metrics}).encode()
+        sidecar.answer = 503, body
+        result, status = capi_local_llm.explain_record("1", station.db.db_path, lambda: {"ip": "192.168.7.21"})
+        assert status == 503 and target in result["error"] and "private" not in str(result)
+        if model_config:
+            assert result["trace_id"] == "model-1" and result["metrics"] == metrics
+            assert "模型位址與名稱" in result["error"]
+        else:
+            assert "回報 503" in result["error"] and "trace_id" not in result

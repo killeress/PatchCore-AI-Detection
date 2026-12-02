@@ -23,7 +23,7 @@ def test_report_links_original_event_and_qualifies_related_measurement():
         "within_spec.threshold_mm": 0.2, "tile.1.is_dust": False,
         "tile.1.dust_iou": None, "tile.1.score": None,
     }
-    report = render_explanation(facts, selected("tile.1.is_dust"), "trace", detailed=True)
+    report = render_explanation(facts, selected("tile.1.is_dust"), "trace")
     assert "這片判為 NG" in report.conclusion
     assert "正面一般缺陷的規格檢查通過" in report.conclusion
     assert "可能是事後重算" in report.conclusion and "0.38 毫米，超過上限 0.2 毫米" in report.conclusion
@@ -62,9 +62,8 @@ def test_near_limit_and_equal_limit_remain_distinguishable_on_screen():
     facts = {"record.final_result": "NG", "log.within_spec_status": "not_within_spec",
              "within_spec.max_size_mm": 0.30000001, "within_spec.threshold_mm": 0.3,
              "within_spec.max_tile_count": 0, "within_spec.tile_count_threshold": 0}
-    report = render_explanation(facts, selected("within_spec.max_size_mm"), "trace", detailed=True)
+    report = render_explanation(facts, selected("within_spec.max_size_mm"), "trace")
     assert "0.30000001 毫米，超過上限 0.3 毫米" in report.conclusion
-    assert "0 點，剛好等於上限 0 點" in report.conclusion
     assert report.key_points[-1].endswith("（上限 0 點，合格）")
 
 
@@ -72,12 +71,42 @@ def test_white_frame_bypass_precedes_later_review_and_incomplete_limits_are_not_
     facts = {"record.final_result": "NG", "log.white_frame_bypassed_within_spec": True,
              "within_spec.source": "review", "within_spec.max_size_mm": 0.5,
              "within_spec.threshold_mm": None, "within_spec.max_tile_count": 2, "within_spec.tile_count_threshold": 1}
-    quick = render_explanation(facts, selected("within_spec.max_size_mm"), "trace")
-    detail = render_explanation(facts, selected("within_spec.max_size_mm"), "trace", detailed=True)
-    assert "白框判為 NG" in quick.conclusion and "2 點" not in quick.conclusion
-    assert "白框判為 NG" in detail.conclusion and "事後複檢顯示，同一區塊最多有 2 點" in detail.conclusion
-    assert quick.key_points == detail.key_points == ["事後複檢顯示，同一區塊最多有 2 點（上限 1 點，超標）"]
-    assert "0.5" not in detail.conclusion
+    report = render_explanation(facts, selected("within_spec.max_size_mm"), "trace")
+    assert "白框判為 NG" in report.conclusion and "2 點" not in report.conclusion
+    assert report.key_points == ["事後複檢顯示，同一區塊最多有 2 點（上限 1 點，超標）"]
+    assert "0.5" not in report.conclusion
+
+
+def test_multimodal_diagnosis_fields_and_no_hallucinated_visual_without_images():
+    facts = {
+        "record.final_result": "OK", "record.machine_judgment": "NG",
+        "tile.1.tile_id": 5, "tile.1.image_index": 1, "image.1.result_id": 11,
+        "tile.1.is_aoi_coord": True, "tile.1.is_anomaly": False,
+        "tile.1.score": 0.44, "tile.1.score_threshold": 0.5, "tile.1.score_ratio": 0.88,
+        "tile.1.aoi_peak_distance_px": 5.0,
+    }
+    plan = Selection(
+        evidence_keys=["tile.1.score", "tile.1.score_threshold", "tile.1.aoi_peak_distance_px"],
+        next_checks=["review_tiles"],
+        suspected_cause="detected_low_score",
+        visual_summary="Heatmap 熱區集中且對準 AOI 座標，原圖可見微弱暗點。",
+        diagnostic_summary="熱區位置吻合但分數低於門檻，初步偏向門檻偏高導致漏檢。",
+        focus_target="影像樣本 1 切片 5（核對門檻與原圖暗點）",
+    )
+    text_only = render_explanation(facts, plan, "trace-1")
+    assert text_only.suspected_cause_code == "detected_low_score"
+    assert "分數偏低" in text_only.suspected_cause
+    assert text_only.visual_summary == ""  # Never keep visual text when no image was sent
+    assert text_only.visual_tiles == []
+    assert "優先核對：影像樣本 1 切片 5" in text_only.next_checks[0]
+    assert "熱區峰值距 AOI 座標 5.0 px" in text_only.conclusion
+
+    with_visual = render_explanation(
+        facts, plan, "trace-2",
+        images=[{"tile_key": "tile.1", "mime_type": "image/jpeg", "data_b64": "/9j/"}],
+    )
+    assert with_visual.visual_summary == "Heatmap 熱區集中且對準 AOI 座標，原圖可見微弱暗點。"
+    assert with_visual.visual_tiles == ["切片 5（影像樣本 1）"]
 
 
 def test_saved_error_is_explained_without_internal_codes():
@@ -182,8 +211,10 @@ def test_cache_bound_freshness_expiration_and_metadata_only_traces(monkeypatch, 
     traces = [json.loads(r.message) for r in caplog.records if r.name == gateway.trace_logger.name]
     assert [trace["status"] for trace in traces][:3] == ["ok", "cached", "ok"]
     assert traces[0]["token_usage"]["total_tokens"] == 28 and traces[1]["token_usage"] is None
-    assert set(traces[0]) == {"trace_id", "record_id", "station", "mode", "status", "token_usage", "latency_ms"}
-    assert traces[0]["mode"] == "quick"
+    assert set(traces[0]) == {
+        "trace_id", "record_id", "station", "mode", "visual_count", "status", "token_usage", "latency_ms",
+    }
+    assert traces[0]["mode"] == "quick" and traces[0]["visual_count"] == 0
     assert traces[0]["station"] == "127.0.0.1"
     assert all(trace["latency_ms"] >= 0 for trace in traces)
     assert "SECRET_TEST_KEY" not in str(traces) and "record.final_result" not in str(traces)

@@ -7,20 +7,11 @@
       {% if can_view_ai_usage %}<a href="/ai-usage?record_id={{ detail.id | int }}">呼叫紀錄</a>{% endif %}
     </div>
     <div class="il-explain-controls">
-      <label class="il-thinking-switch">
-        <input id="explain-thinking" type="checkbox" role="switch">
-        <span class="il-switch-track" aria-hidden="true"></span>
-        思考模式
-      </label>
       <button type="button" class="il-run" id="explain-record" data-url="/api/record/{{ detail.id | int }}/explain"
-              aria-controls="explain-thoughts explain-result" title="AI 解讀此筆判定">開始解讀</button>
+              aria-controls="explain-result" title="AI 結合數據與切片熱力圖進行過／漏檢初步定因">開始解讀</button>
     </div>
   </div>
   <div id="explain-status" role="status"></div>
-  <details id="explain-thoughts" hidden>
-    <summary>思考過程</summary>
-    <pre id="explain-thought-text" tabindex="0" aria-label="模型思考過程"></pre>
-  </details>
   <div id="explain-result" hidden></div>
   <template id="explain-feedback-template">
     <form class="il-rating-form">

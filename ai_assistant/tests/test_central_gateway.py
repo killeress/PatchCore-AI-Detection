@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from ai_assistant import gateway
-from ai_assistant.app import MAX_EVIDENCE_BYTES, app
+from ai_assistant.app import MAX_EVIDENCE_BYTES, MAX_REQUEST_BYTES, app
 from ai_assistant.schemas import Selection
 
 
@@ -102,7 +102,7 @@ def test_central_body_size_hard_limit_with_and_without_content_length():
                 assert too_large.status_code == 413 and too_large.json()["trace_id"]
                 assert (await client.post(URL, content=chunks(), headers={"Content-Length": "5"})).status_code == 413
                 assert (await client.post(URL, content=b"{}", headers={
-                    "Content-Length": str(MAX_EVIDENCE_BYTES + 1),
+                    "Content-Length": str(MAX_REQUEST_BYTES + 1),
                 })).status_code == 413
                 assert (await client.post(URL, content=b"{}", headers={"Content-Length": "-1"})).status_code == 400
     asyncio.run(run())

@@ -83,7 +83,7 @@
         if (modelNotice) decision = '檢測未完成 · 需要重新訓練模型';
         return {events, specs, timings, models: [...models.values()], alerts: [...alerts.values()], decision, overview, report, modelNotice};
     }
-    async function readExplanationStream(response, onThought) {
+    async function readExplanationStream(response, onThought, onFinalizingAfterLimit) {
         if (!response.body || !response.body.getReader) throw new Error('此瀏覽器無法讀取串流，請使用快速解讀。');
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -98,6 +98,7 @@
                     if (!line.trim()) continue;
                     const event = JSON.parse(line);
                     if (event.type === 'reasoning') onThought(event.text);
+                    if (event.type === 'waiting' && event.phase === 'finalizing_after_limit') onFinalizingAfterLimit?.();
                     if (event.type === 'result' || event.type === 'error') return event.data;
                 }
                 if (done) throw new Error('串流中斷，尚未收到完整的判定說明。');
@@ -208,57 +209,46 @@
     const explainButton = document.getElementById('explain-record');
     if (explainButton) explainButton.addEventListener('click', async () => {
         if (explainButton.disabled) return;
-        const mode = document.getElementById('explain-thinking');
-        const thinking = Boolean(mode?.checked);
-        const thoughts = document.getElementById('explain-thoughts');
-        const thoughtText = document.getElementById('explain-thought-text');
         const status = document.getElementById('explain-status');
         const result = document.getElementById('explain-result');
         const footer = document.getElementById('explain-meta');
         const started = performance.now();
-        let data, thoughtNode;
+        let data;
         explainButton.disabled = true;
         explainButton.textContent = '解讀中…';
-        if (mode) mode.disabled = true;
         if (footer) footer.hidden = true;
-        if (thoughts) {
-            thoughts.hidden = !thinking;
-            thoughts.open = thinking;
-            thoughtText.textContent = '等待模型輸出…';
-        }
         result.hidden = true;
         result.replaceChildren();
         status.dataset.state = 'loading';
-        status.textContent = '正在整理這片的檢查結果…';
+        status.textContent = '正在分析判定數據與切片熱力圖…';
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), thinking ? 140000 : 30000);
+        const timeout = setTimeout(() => controller.abort(), 45000);
         try {
-            const url = explainButton.dataset.url + (thinking ? '/stream' : '');
-            const response = await fetch(url, {method: 'POST', headers: {'X-CAPI-Feedback': '1'}, signal: controller.signal});
-            if (thinking && response.ok) {
-                data = await readExplanationStream(response, text => {
-                    if (!thoughtNode) {
-                        status.textContent = '模型思考中…';
-                        thoughtNode = document.createTextNode('');
-                        thoughtText.replaceChildren(thoughtNode);
-                    }
-                    const atBottom = thoughtText.scrollTop + thoughtText.clientHeight >= thoughtText.scrollHeight - 16;
-                    thoughtNode.appendData(text);
-                    if (atBottom) thoughtText.scrollTop = thoughtText.scrollHeight;
-                });
-            } else {
-                data = await response.json();
-            }
+            const response = await fetch(explainButton.dataset.url, {
+                method: 'POST', headers: {'X-CAPI-Feedback': '1'}, signal: controller.signal,
+            });
+            data = await response.json();
             if (!response.ok || data.error) {
                 const trace = !footer && data.trace_id ? `（追蹤編號 ${data.trace_id}）` : '';
                 throw new Error((data.error || 'AI 解讀服務暫時無法使用。') + trace);
             }
-            if (thinking) {
-                if (!thoughtNode) thoughtText.textContent = '模型未提供思考文字。';
-                thoughts.open = false;
+            if (data.suspected_cause || data.visual_tiles?.length) {
+                const row = node('div', undefined, 'il-cause-row');
+                if (data.suspected_cause) {
+                    const badge = node('span', `初步定因：${data.suspected_cause}`, 'il-cause-badge');
+                    if (data.suspected_cause_code) badge.dataset.cause = data.suspected_cause_code;
+                    row.append(badge);
+                }
+                if (data.visual_tiles?.length) {
+                    row.append(node('span', `已檢視組合圖：${data.visual_tiles.join('、')}`, 'il-visual-badge'));
+                }
+                result.append(row);
             }
             result.append(node('strong', '判定說明'), node('p', data.conclusion, 'il-conclusion'));
-            const sections = [['key_points', '判定依據'], ['next_checks', '建議檢查']];
+            if (data.visual_summary) {
+                result.append(node('strong', '影像視覺判讀'), node('p', data.visual_summary, 'il-visual-summary'));
+            }
+            const sections = [['key_points', '判定依據'], ['next_checks', '建議排查']];
             // Older services return lists of internal field names for missing data.
             if (Array.isArray(data.key_points)) sections.push(['missing_data', '缺少的資料']);
             for (const [key, label] of sections) {
@@ -277,14 +267,12 @@
             let message = error.message;
             if (error.name === 'AbortError') message = 'AI 解讀逾時，請稍後重試。';
             else if (error instanceof TypeError || error instanceof SyntaxError) message = '無法取得 AI 解讀，請稍後重試。';
-            if (thinking && !thoughtNode) thoughts.hidden = true;
             status.dataset.state = 'error';
             status.textContent = message + ' 可繼續查看本頁的推論紀錄。';
             explainButton.textContent = '重試 AI 解讀';
         } finally {
             clearTimeout(timeout);
             showRunMetrics(footer, data, started);
-            if (mode) mode.disabled = false;
             explainButton.disabled = false;
         }
     });

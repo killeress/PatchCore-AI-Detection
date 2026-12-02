@@ -24,7 +24,7 @@ test('explanation is requested only on click, remains retryable, and renders mod
     const literal = '<b>source text</b>';
     let expire;
     vm.runInNewContext(source, {document, AbortController, performance,
-        setTimeout: (callback, delay) => { assert.equal(delay, 30000); expire = callback; return 1; },
+        setTimeout: (callback, delay) => { assert.equal(delay, 45000); expire = callback; return 1; },
         clearTimeout: () => { expire = null; },
         window: {CAPIInferenceErrors: {missingModelNotice}},
         fetch: async (path, init) => {
@@ -69,7 +69,7 @@ test('explanation is requested only on click, remains retryable, and renders mod
     assert.doesNotMatch(JSON.stringify(result), /判定依據|tile\.2|image\.1/);
 });
 
-test('thinking is displayed before the verified result and final token breakdown', async () => {
+test('multimodal diagnosis renders suspected cause, visual summary, and token breakdown safely as text', async () => {
     const fs = require('node:fs');
     const vm = require('node:vm');
     const element = () => ({
@@ -78,50 +78,47 @@ test('thinking is displayed before the verified result and final token breakdown
         set innerHTML(_) { throw new Error('plain text only'); },
     });
     const button = {dataset: {url: '/api/record/17/explain'}, addEventListener(event, fn) { this[event] = fn; }};
-    const mode = {checked: true}, panel = {}, text = element(), result = element(), footer = element(), status = element();
-    let firstThought;
-    const arrived = new Promise(resolve => { firstThought = resolve; });
+    const result = element(), footer = element(), status = element();
     const document = {
         createElement: element,
-        createTextNode: () => ({data: '', appendData(s) { this.data += s; firstThought(); }}),
-        getElementById: id => ({'explain-record': button, 'explain-thinking': mode, 'explain-thoughts': panel,
-            'explain-thought-text': text, 'explain-result': result, 'explain-status': status, 'explain-meta': footer})[id],
+        getElementById: id => ({'explain-record': button, 'explain-result': result, 'explain-status': status, 'explain-meta': footer})[id],
         querySelectorAll: () => [], querySelector: () => null,
     };
-    let controller;
     let now = 100;
-    const body = new ReadableStream({start(c) { controller = c; }});
     vm.runInNewContext(fs.readFileSync(require.resolve('../static/js/inference-log.js'), 'utf8'), {
-        document, TextDecoder, AbortController, performance: {now: () => now}, window: {CAPIInferenceErrors: {missingModelNotice}},
-        setTimeout: (_, delay) => { assert.equal(delay, 140000); return 1; }, clearTimeout() {},
+        document, AbortController, performance: {now: () => now}, window: {CAPIInferenceErrors: {missingModelNotice}},
+        setTimeout: (_, delay) => { assert.equal(delay, 45000); return 1; }, clearTimeout() {},
         fetch: async (url, options) => {
-            assert.equal(url, '/api/record/17/explain/stream');
+            assert.equal(url, '/api/record/17/explain');
             assert.equal(options.headers['X-CAPI-Feedback'], '1');
-            return {ok: true, body};
+            now += 5460;
+            return {ok: true, json: async () => ({
+                suspected_cause: '疑似漏檢：有檢出但分數偏低',
+                suspected_cause_code: 'detected_low_score',
+                visual_tiles: ['切片 5（影像樣本 1）'],
+                visual_summary: 'Heatmap 熱區集中於中央偏右，<b>原文</b>。',
+                conclusion: '這片判為 OK。切片 5 低於門檻。',
+                key_points: ['切片 5 分數 0.44 低於門檻 0.5'],
+                next_checks: ['優先核對：影像樣本 1 切片 5'],
+                evidence_chain: [],
+                missing_data: [],
+                trace_id: 'mm-live',
+                metrics: {latency_ms: 5400, status: 'ok',
+                    token_usage: {prompt_tokens: 1400, completion_tokens: 150, total_tokens: 1550, reasoning_tokens: 0}},
+            })};
         },
     });
-    const run = button.click();
-    const encode = event => new TextEncoder().encode(JSON.stringify(event) + '\n');
-    const part = encode({type: 'reasoning', text: '半片\n<b>原文</b>'});
-    for (const byte of part) controller.enqueue(Uint8Array.of(byte));
-    await arrived;
-    assert.equal(text.children[0].data, '半片\n<b>原文</b>');
-    assert.equal(result.hidden, true);
-    assert.equal(mode.disabled, true);
-    assert.equal(panel.open, true);
-    now += 90010;
-    controller.enqueue(encode({type: 'result', data: {conclusion: 'OK-i', evidence_chain: [], next_checks: [],
-        missing_data: [], trace_id: 'live', metrics: {latency_ms: 89456, status: 'ok',
-            token_usage: {prompt_tokens: 1301, completion_tokens: 3243, total_tokens: 4544, reasoning_tokens: 3147}}}}));
-    controller.close();
-    await run;
+    await button.click();
     assert.equal(result.hidden, false);
-    assert.equal(panel.open, false);
-    assert.equal(mode.disabled, false);
+    assert.equal(status.textContent, '解讀完成');
     assert.equal(footer.hidden, false);
+    const rendered = JSON.stringify(result);
+    assert.match(rendered, /初步定因：疑似漏檢：有檢出但分數偏低/);
+    assert.match(rendered, /已檢視組合圖：切片 5（影像樣本 1）/);
+    assert.match(rendered, /影像視覺判讀/);
+    assert.match(rendered, /Heatmap 熱區集中於中央偏右，<b>原文<\/b>。/);
     const summary = footer.children.map(child => child.textContent).join(' ');
-    assert.match(summary, /90\.01 秒.*4,544 tokens.*輸入 1,301.*輸出 3,243.*含思考 3,147.*live/);
-    assert.match(footer.children[0].title, /服務處理 89\.46 秒/);
+    assert.match(summary, /5\.46 秒.*1,550 tokens.*輸入 1,400.*輸出 150.*mm-live/);
 });
 
 test('incomplete thinking stream cannot produce a verdict', async () => {

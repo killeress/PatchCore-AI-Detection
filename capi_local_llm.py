@@ -21,8 +21,7 @@ CONNECT_TIMEOUT = 5
 REPLY_TIMEOUT = 60
 MAX_RESPONSE_BYTES = 64 * 1024
 
-EXPLAIN_TIMEOUT = 27
-EXPLAIN_STREAM_TIMEOUT = 130
+EXPLAIN_TIMEOUT = 40
 EXPLAIN_PORT = 8765
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(prefix) for prefix in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
@@ -30,11 +29,13 @@ PRIVATE_NETWORKS = tuple(ipaddress.ip_network(prefix) for prefix in (
 EXPLAIN_ERRORS = {
     403: "中控服務拒絕本站的解讀請求，請確認站點網路設定。",
     404: "中控服務找不到解讀端點，請確認服務版本與位址。",
-    422: "解讀服務無法接受這筆判定證據或解讀模式。",
+    410: "思考模式已停用，請直接點擊「開始解讀」。",
+    413: "站點送出的判定證據或圖片超過大小上限。",
+    422: "解讀服務無法接受這筆判定證據。",
     429: "服務忙碌中，請稍後重試。",
     502: "服務沒有傳回有效的判定說明。",
-    503: "服務暫時無法使用，請稍後重試。",
-    504: "服務逾時，請稍後重試。",
+    503: "AI 解讀服務 {target} 回報 503，請檢查該服務的狀態與日誌。",
+    504: "AI 解讀服務 {target} 回報 504，請檢查該服務的逾時紀錄。",
 }
 
 
@@ -56,43 +57,60 @@ def _sidecar_connection(load_center, timeout=EXPLAIN_TIMEOUT):
     return client(str(address), port, timeout=timeout)
 
 
-def explain_record(record_id: str, db_path, load_center, *, on_event=None, on_request=None) -> tuple[dict, int]:
-    """Assemble local read-only evidence and send it to this station's configured center."""
-    from ai_assistant.evidence_builder import RecordNotFound, build_evidence
+def explain_record(record_id: str, db_path, load_center, *, on_request=None) -> tuple[dict, int]:
+    """Assemble local read-only evidence (+ optional tile visuals) and send to configured center."""
+    from ai_assistant import evidence_builder
 
     if not re.fullmatch(r"[1-9][0-9]{0,18}", record_id) or int(record_id) > 2**63 - 1:
         return {"error": "推論紀錄編號無效。"}, 400
     if not db_path:
         return {"error": "暫時無法讀取本站推論資料庫。"}, 503
     try:
-        evidence = build_evidence(db_path, int(record_id))
-        body = json.dumps({"evidence": evidence}, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except RecordNotFound:
+        if evidence_builder.build_evidence is not evidence_builder._DEFAULT_BUILD_EVIDENCE:
+            evidence = evidence_builder.build_evidence(db_path, int(record_id))
+            images, visual_meta = [], []
+        else:
+            evidence, images, visual_meta = evidence_builder.build_evidence_with_visuals(db_path, int(record_id))
+        wire_payload = {"evidence": evidence, "images": images} if images else {"evidence": evidence}
+        body = json.dumps(wire_payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        # Persist metadata only (never raw base64 image blobs) in the station call log.
+        snapshot_payload = {"evidence": evidence, "visual_tiles": visual_meta} if visual_meta else {"evidence": evidence}
+        snapshot_body = json.dumps(snapshot_payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except evidence_builder.RecordNotFound:
         return {"error": "本站找不到此筆推論紀錄。"}, 404
     except (sqlite3.Error, OSError, ValueError):
         return {"error": "暫時無法從本站推論資料庫取得有效的判定證據。"}, 503
     try:
-        connection = _sidecar_connection(load_center, EXPLAIN_STREAM_TIMEOUT if on_event else EXPLAIN_TIMEOUT)
+        connection = _sidecar_connection(load_center, EXPLAIN_TIMEOUT)
     except (sqlite3.Error, OSError):
         return {"error": "暫時無法讀取本站保存的中心設定。"}, 503
     except ValueError:
         return {"error": "解讀服務位址無效，請確認中心 IP 或 CAPI_AI_ASSISTANT_URL。"}, 503
+    # Use the validated numeric host and effective port, never the raw URL.
+    host = connection.host.partition("%")[0]
+    target = f"[{host}]:{connection.port}" if ":" in host else f"{host}:{connection.port}"
+    phase = "建立連線"
     try:
         with closing(connection):
-            path = f"/v1/records/{record_id}/explain" + ("/stream" if on_event else "")
-            accept = "application/x-ndjson" if on_event else "application/json"
+            path = f"/v1/records/{record_id}/explain"
             if on_request is not None:
-                on_request(body)
-            connection.request("POST", path, body=body, headers={"Accept": accept, "Content-Type": "application/json"})
+                on_request(snapshot_body)
+            connection.connect()
+            phase = "傳送請求"
+            connection.request(
+                "POST", path, body=body,
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
+            )
+            phase = "讀取回覆"
             with connection.getresponse() as response:
-                if on_event and response.status == 200:
-                    return _read_explanation_stream(response, on_event)
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
                 status = response.status
     except TimeoutError:
-        return {"error": EXPLAIN_ERRORS[504]}, 504
+        return {"error": f"AI 解讀服務 {target} {phase}逾時。"}, 504
     except (OSError, http.client.HTTPException):
-        return {"error": EXPLAIN_ERRORS[503]}, 503
+        if phase == "建立連線":
+            return {"error": f"無法連線至 AI 解讀服務 {target}，請確認服務監聽位址、連接埠及線體網路。"}, 503
+        return {"error": f"與 AI 解讀服務 {target} 的連線在{phase}時中斷。"}, 503
 
     if len(raw) > MAX_RESPONSE_BYTES:
         return {"error": EXPLAIN_ERRORS[502]}, 502
@@ -100,7 +118,7 @@ def explain_record(record_id: str, db_path, load_center, *, on_event=None, on_re
         data = json.loads(raw)
     except (ValueError, RecursionError):
         data = None
-    return _explanation_result(data, status)
+    return _explanation_result(data, status, target)
 
 
 def _response_metrics(value):
@@ -121,55 +139,37 @@ def _response_metrics(value):
     return {"metrics": metrics}
 
 
-def _explanation_result(data, status):
+def _explanation_result(data, status, target):
     metrics = _response_metrics(data.get("metrics")) if isinstance(data, dict) else {}
     trace_id = data.get("trace_id") if isinstance(data, dict) else None
     valid_trace = isinstance(trace_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", trace_id)
     if status != 200:
         status = status if status in EXPLAIN_ERRORS else 502
-        error = {"error": EXPLAIN_ERRORS[status], **metrics}
-        if status == 422 and metrics.get("metrics", {}).get("status") == "thinking_rejected":
-            error["error"] = "模型無法接受這次思考模式的請求，可改用快速解讀。"
+        error = {"error": EXPLAIN_ERRORS[status].format(target=target), **metrics}
+        service_status = metrics.get("metrics", {}).get("status")
+        if status == 503 and service_status == "model_config":
+            error["error"] = f"AI 解讀服務 {target} 回報 503，請確認該服務設定的內網模型位址與名稱。"
         if valid_trace:
             error["trace_id"] = trace_id
         return error, status
-    list_keys = ("evidence_chain", "next_checks", "missing_data")
-    if isinstance(data, dict) and "key_points" in data:
-        list_keys += ("key_points",)
+    list_keys = ["evidence_chain", "next_checks", "missing_data"]
+    if isinstance(data, dict):
+        for optional_list in ("key_points", "visual_tiles"):
+            if optional_list in data:
+                list_keys.append(optional_list)
+    optional_strings = []
+    if isinstance(data, dict):
+        for optional_str in ("suspected_cause", "suspected_cause_code", "visual_summary"):
+            if optional_str in data:
+                if not isinstance(data.get(optional_str), str):
+                    return {"error": EXPLAIN_ERRORS[502]}, 502
+                optional_strings.append(optional_str)
     if (not valid_trace or not isinstance(data.get("conclusion"), str) or not data["conclusion"].strip()
             or not all(isinstance(data.get(key), list) and all(isinstance(s, str) for s in data[key])
                        for key in list_keys)):
         return {"error": EXPLAIN_ERRORS[502]}, 502
-    return {**{key: data[key] for key in ("trace_id", "conclusion", *list_keys)}, **metrics}, 200
-
-
-def _read_explanation_stream(response, on_event):
-    invalid = ({"error": EXPLAIN_ERRORS[502]}, 502)
-    if response.headers.get_content_type() != "application/x-ndjson":
-        return invalid
-    deadline = time.monotonic() + EXPLAIN_STREAM_TIMEOUT
-    received = 0
-    while time.monotonic() < deadline:
-        line = response.readline(MAX_RESPONSE_BYTES + 1)
-        received += len(line)
-        if not line.endswith(b"\n") or len(line) > MAX_RESPONSE_BYTES or received > 2 * 1024 * 1024:
-            return invalid
-        try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
-            return invalid
-        kind = event.get("type") if isinstance(event, dict) else None
-        if kind in ("start", "waiting"):
-            on_event({"type": kind})
-        elif kind == "reasoning" and isinstance(event.get("text"), str):
-            on_event({"type": kind, "text": event["text"]})
-        elif kind == "result":
-            return _explanation_result(event.get("data"), 200)
-        elif kind == "error" and type(event.get("status")) is int and 400 <= event["status"] < 600:
-            return _explanation_result(event.get("data"), event["status"])
-        else:
-            return invalid
-    return {"error": EXPLAIN_ERRORS[504]}, 504
+    output_keys = ("trace_id", "conclusion", *optional_strings, *list_keys)
+    return {**{key: data[key] for key in output_keys}, **metrics}, 200
 
 
 def _read_reply(response: http.client.HTTPResponse) -> str:

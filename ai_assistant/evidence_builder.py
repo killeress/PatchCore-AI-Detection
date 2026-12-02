@@ -1,7 +1,9 @@
-"""Read one consistent, bounded snapshot of saved CAPI evidence for the sidecar."""
+"""Read one consistent, bounded snapshot of saved CAPI evidence (and optional tile visuals)."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import re
@@ -17,18 +19,34 @@ class RecordNotFound(LookupError):
 
 IMAGE_LIMIT = 3
 TILES_PER_IMAGE = 2
+MAX_VISUAL_IMAGES = 2
+MAX_VISUAL_BYTES = 512 * 1024
+MAX_VISUAL_EDGE_PX = 1280
+VISUAL_JPEG_QUALITY = 85
+_JPEG_MAGIC = b"\xff\xd8\xff"
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _LOG_CHARS = 16384
 _QUERY_BUDGET_SECONDS = 3
 _LEGACY_DETAIL_BYTES = 65536
 _PANEL_JSON_CHARS = 16384
 _IMAGE_FIELDS = ("is_ng", "is_dust_only", "anomaly_count", "max_score")
-_TILE_FIELDS = (
+_CORE_TILE_FIELDS = (
     "tile_id", "score", "is_anomaly", "is_dust", "dust_iou",
     "is_bomb", "scratch_filtered", "is_exclude_zone",
 )
-_FLAGS = {"is_ng", "is_dust_only", "is_anomaly", "is_dust", "is_bomb",
-          "scratch_filtered", "is_exclude_zone", "omit_overexposed", "suggested"}
+_OPTIONAL_TILE_FIELDS = (
+    "is_aoi_coord", "aoi_peak_distance_px", "score_ratio", "scratch_score",
+    "zone", "edge_light_leak_rescued", "has_heatmap",
+)
+_TILE_FIELDS = _CORE_TILE_FIELDS
+_FLAGS = {
+    "is_ng", "is_dust_only", "is_anomaly", "is_dust", "is_bomb",
+    "scratch_filtered", "is_exclude_zone", "omit_overexposed", "suggested",
+    "is_aoi_coord", "edge_light_leak_rescued", "has_heatmap",
+}
 _STATUSES = {"within_spec", "not_within_spec", "not_evaluable", "check_failed"}
+_SIDE_WHITE_STATUSES = {"NO_IMAGE", "ERROR", "CANDIDATES", "FILTERED", "NO_CANDIDATES"}
+_ZONES = {"inner", "edge"}
 _ERROR_CODES = {
     "AOI_REPORT_FAILED", "DIR_NOT_FOUND", "HY", "INFERENCE_FAILED", "INTERNAL_ERROR",
     "MODEL_NOT_LOADED", "NO_IMAGES_FOUND", "NOT_A_DIR", "PROTOCOL_ERROR", "UNKNOWN",
@@ -39,8 +57,11 @@ _REASONS = {
 }
 _PANEL_FIELDS = ("max_size_mm", "threshold_mm", "total_count", "screen_count_limit",
                  "max_tile_count", "tile_count_threshold")
-_RECORD_FIELDS = ("final_result", "machine_judgment", "total_images", "ng_images",
-                  "processing_seconds", "omit_overexposed", "has_error")
+_RECORD_FIELDS = (
+    "final_result", "machine_judgment", "total_images", "ng_images",
+    "processing_seconds", "omit_overexposed", "has_error",
+    "edge_defect_count", "side_white_status", "side_white_candidate_count",
+)
 _SPEC_FIELDS = ("source", "suggested", "status", "reason", "non_dot_residue_count",
                 "missed_dot_tile_count", *_PANEL_FIELDS)
 _LOG_FIELDS = ("original_result", "within_spec_status", "within_spec_scope", "target_tiles",
@@ -52,23 +73,27 @@ _WIRE_FIELDS = {
     **{f"image.{i}.{key}": key for i in range(1, IMAGE_LIMIT + 1)
        for key in ("result_id", *_IMAGE_FIELDS)},
     **{f"tile.{i}.{key}": key for i in range(1, IMAGE_LIMIT * TILES_PER_IMAGE + 1)
-       for key in ("image_index", "detector", "score_threshold", *_TILE_FIELDS)},
+       for key in ("image_index", "detector", "score_threshold", *_CORE_TILE_FIELDS, *_OPTIONAL_TILE_FIELDS)},
 }
+_VALID_TILE_KEYS = {f"tile.{i}" for i in range(1, IMAGE_LIMIT * TILES_PER_IMAGE + 1)}
 _JUDGMENTS = {"NG", "OK", "OK-i", "OK-s", "HY", "ERR"} | {"ERR:" + code for code in _ERROR_CODES}
 _ENUMS = {
     "final_result": _JUDGMENTS, "machine_judgment": _JUDGMENTS, "original_result": {"NG"},
     "detector": {"patchcore", "bright_spot", "half_spot"}, "source": {"inference", "review"},
     "within_spec_scope": {"front"}, "status": _STATUSES, "within_spec_status": _STATUSES,
-    "reason": _REASONS,
+    "reason": _REASONS, "side_white_status": _SIDE_WHITE_STATUSES, "zone": _ZONES,
 }
 _WIRE_FLAGS = _FLAGS | {"has_error", "white_frame_bypassed_within_spec", "recognized_event_in_excerpt"}
 _COUNT_FIELDS = {
     "total_images", "ng_images", "anomaly_count", "non_dot_residue_count", "missed_dot_tile_count",
     "total_count", "screen_count_limit", "max_tile_count", "tile_count_threshold",
-    "target_tiles", "evaluated_tiles",
+    "target_tiles", "evaluated_tiles", "edge_defect_count", "side_white_candidate_count",
 }
-_MEASUREMENTS = {"processing_seconds", "score", "max_score", "dust_iou", "score_threshold",
-                 "max_size_mm", "threshold_mm"}
+_MEASUREMENTS = {
+    "processing_seconds", "score", "max_score", "dust_iou", "score_threshold",
+    "max_size_mm", "threshold_mm", "aoi_peak_distance_px", "score_ratio", "scratch_score",
+}
+_NON_NEGATIVE_MEASUREMENTS = {"aoi_peak_distance_px", "score_ratio"}
 
 
 def _number(value):
@@ -98,7 +123,10 @@ def _valid_wire_value(field, value):
     if field in _WIRE_FLAGS:
         return type(value) is bool
     if field in _MEASUREMENTS:
-        return _number(value) is not None
+        num = _number(value)
+        if num is None:
+            return False
+        return num >= 0 if field in _NON_NEGATIVE_MEASUREMENTS else True
     if type(value) is not int or _number(value) is None:
         return False
     if field == "result_id":
@@ -118,6 +146,46 @@ def validate_evidence(facts):
         if not _valid_wire_value(_WIRE_FIELDS[key], value):
             raise ValueError("Invalid evidence field value")
     return facts
+
+
+def validate_images(images, facts):
+    """Validate optional tile visual attachments against strict format, size, and tile key rules."""
+    if images is None:
+        return []
+    if type(images) is not list or len(images) > MAX_VISUAL_IMAGES:
+        raise ValueError("Invalid visual attachments list")
+    seen_tiles = set()
+    validated = []
+    for item in images:
+        if type(item) is not dict or set(item) != {"tile_key", "mime_type", "data_b64"}:
+            raise ValueError("Invalid visual attachment object")
+        tile_key = item["tile_key"]
+        mime_type = item["mime_type"]
+        data_b64 = item["data_b64"]
+        if (type(tile_key) is not str or tile_key not in _VALID_TILE_KEYS
+                or tile_key in seen_tiles):
+            raise ValueError("Invalid or duplicate visual tile key")
+        prefix = tile_key + "."
+        if not any(k.startswith(prefix) and v is not None for k, v in facts.items()):
+            raise ValueError("Visual tile key does not reference saved tile evidence")
+        if mime_type not in ("image/jpeg", "image/png"):
+            raise ValueError("Unsupported visual attachment media type")
+        if type(data_b64) is not str or not data_b64 or not data_b64.isascii():
+            raise ValueError("Invalid visual base64 payload")
+        if len(data_b64) > (MAX_VISUAL_BYTES * 4 // 3) + 16:
+            raise ValueError("Visual attachment exceeds size limit")
+        try:
+            raw = base64.b64decode(data_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Malformed visual base64 payload") from exc
+        if not 1 <= len(raw) <= MAX_VISUAL_BYTES:
+            raise ValueError("Decoded visual attachment exceeds size limit")
+        expected_magic = _JPEG_MAGIC if mime_type == "image/jpeg" else _PNG_MAGIC
+        if not raw.startswith(expected_magic):
+            raise ValueError("Visual payload header does not match media type")
+        seen_tiles.add(tile_key)
+        validated.append({"tile_key": tile_key, "mime_type": mime_type, "data_b64": data_b64})
+    return validated
 
 
 def _fact(key, raw, value):
@@ -283,16 +351,167 @@ def _within_spec(conn, record_id):
     return {"within_spec." + key: value for key, value in facts.items()}
 
 
-def build_evidence(db_path: str | Path, record_id: int) -> dict[str, str | int | float | bool | None]:
-    """Prioritize NG images and anomalous tiles. Sample indices are local to this response."""
+def _edge_defect_count(conn, record_id, image_columns):
+    edge_columns = _columns(conn, "edge_defect_results")
+    if "image_result_id" not in edge_columns or "id" not in image_columns or "record_id" not in image_columns:
+        return None
+    row = conn.execute(
+        "SELECT COUNT(e.id) FROM edge_defect_results e "
+        "JOIN image_results i ON i.id = e.image_result_id WHERE i.record_id = ?",
+        (record_id,),
+    ).fetchone()
+    return _saved_value("edge_defect_count", row[0] if row else 0)
+
+
+def _side_white_summary(conn, record_id):
+    columns = _columns(conn, "side_white_results")
+    if not {"id", "record_id", "status"}.issubset(columns):
+        return {}
+    rows = _rows(conn, "side_white_results", "record_id", record_id, columns,
+                 ("status", "candidate_count"), (), 1,
+                 {"status": "substr(status, 1, 32)"})
+    if not rows:
+        return {}
+    row = rows[0]
+    facts = {}
+    status = row["status"]
+    if isinstance(status, str) and status.strip() in _SIDE_WHITE_STATUSES:
+        facts["record.side_white_status"] = status.strip()
+    count = _saved_value("side_white_candidate_count", row["candidate_count"])
+    if count is not None:
+        facts["record.side_white_candidate_count"] = count
+    return facts
+
+
+def _aoi_peak_distance(tile):
+    coords = [_number(tile[name]) for name in ("peak_x", "peak_y", "aoi_image_x", "aoi_image_y")]
+    if any(val is None or val < 0 for val in coords):
+        return None
+    px, py, ax, ay = coords
+    return round(math.hypot(px - ax, py - ay), 1)
+
+
+def _edge_light_leak_rescued(raw_value):
+    parsed = _decoded(raw_value, dict)
+    if parsed is None:
+        return None
+    if parsed.get("detected") and parsed.get("rescue_applied"):
+        return True
+    return False
+
+
+def _encode_visual(file_path: str, *, max_edge_px: int = MAX_VISUAL_EDGE_PX,
+                   jpeg_quality: int = VISUAL_JPEG_QUALITY):
+    if not file_path:
+        return None
+    try:
+        path = Path(file_path)
+        if not path.is_file():
+            return None
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return None
+    if not raw_bytes:
+        return None
+
+    encoded = None
+    width = height = None
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if image is not None and image.size > 0:
+            height, width = image.shape[:2]
+            longest = max(width, height)
+            if longest > max_edge_px:
+                scale = max_edge_px / float(longest)
+                width = max(1, int(round(width * scale)))
+                height = max(1, int(round(height * scale)))
+                image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+            for quality in (jpeg_quality, 70):
+                ok, buf = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+                if ok:
+                    candidate = buf.tobytes()
+                    if len(candidate) <= MAX_VISUAL_BYTES:
+                        encoded = ("image/jpeg", candidate)
+                        if len(candidate) <= 384 * 1024:
+                            break
+    except Exception:
+        encoded = None
+
+    if encoded is None:
+        try:
+            from io import BytesIO
+            from PIL import Image
+
+            with Image.open(BytesIO(raw_bytes)) as img:
+                rgb = img.convert("RGB")
+                width, height = rgb.size
+                longest = max(width, height)
+                if longest > max_edge_px:
+                    scale = max_edge_px / float(longest)
+                    width = max(1, int(round(width * scale)))
+                    height = max(1, int(round(height * scale)))
+                    rgb = rgb.resize((width, height))
+                for quality in (jpeg_quality, 70):
+                    out = BytesIO()
+                    rgb.save(out, format="JPEG", quality=quality)
+                    candidate = out.getvalue()
+                    if len(candidate) <= MAX_VISUAL_BYTES:
+                        encoded = ("image/jpeg", candidate)
+                        if len(candidate) <= 384 * 1024:
+                            break
+        except Exception:
+            encoded = None
+
+    if encoded is None and len(raw_bytes) <= MAX_VISUAL_BYTES:
+        if raw_bytes.startswith(_JPEG_MAGIC):
+            encoded = ("image/jpeg", raw_bytes)
+        elif raw_bytes.startswith(_PNG_MAGIC):
+            encoded = ("image/png", raw_bytes)
+
+    if encoded is None:
+        return None
+    mime_type, data = encoded
+    return {
+        "mime_type": mime_type,
+        "data_b64": base64.b64encode(data).decode("ascii"),
+        "width": width,
+        "height": height,
+        "bytes": len(data),
+    }
+
+
+def _visual_priority(candidate):
+    is_anomaly = candidate["is_anomaly"] is True
+    is_filtered = any(candidate[k] is True for k in ("is_dust", "is_bomb", "scratch_filtered", "is_exclude_zone"))
+    is_aoi = candidate["is_aoi_coord"] is True
+    if is_anomaly and not is_filtered:
+        rank = 0
+    elif is_aoi:
+        rank = 1
+    elif is_filtered:
+        rank = 2
+    else:
+        rank = 3
+    score = candidate["score"] if isinstance(candidate["score"], (int, float)) else -1.0
+    return (rank, -float(score), candidate["tile_index"])
+
+
+def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool = False,
+                    max_images: int = MAX_VISUAL_IMAGES):
+    """Prioritize NG images, anomalous tiles, AOI-coord tiles and filtered high-score tiles."""
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    visual_candidates = []
     with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
         conn.row_factory = sqlite3.Row
         # LIMIT bounds the result; an older DB may still need to scan/sort many
         # rows. Interrupt its VM locally even if the HTTP request was cancelled.
         deadline = monotonic() + _QUERY_BUDGET_SECONDS
         conn.set_progress_handler(lambda: monotonic() >= deadline, 1000)
-        conn.execute("BEGIN")  # All four tables must reflect the same rerun.
+        conn.execute("BEGIN")  # All tables must reflect the same rerun.
         columns = _columns(conn, "inference_records")
         if "id" not in columns:
             raise sqlite3.OperationalError("Missing inference_records schema")
@@ -312,42 +531,150 @@ def build_evidence(db_path: str | Path, record_id: int) -> dict[str, str | int |
         for key in counts:
             evidence.update(_fact("record." + key, row[key], _saved_value(key, row[key])))
         evidence["record.has_error"] = bool(row["error_message"]) if row["error_message"] is not None else None
-        evidence.update(_within_spec(conn, record_id))
-        evidence.update(_log_evidence(row["inference_log"]))
         image_columns = _columns(conn, "image_results")
         tile_columns = _columns(conn, "tile_results")
+        edge_count = _edge_defect_count(conn, record_id, image_columns)
+        if edge_count is not None:
+            evidence["record.edge_defect_count"] = edge_count
+        evidence.update(_side_white_summary(conn, record_id))
+        evidence.update(_within_spec(conn, record_id))
+        evidence.update(_log_evidence(row["inference_log"]))
         images = _rows(conn, "image_results", "record_id", record_id, image_columns,
                        ("id", *_IMAGE_FIELDS), (("is_ng", "is_ng DESC"), ("max_score", "max_score DESC")),
                        IMAGE_LIMIT)
         tile_index = 0
+        extra_tile_cols = (
+            "decision_context", "is_aoi_coord", "peak_x", "peak_y",
+            "aoi_image_x", "aoi_image_y", "scratch_score", "zone",
+            "edge_light_leak_result", "heatmap_path",
+        )
         for image_index, img in enumerate(images, 1):
             if type(img["id"]) is int and img["id"] > 0:
                 evidence[f"image.{image_index}.result_id"] = img["id"]
             for key in _IMAGE_FIELDS:
                 evidence.update(_fact(f"image.{image_index}.{key}", img[key], _saved_value(key, img[key])))
-            tiles = _rows(conn, "tile_results", "image_result_id", img["id"], tile_columns,
-                          (*_TILE_FIELDS, "decision_context"),
-                          (("is_anomaly", "is_anomaly DESC"), ("is_dust", "is_dust ASC"),
-                           ("is_bomb", "is_bomb ASC"), ("scratch_filtered", "scratch_filtered ASC"),
-                           ("is_exclude_zone", "is_exclude_zone ASC"),
-                           ("score", "score DESC")), TILES_PER_IMAGE,
-                          {"decision_context": "substr(decision_context, 1, 16384)"})
+            tiles = _rows(
+                conn, "tile_results", "image_result_id", img["id"], tile_columns,
+                (*_CORE_TILE_FIELDS, *extra_tile_cols),
+                (("is_anomaly", "is_anomaly DESC"), ("is_dust", "is_dust ASC"),
+                 ("is_bomb", "is_bomb ASC"), ("scratch_filtered", "scratch_filtered ASC"),
+                 ("is_exclude_zone", "is_exclude_zone ASC"), ("is_aoi_coord", "is_aoi_coord DESC"),
+                 ("score", "score DESC")),
+                TILES_PER_IMAGE,
+                {
+                    "decision_context": "substr(decision_context, 1, 16384)",
+                    "edge_light_leak_result": "substr(edge_light_leak_result, 1, 4096)",
+                    "zone": "substr(zone, 1, 16)",
+                    "heatmap_path": "substr(heatmap_path, 1, 1024)",
+                },
+            )
             for tile in tiles:
                 tile_index += 1
-                prefix = f"tile.{tile_index}."
-                for key in _TILE_FIELDS:
+                tile_key = f"tile.{tile_index}"
+                prefix = tile_key + "."
+                for key in _CORE_TILE_FIELDS:
                     evidence.update(_fact(prefix + key, tile[key], _saved_value(key, tile[key])))
                 evidence[prefix + "image_index"] = image_index
+                if "is_aoi_coord" in tile_columns:
+                    aoi_flag = _saved_value("is_aoi_coord", tile["is_aoi_coord"])
+                    if aoi_flag is not None:
+                        evidence[prefix + "is_aoi_coord"] = aoi_flag
+                if "scratch_score" in tile_columns:
+                    scratch_val = _number(tile["scratch_score"])
+                    if scratch_val is not None:
+                        evidence[prefix + "scratch_score"] = scratch_val
+                if "zone" in tile_columns and isinstance(tile["zone"], str):
+                    norm_zone = tile["zone"].strip().lower()
+                    if norm_zone in _ZONES:
+                        evidence[prefix + "zone"] = norm_zone
+                dist = _aoi_peak_distance(tile)
+                if dist is not None:
+                    evidence[prefix + "aoi_peak_distance_px"] = dist
+                if "edge_light_leak_result" in tile_columns and tile["edge_light_leak_result"]:
+                    rescued = _edge_light_leak_rescued(tile["edge_light_leak_result"])
+                    if rescued is not None:
+                        evidence[prefix + "edge_light_leak_rescued"] = rescued
+                heatmap_path = tile["heatmap_path"] if "heatmap_path" in tile_columns else None
+                if isinstance(heatmap_path, str) and heatmap_path.strip():
+                    evidence[prefix + "has_heatmap"] = True
                 context = _decoded(tile["decision_context"], dict)
+                threshold = None
                 if context is not None or not tile["decision_context"]:
                     context = context or {}
                     detector = context.get("detector")
                     evidence.update(_fact(prefix + "detector", detector,
                                           detector if _valid_wire_value("detector", detector) else None))
-                    threshold = context.get("score_threshold")
-                    evidence.update(_fact(prefix + "score_threshold", threshold, _number(threshold)))
+                    threshold = _number(context.get("score_threshold"))
+                    evidence.update(_fact(prefix + "score_threshold", context.get("score_threshold"), threshold))
+                score = evidence.get(prefix + "score")
+                if (isinstance(score, (int, float)) and not isinstance(score, bool)
+                        and score >= 0 and isinstance(threshold, (int, float)) and threshold > 0):
+                    evidence[prefix + "score_ratio"] = round(float(score) / float(threshold), 4)
+                if load_visuals and isinstance(heatmap_path, str) and heatmap_path.strip():
+                    visual_candidates.append({
+                        "tile_index": tile_index,
+                        "tile_key": tile_key,
+                        "tile_id": evidence.get(prefix + "tile_id"),
+                        "image_index": image_index,
+                        "heatmap_path": heatmap_path.strip(),
+                        "is_anomaly": evidence.get(prefix + "is_anomaly"),
+                        "is_dust": evidence.get(prefix + "is_dust"),
+                        "is_bomb": evidence.get(prefix + "is_bomb"),
+                        "scratch_filtered": evidence.get(prefix + "scratch_filtered"),
+                        "is_exclude_zone": evidence.get(prefix + "is_exclude_zone"),
+                        "is_aoi_coord": evidence.get(prefix + "is_aoi_coord"),
+                        "score": score,
+                    })
         if not images:
             evidence.update({"image.1." + k: None for k in ("result_id", *_IMAGE_FIELDS)})
         if not tile_index:
-            evidence.update({"tile.1." + k: None for k in (*_TILE_FIELDS, "image_index", "detector", "score_threshold")})
-        return validate_evidence(evidence)
+            evidence.update({"tile.1." + k: None for k in (*_CORE_TILE_FIELDS, "image_index", "detector", "score_threshold")})
+
+    validated_evidence = validate_evidence(evidence)
+    if not load_visuals:
+        return validated_evidence, [], []
+
+    wire_images = []
+    visual_meta = []
+    cap = max(0, min(int(max_images), MAX_VISUAL_IMAGES))
+    for candidate in sorted(visual_candidates, key=_visual_priority):
+        if len(wire_images) >= cap:
+            break
+        encoded = _encode_visual(candidate["heatmap_path"])
+        if encoded is None:
+            continue
+        wire_images.append({
+            "tile_key": candidate["tile_key"],
+            "mime_type": encoded["mime_type"],
+            "data_b64": encoded["data_b64"],
+        })
+        visual_meta.append({
+            "tile_key": candidate["tile_key"],
+            "tile_id": candidate["tile_id"],
+            "image_index": candidate["image_index"],
+            "mime_type": encoded["mime_type"],
+            "width": encoded["width"],
+            "height": encoded["height"],
+            "bytes": encoded["bytes"],
+        })
+    validated_images = validate_images(wire_images, validated_evidence)
+    return validated_evidence, validated_images, visual_meta
+
+
+def build_evidence(db_path: str | Path, record_id: int) -> dict[str, str | int | float | bool | None]:
+    """Return bounded, wire-validated structured facts for one inference record."""
+    evidence, _, _ = _build_snapshot(db_path, record_id, load_visuals=False)
+    return evidence
+
+
+def build_evidence_with_visuals(
+    db_path: str | Path,
+    record_id: int,
+    *,
+    max_images: int = MAX_VISUAL_IMAGES,
+) -> tuple[dict[str, str | int | float | bool | None], list[dict[str, str]], list[dict]]:
+    """Return validated structured facts plus up to max_images resized tile composite visuals."""
+    return _build_snapshot(db_path, record_id, load_visuals=True, max_images=max_images)
+
+
+_DEFAULT_BUILD_EVIDENCE = build_evidence

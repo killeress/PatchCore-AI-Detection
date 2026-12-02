@@ -6,6 +6,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -14,19 +15,19 @@ from collections import OrderedDict
 
 import httpx
 from openai import (APIConnectionError, APIError, APITimeoutError, AsyncOpenAI,
-                    BadRequestError, RateLimitError, UnprocessableEntityError)
+                    RateLimitError)
 
-from .evidence_builder import RecordNotFound, build_evidence
+from .evidence_builder import RecordNotFound, build_evidence, build_evidence_with_visuals
 from .prompts import messages_for
 from .schemas import Explanation, RunMetrics, Selection, render_explanation
 
 
-DEADLINE_SECONDS = 20
-THINKING_DEADLINE_SECONDS = 120
+DEADLINE_SECONDS = 35
 MAX_CONCURRENT = 2
 CACHE_SECONDS = 300
 CACHE_ENTRIES = 128
 STATION_QWEN_MODEL = "Qwen-27B"
+_DEFAULT_BUILD_EVIDENCE = build_evidence
 
 trace_logger = logging.getLogger("capi.ai_assistant.trace")
 if not trace_logger.handlers:
@@ -109,6 +110,25 @@ def _record_usage(trace, usage):
         trace["token_usage"] = counts
 
 
+def _strip_json_fence(text: str) -> str:
+    cleaned = text.strip()
+    match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    return match.group(1).strip() if match else cleaned
+
+
+def _cache_digest(evidence, images):
+    hasher = hashlib.sha256()
+    hasher.update(json.dumps(evidence, sort_keys=True, allow_nan=False).encode("utf-8"))
+    for img in images or ():
+        hasher.update(b"\x00")
+        hasher.update(img["tile_key"].encode("utf-8"))
+        hasher.update(b":")
+        hasher.update(img["mime_type"].encode("utf-8"))
+        hasher.update(b":")
+        hasher.update(img["data_b64"].encode("ascii"))
+    return hasher.digest()
+
+
 class Gateway:
     def __init__(self, db_path, base_url, model, api_key):
         self.db_path = db_path
@@ -137,19 +157,23 @@ class Gateway:
             raise GatewayError(503, "model_config", "請設定 Sidecar 的內網模型名稱。")
         if self.client is None:
             self.client = AsyncOpenAI(
-                base_url=_model_base_url(self.base_url), api_key=self.api_key, timeout=15.0, max_retries=1,
+                base_url=_model_base_url(self.base_url), api_key=self.api_key, timeout=25.0, max_retries=1,
                 http_client=httpx.AsyncClient(trust_env=False, follow_redirects=False,
                                               event_hooks={"request": [_connect_to_intranet]}),
             )
         return self.client
 
-    async def _select(self, evidence, trace):
+    async def _select(self, evidence, trace, *, images=None):
+        client = self._model_client()
         extra_body = None
         if self.model == STATION_QWEN_MODEL:
-            # Reserve the completion budget for the evidence selection JSON.
+            # Always keep thinking disabled to avoid wasting compute and latency.
             extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
-        response = await self._model_client().chat.completions.create(
-            model=self.model, messages=messages_for(evidence), temperature=0.1, max_tokens=1024,
+        response = await client.chat.completions.create(
+            model=self.model,
+            messages=messages_for(evidence, images=images),
+            temperature=0.1,
+            max_tokens=768,
             extra_body=extra_body,
         )
         _record_usage(trace, response.usage)
@@ -159,41 +183,7 @@ class Gateway:
         content = choice.message.content
         if choice.finish_reason == "length" or not isinstance(content, str) or len(content) > 8192:
             raise ValueError("模型回覆無法解讀")
-        return Selection.model_validate_json(content.strip())
-
-    async def _select_thinking(self, evidence, trace, on_reasoning):
-        client = self._model_client().with_options(timeout=THINKING_DEADLINE_SECONDS, max_retries=0)
-        try:
-            stream = await client.chat.completions.create(
-                model=self.model, messages=messages_for(evidence, detailed=True), temperature=0.1, max_tokens=4096,
-                extra_body={"chat_template_kwargs": {"enable_thinking": True}},
-                stream=True, stream_options={"include_usage": True},
-            )
-        except (BadRequestError, UnprocessableEntityError) as exc:
-            raise GatewayError(422, "thinking_rejected", "模型無法接受這次思考模式的請求，可改用快速解讀。") from exc
-        content = []
-        content_size = 0
-        finish = None
-        async with stream:
-            async for chunk in stream:
-                # A separate usage-only chunk can arrive after the finish reason.
-                _record_usage(trace, chunk.usage)
-                for choice in chunk.choices:
-                    finish = choice.finish_reason or finish
-                    delta = choice.delta
-                    if delta is None:
-                        continue
-                    thought = getattr(delta, "reasoning", None) or getattr(delta, "reasoning_content", None)
-                    if isinstance(thought, str) and thought:
-                        await on_reasoning(thought)
-                    if delta.content:
-                        content_size += len(delta.content)
-                        if content_size > 8192:
-                            raise ValueError("模型回覆過長")
-                        content.append(delta.content)
-        if finish != "stop":
-            raise ValueError("模型沒有完整回覆")
-        return Selection.model_validate_json("".join(content).strip())
+        return Selection.model_validate_json(_strip_json_fence(content))
 
     async def local_evidence(self, record_id, station):
         if not _station_address(station).is_loopback:
@@ -201,31 +191,42 @@ class Gateway:
         if not self.db_path:
             raise GatewayError(503, "db_config", "請設定 Sidecar 的推論紀錄資料庫位置。")
         try:
-            return await asyncio.to_thread(build_evidence, self.db_path, record_id)
+            if build_evidence is not _DEFAULT_BUILD_EVIDENCE:
+                return await asyncio.to_thread(build_evidence, self.db_path, record_id), []
+            evidence, images, _ = await asyncio.to_thread(build_evidence_with_visuals, self.db_path, record_id)
+            return evidence, images
         except RecordNotFound as exc:
             raise GatewayError(404, "not_found", "找不到這筆推論紀錄。") from exc
         except (sqlite3.Error, OSError) as exc:
             raise GatewayError(503, "db_unavailable", "暫時無法讀取推論紀錄資料庫。") from exc
 
-    async def _explain(self, record_id, trace, read_evidence, on_reasoning=None):
-        evidence = await read_evidence()
-        if on_reasoning is None:
-            encoded = json.dumps(evidence, sort_keys=True, allow_nan=False).encode()
-            key = (trace["station"], record_id, hashlib.sha256(encoded).digest())
-            cached = self.cache.get(key)
-            if cached and cached[0] > time.monotonic():
-                self.cache.move_to_end(key)
-                trace["status"] = "cached"
-                return cached[1].model_copy(update={"trace_id": trace["trace_id"]})
+    async def _explain(self, record_id, trace, read_evidence):
+        loaded = await read_evidence()
+        if isinstance(loaded, tuple):
+            evidence, images = loaded
+        else:
+            evidence, images = loaded, []
+        images = list(images or ())
+        trace["visual_count"] = len(images)
+        trace["mode"] = "multimodal" if images else "quick"
+
+        key = (trace["station"], record_id, _cache_digest(evidence, images))
+        cached = self.cache.get(key)
+        if cached and cached[0] > time.monotonic():
+            self.cache.move_to_end(key)
+            trace["status"] = "cached"
+            return cached[1].model_copy(update={"trace_id": trace["trace_id"]})
 
         try:
             selection = None
+            status = "no_evidence"
             if any(v is not None for v in evidence.values()):
-                if on_reasoning is None:
-                    selection = await self._select(evidence, trace)
+                if images:
+                    selection = await self._select(evidence, trace, images=images)
                 else:
-                    selection = await self._select_thinking(evidence, trace, on_reasoning)
-            result = render_explanation(evidence, selection, trace["trace_id"], detailed=on_reasoning is not None)
+                    selection = await self._select(evidence, trace)
+                status = "ok"
+            result = render_explanation(evidence, selection, trace["trace_id"], images=images)
         except RateLimitError as exc:
             raise GatewayError(429, "model_busy", "內網模型忙碌中，請稍後重試。") from exc
         except (APITimeoutError, httpx.TimeoutException) as exc:
@@ -239,21 +240,19 @@ class Gateway:
         except (ValueError, AttributeError, TypeError, IndexError) as exc:
             raise GatewayError(502, "invalid_output", "模型回覆未通過格式或證據檢查。") from exc
 
-        if on_reasoning is None:
-            self.cache[key] = (time.monotonic() + CACHE_SECONDS, result)
-            self.cache.move_to_end(key)
-            if len(self.cache) > CACHE_ENTRIES:
-                self.cache.popitem(last=False)
-        trace["status"] = "ok" if selection is not None else "no_evidence"
+        self.cache[key] = (time.monotonic() + CACHE_SECONDS, result)
+        self.cache.move_to_end(key)
+        if len(self.cache) > CACHE_ENTRIES:
+            self.cache.popitem(last=False)
+        trace["status"] = status
         return result
 
-    async def explain(self, record_id: int, station, read_evidence, *, on_reasoning=None) -> Explanation:
+    async def explain(self, record_id: int, station, read_evidence) -> Explanation:
         started = time.monotonic()
-        deadline = THINKING_DEADLINE_SECONDS if on_reasoning is not None else DEADLINE_SECONDS
         failure = None
         trace = {
             "trace_id": uuid.uuid4().hex, "record_id": record_id, "station": None,
-            "token_usage": None, "status": "internal_error", "mode": "thinking" if on_reasoning is not None else "quick",
+            "token_usage": None, "status": "internal_error", "mode": "quick", "visual_count": 0,
         }
         try:
             trace["station"] = str(_station_address(station))
@@ -262,8 +261,9 @@ class Gateway:
                 raise GatewayError(429, "busy", "解讀服務忙碌中，請稍後重試。")
             self.active += 1
             try:
-                result = await asyncio.wait_for(self._explain(record_id, trace, read_evidence, on_reasoning),
-                                                timeout=deadline)
+                result = await asyncio.wait_for(
+                    self._explain(record_id, trace, read_evidence), timeout=DEADLINE_SECONDS,
+                )
             except asyncio.TimeoutError as exc:
                 raise GatewayError(504, "timeout", "等待解讀服務逾時。") from exc
             finally:
