@@ -279,36 +279,37 @@
             if (!isValidTimestamp(time)) return { message: "設備回應格式異常" };
             return { time };
         }
+        const tokens = lineTokens(line);
+        const isAapiLine = tokens.some((token) => token.startsWith("AAPI"));
         const machines = [];
         for (const item of payload.by_machine) {
             if (!item || typeof item !== "object") continue;
+            const machineNo = typeof item.machine_no === "string" ? item.machine_no.trim() : "";
+            if (isAapiLine && machineNo.toUpperCase() === "CAPI13") continue;
             const first = item.first_request_time;
             const last = item.last_request_time || first;
             if (!isValidTimestamp(first) || !isValidTimestamp(last)) continue;
-            machines.push({
-                machineNo: typeof item.machine_no === "string" ? item.machine_no.trim() : "",
-                first,
-                last
-            });
+            machines.push({ machineNo, first, last });
         }
         if (!machines.length) {
-            if (payload.first_request_time === null || payload.by_machine.length === 0) {
+            if (isAapiLine || payload.first_request_time === null || payload.by_machine.length === 0) {
                 return { message: "尚無推論紀錄" };
             }
             return isValidTimestamp(payload.first_request_time)
                 ? { time: payload.first_request_time }
                 : { message: "設備回應格式異常" };
         }
+        if (isAapiLine) return { time: earliestTime(machines) };
+
         const validMachines = machines.filter((m) => !IGNORED_MACHINES.has(m.machineNo.toUpperCase()));
         if (!validMachines.length) return { time: earliestTime(machines) };
 
-        const tokens = lineTokens(line);
         if (tokens.length) {
             // 1. 正向比對：machine_no 與線體名稱相符或安全前綴相符（如 CAPI14 -> CAPI1403）。
             const forward = validMachines.filter((m) => tokens.some((t) => isSafePrefixMatch(m.machineNo, t)));
             if (forward.length) return { time: earliestTime(forward) };
 
-            // 2. 反向安全前綴（如線體 AAPI0703 對應機台 AAPI07）或純字母標籤包含（如 HM -> CAPI07HM-P4）。
+            // 2. 反向安全前綴（如線體 CAPI0703 對應機台 CAPI07）或純字母標籤包含（如 HM -> CAPI07HM-P4）。
             const reverse = validMachines.filter((m) =>
                 /\d/.test(m.machineNo) && tokens.some((t) => isSafePrefixMatch(t, m.machineNo))
             );
@@ -323,7 +324,7 @@
                 if (tagged.length) return { time: earliestTime(tagged) };
             }
 
-            // 3. 線體帶具體製程編號（如 AAPI0803），但設備歷史只見同製程其他編號（如 AAPI0503）時，
+            // 3. 線體帶具體製程編號（如 CAPI0803），但設備歷史只見同製程其他編號（如 CAPI0503）時，
             //    視為整機 Clone 遺留且尚未收到本機推論，避免誤採用母機日期。
             const lineSeries = tokens.map(seriesPrefix).find(Boolean) || "";
             if (lineSeries && validMachines.some((m) => seriesPrefix(m.machineNo) === lineSeries)) {
@@ -341,7 +342,7 @@
 
     function sourceNote(model) {
         const missing = model.total - model.tests;
-        const note = ["首次測試依機台編號取設備最早留存的推論請求，正式上線採設備設定日期。"];
+        const note = ["首次測試取最早留存的推論請求。AAPI 排除 CAPI13 紀錄，其他線體依機台編號取值。正式上線採設備設定日期。"];
         if (missing && !model.pending) note.push(missing + " 條線未取得首次測試日期。");
         return note.join("");
     }
