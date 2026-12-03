@@ -292,3 +292,37 @@ def test_over_miss_clues_and_tile_visuals(tmp_path):
         validate_images([{"tile_key": aoi_prefix, "mime_type": "image/jpeg", "data_b64": bad_b64}], evidence)
     with pytest.raises(ValueError):
         validate_images([{"tile_key": "tile.6", "mime_type": images[0]["mime_type"], "data_b64": images[0]["data_b64"]}], evidence)
+
+
+def test_bomb_heatmaps_are_never_loaded_and_non_bomb_aoi_keeps_a_slot(tmp_path, monkeypatch):
+    db_path = tmp_path / "bomb.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript("""
+            CREATE TABLE inference_records (id INTEGER PRIMARY KEY, ai_judgment, machine_judgment);
+            INSERT INTO inference_records VALUES (1, 'OK', 'NG');
+            CREATE TABLE image_results (id INTEGER PRIMARY KEY, record_id, image_name, is_bomb, max_score);
+            INSERT INTO image_results VALUES (10, 1, 'WGF50500_095027.tif', 1, 1.093);
+            INSERT INTO image_results VALUES (20, 1, 'R0F00000_095027.tif', 0, 1.01);
+            CREATE TABLE tile_results (id INTEGER PRIMARY KEY, image_result_id, tile_id, is_bomb,
+                is_anomaly, is_aoi_coord, score, heatmap_path);
+            INSERT INTO tile_results VALUES (1, 10, 0, NULL, 1, 1, 1.093, 'bomb-image.png');
+            INSERT INTO tile_results VALUES (2, 20, 0, 1, 1, 1, 1.01, 'bomb-tile.png');
+            INSERT INTO tile_results VALUES (3, 20, 1, 1, 1, 1, 0.98, 'other-bomb-tile.png');
+            INSERT INTO tile_results VALUES (4, 20, 2, 0, 0, 1, 0.3, 'reported-point.png');
+            CREATE TABLE edge_defect_results (id INTEGER PRIMARY KEY, image_result_id, is_bomb);
+            INSERT INTO edge_defect_results VALUES (1, 10, 1);
+        """)
+    loaded = []
+
+    def encode(path):
+        loaded.append(path)
+        return {"mime_type": "image/jpeg", "data_b64": "/9j/", "width": 64, "height": 64, "bytes": 3}
+
+    monkeypatch.setattr("ai_assistant.evidence_builder._encode_visual", encode)
+    evidence, images, meta = build_evidence_with_visuals(db_path, 1)
+    assert evidence["image.1.is_bomb"] is True
+    assert evidence["tile.3.is_bomb"] is True
+    assert evidence["record.edge_defect_count"] == 0
+    assert loaded == ["reported-point.png"]
+    assert [item["tile_key"] for item in images] == ["tile.2"]
+    assert [item["aoi_point_number"] for item in meta] == [3]

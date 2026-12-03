@@ -77,7 +77,7 @@ _WIRE_FIELDS = {
     **{f"within_spec.{key}": key for key in _SPEC_FIELDS},
     **{f"log.{key}": key for key in _LOG_FIELDS},
     **{f"image.{i}.{key}": key for i in range(1, IMAGE_LIMIT + 1)
-       for key in ("result_id", "lighting", *_IMAGE_FIELDS)},
+       for key in ("result_id", "lighting", "is_bomb", *_IMAGE_FIELDS)},
     **{f"tile.{i}.{key}": key for i in range(1, IMAGE_LIMIT * TILES_PER_IMAGE + 1)
        for key in ("image_index", "detector", "score_threshold", *_CORE_TILE_FIELDS, *_OPTIONAL_TILE_FIELDS)},
 }
@@ -155,6 +155,39 @@ def validate_evidence(facts):
         if not _valid_wire_value(_WIRE_FIELDS[key], value):
             raise ValueError("Invalid evidence field value")
     return facts
+
+
+def is_bomb_visual(facts, tile_key):
+    image_index = facts.get(f"{tile_key}.image_index")
+    return (facts.get(f"{tile_key}.is_bomb") is True
+            or facts.get(f"image.{image_index}.is_bomb") is True)
+
+
+def exclude_bomb_evidence(facts):
+    """Keep known simulation measurements out of the model's diagnostic evidence."""
+    bomb_fields = [key for key, value in facts.items() if key.endswith(".is_bomb") and value is True]
+    if not bomb_fields:
+        return facts, []
+
+    bomb_images = set()
+    for key in bomb_fields:
+        group, index, _ = key.split(".")
+        if group == "tile":
+            index = facts.get(f"tile.{index}.image_index")
+        if index is not None:
+            bomb_images.add(f"image.{index}")
+
+    analysis = {}
+    for key, value in facts.items():
+        prefix, _, field = key.rpartition(".")
+        if prefix in bomb_images and field in ("is_bomb", "anomaly_count", "max_score"):
+            continue
+        # A separate AOI finding can still have useful measurements in a BOMB image.
+        if (prefix.startswith("tile.") and facts.get(f"{prefix}.is_bomb") is not False
+                and is_bomb_visual(facts, prefix)):
+            continue
+        analysis[key] = value
+    return analysis, bomb_fields
 
 
 def validate_images(images, facts):
@@ -364,9 +397,10 @@ def _edge_defect_count(conn, record_id, image_columns):
     edge_columns = _columns(conn, "edge_defect_results")
     if "image_result_id" not in edge_columns or "id" not in image_columns or "record_id" not in image_columns:
         return None
+    exclude_bombs = " AND COALESCE(e.is_bomb, 0) = 0" if "is_bomb" in edge_columns else ""
     row = conn.execute(
         "SELECT COUNT(e.id) FROM edge_defect_results e "
-        "JOIN image_results i ON i.id = e.image_result_id WHERE i.record_id = ?",
+        "JOIN image_results i ON i.id = e.image_result_id WHERE i.record_id = ?" + exclude_bombs,
         (record_id,),
     ).fetchone()
     return _saved_value("edge_defect_count", row[0] if row else 0)
@@ -558,7 +592,7 @@ def _encode_visual(file_path: str, *, max_edge_px: int = MAX_VISUAL_EDGE_PX,
 
 def _visual_priority(candidate):
     is_anomaly = candidate["is_anomaly"] is True
-    is_filtered = any(candidate[k] is True for k in ("is_dust", "is_bomb", "scratch_filtered", "is_exclude_zone"))
+    is_filtered = any(candidate[k] is True for k in ("is_dust", "scratch_filtered", "is_exclude_zone"))
     is_aoi = candidate["is_aoi_coord"] is True
     if is_anomaly and not is_filtered:
         rank = 0
@@ -615,7 +649,7 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
         evidence.update(_within_spec(conn, record_id))
         evidence.update(_log_evidence(row["inference_log"]))
         images = _rows(conn, "image_results", "record_id", record_id, image_columns,
-                       ("id", "image_name", "image_path", *_IMAGE_FIELDS),
+                       ("id", "image_name", "image_path", "is_bomb", *_IMAGE_FIELDS),
                        (("is_ng", "is_ng DESC"), ("max_score", "max_score DESC")),
                        IMAGE_LIMIT,
                        {"image_name": "substr(image_name, 1, 256)", "image_path": "substr(image_path, 1, 512)"})
@@ -631,14 +665,16 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
             lighting = _extract_lighting_prefix(img["image_name"], img["image_path"])
             if lighting is not None:
                 evidence[f"image.{image_index}.lighting"] = lighting
+            if _saved_value("is_bomb", img["is_bomb"]) is True:
+                evidence[f"image.{image_index}.is_bomb"] = True
             for key in _IMAGE_FIELDS:
                 evidence.update(_fact(f"image.{image_index}.{key}", img[key], _saved_value(key, img[key])))
             aoi_point_map = _match_aoi_point_numbers(conn, img["id"], tile_columns, coords_by_prefix, lighting)
             tiles = _rows(
                 conn, "tile_results", "image_result_id", img["id"], tile_columns,
                 (*_CORE_TILE_FIELDS, *extra_tile_cols),
-                (("is_anomaly", "is_anomaly DESC"), ("is_dust", "is_dust ASC"),
-                 ("is_bomb", "is_bomb ASC"), ("scratch_filtered", "scratch_filtered ASC"),
+                (("is_bomb", "COALESCE(is_bomb, 0) ASC"), ("is_anomaly", "is_anomaly DESC"),
+                 ("is_dust", "is_dust ASC"), ("scratch_filtered", "scratch_filtered ASC"),
                  ("is_exclude_zone", "is_exclude_zone ASC"), ("is_aoi_coord", "is_aoi_coord DESC"),
                  ("score", "score DESC")),
                 TILES_PER_IMAGE,
@@ -694,7 +730,8 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
                 if (isinstance(score, (int, float)) and not isinstance(score, bool)
                         and score >= 0 and isinstance(threshold, (int, float)) and threshold > 0):
                     evidence[prefix + "score_ratio"] = round(float(score) / float(threshold), 4)
-                if load_visuals and isinstance(heatmap_path, str) and heatmap_path.strip():
+                if (load_visuals and isinstance(heatmap_path, str) and heatmap_path.strip()
+                        and not is_bomb_visual(evidence, tile_key)):
                     visual_candidates.append({
                         "tile_index": tile_index,
                         "tile_key": tile_key,
@@ -705,7 +742,6 @@ def _build_snapshot(db_path: str | Path, record_id: int, *, load_visuals: bool =
                         "heatmap_path": heatmap_path.strip(),
                         "is_anomaly": evidence.get(prefix + "is_anomaly"),
                         "is_dust": evidence.get(prefix + "is_dust"),
-                        "is_bomb": evidence.get(prefix + "is_bomb"),
                         "scratch_filtered": evidence.get(prefix + "scratch_filtered"),
                         "is_exclude_zone": evidence.get(prefix + "is_exclude_zone"),
                         "is_aoi_coord": evidence.get(prefix + "is_aoi_coord"),

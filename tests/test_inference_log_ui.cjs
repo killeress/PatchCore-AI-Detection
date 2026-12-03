@@ -69,7 +69,7 @@ test('explanation is requested only on click, remains retryable, and renders mod
     assert.doesNotMatch(JSON.stringify(result), /判定依據|tile\.2|image\.1/);
 });
 
-test('multimodal diagnosis renders suspected cause, visual summary, and token breakdown safely as text', async () => {
+test('explanation renders multimodal findings and replaces them with the saved BOMB result', async () => {
     const fs = require('node:fs');
     const vm = require('node:vm');
     const element = () => ({
@@ -85,6 +85,7 @@ test('multimodal diagnosis renders suspected cause, visual summary, and token br
         querySelectorAll: () => [], querySelector: () => null,
     };
     let now = 100;
+    let bomb = false;
     const lightboxOpened = [];
     vm.runInNewContext(fs.readFileSync(require.resolve('../static/js/inference-log.js'), 'utf8'), {
         document, AbortController, performance: {now: () => now},
@@ -94,6 +95,11 @@ test('multimodal diagnosis renders suspected cause, visual summary, and token br
             assert.equal(url, '/api/record/17/explain');
             assert.equal(options.headers['X-CAPI-Feedback'], '1');
             now += 5460;
+            if (bomb) return {ok: true, json: async () => ({
+                suspected_cause: 'BOMB（模擬缺陷）', suspected_cause_code: 'bomb_simulation',
+                conclusion: '這片判為 OK。WGF50500 有 BOMB（模擬缺陷）標記。', visual_tiles: [],
+                metrics: {latency_ms: 5, status: 'bomb_simulation', token_usage: null},
+            })};
             return {ok: true, json: async () => ({
                 suspected_cause: '疑似漏檢：有檢出但分數偏低',
                 suspected_cause_code: 'detected_low_score',
@@ -127,6 +133,12 @@ test('multimodal diagnosis renders suspected cause, visual summary, and token br
     assert.doesNotMatch(rendered, /javascript:alert/);
     const summary = footer.children.map(child => child.textContent).join(' ');
     assert.match(summary, /5\.46 秒.*1,550 tokens.*輸入 1,400.*輸出 150.*mm-live/);
+
+    bomb = true;
+    await button.click();
+    assert.equal(result.children[0].children[0].textContent, 'BOMB（模擬缺陷）');
+    assert.doesNotMatch(JSON.stringify(result), /已檢視組合圖|影像視覺判讀|初步定因/);
+    assert.match(footer.children.map(child => child.textContent).join(' '), /0 tokens（未呼叫模型）/);
 });
 
 test('incomplete thinking stream cannot produce a verdict', async () => {

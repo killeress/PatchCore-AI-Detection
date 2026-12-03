@@ -543,6 +543,38 @@ def _has_substantive_evidence(evidence, images):
     return False
 
 
+def render_bomb_explanation(evidence, analysis, bomb_fields, trace_id) -> Explanation | None:
+    if not bomb_fields or evidence.get("record.final_result") != "OK":
+        return None
+    if evidence.get("record.machine_judgment") not in (None, "OK"):
+        return None
+    if any(evidence.get(key) for key in (
+        "record.has_error", "record.ng_images", "record.edge_defect_count", "record.omit_overexposed",
+        "record.side_white_candidate_count", "log.original_result", "log.white_frame_bypassed_within_spec",
+    )) or evidence.get("record.side_white_status") == "ERROR":
+        return None
+    if any(value is not None for key, value in analysis.items() if key.startswith("tile.")):
+        return None
+    if any(value is True for key, value in analysis.items() if key.endswith(".is_ng")):
+        return None
+
+    keys = ["record.final_result", *bomb_fields]
+    locators = _sample_locators(bomb_fields, evidence)
+    lightings = list(dict.fromkeys(evidence[key] for key in locators if key.endswith(".lighting")))
+    subject = "、".join(lightings) if lightings else "此紀錄"
+    return Explanation(
+        suspected_cause="BOMB（模擬缺陷）",
+        suspected_cause_code="bomb_simulation",
+        conclusion=f"這片判為 OK。{subject} 有 BOMB（模擬缺陷）標記。",
+        key_points=["已依推論紀錄將這些模擬缺陷從一般 NG 判定排除。"],
+        evidence_chain=[f"{field_label(key)}（{key}）= {_value(evidence[key])}"
+                        for key in dict.fromkeys(keys + locators)],
+        next_checks=[],
+        missing_data=[],
+        trace_id=trace_id,
+    )
+
+
 def render_explanation(
     evidence,
     selection: Selection | None,

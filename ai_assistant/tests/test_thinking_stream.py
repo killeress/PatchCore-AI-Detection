@@ -117,6 +117,66 @@ def test_thinking_stream_endpoint_is_retired_with_410(station_client):
         assert "思考模式已停用" in response.json()["detail"]
 
 
+@pytest.mark.parametrize("marker", ["tile.1.is_bomb", "image.1.is_bomb"])
+def test_bomb_case_returns_saved_judgment_without_calling_model(marker, monkeypatch, station_client):
+    def forbidden(*args):
+        pytest.fail("A known BOMB case must not open a model connection")
+
+    monkeypatch.setattr(gateway.Gateway, "_model_client", forbidden)
+    payload = {
+        "evidence": {
+            "record.final_result": "OK", "record.machine_judgment": "OK", "record.ng_images": 0,
+            "image.1.lighting": "WGF50500", "image.1.max_score": 1.093,
+            "tile.1.image_index": 1, "tile.1.score": 1.093, "tile.1.score_threshold": 0.35,
+            "tile.1.is_anomaly": True, marker: True,
+        },
+        "images": [{"tile_key": "tile.1", "mime_type": "image/png", "data_b64": _sample_png_b64()}],
+    }
+    with station_client() as client:
+        response = client.post(URL, json=payload)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["suspected_cause_code"] == "bomb_simulation"
+    assert result["conclusion"] == "這片判為 OK。WGF50500 有 BOMB（模擬缺陷）標記。"
+    assert any(marker in line for line in result["evidence_chain"])
+    assert result["visual_summary"] == "" and result["visual_tiles"] == []
+    assert result["metrics"]["status"] == "bomb_simulation" and result["metrics"]["token_usage"] is None
+
+
+def test_mixed_case_sends_only_non_bomb_measurements_and_visuals(monkeypatch, station_client):
+    model_calls = []
+
+    async def select(self, facts, trace, *, images):
+        model_calls.append((facts, images))
+        return gateway.Selection(
+            suspected_cause="confirmed_defect", evidence_keys=["tile.2.score"],
+            visual_summary="熱區對準 AOI 點位 #2。", next_checks=["review_tiles"],
+        )
+
+    monkeypatch.setattr(gateway.Gateway, "_select", select)
+    evidence = {
+        "record.final_result": "NG", "record.ng_images": 1,
+        "image.1.lighting": "WGF50500", "image.1.max_score": 1.093, "image.1.anomaly_count": 2,
+        "tile.1.image_index": 1, "tile.1.is_bomb": True, "tile.1.score": 1.093,
+        "tile.2.image_index": 1, "tile.2.is_bomb": False, "tile.2.score": 0.52,
+        "tile.2.aoi_point_number": 2, "tile.2.is_anomaly": True,
+    }
+    images = [{"tile_key": key, "mime_type": "image/png", "data_b64": _sample_png_b64()}
+              for key in ("tile.1", "tile.2")]
+    with station_client() as client:
+        response = client.post(URL, json={"evidence": evidence, "images": images})
+    assert response.status_code == 200
+    [(sent_facts, sent_images)] = model_calls
+    assert all(not key.startswith("tile.1.") for key in sent_facts)
+    assert "image.1.max_score" not in sent_facts and "image.1.anomaly_count" not in sent_facts
+    assert sent_facts["tile.2.score"] == 0.52
+    assert sent_images == images[1:]
+    result = response.json()
+    assert result["suspected_cause_code"] == "confirmed_defect"
+    assert result["visual_tiles"] == ["WGF50500 · AOI 點位 #2"]
+    assert result["metrics"]["status"] == "ok"
+
+
 def test_invalid_visual_attachments_are_rejected_with_422(station_client):
     evidence = {"record.final_result": "NG", "tile.1.tile_id": 5}
     bad_payloads = [

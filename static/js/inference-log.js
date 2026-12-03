@@ -127,7 +127,7 @@
         if (metrics) elapsed.title += `解讀服務處理 ${(metrics.latency_ms / 1000).toFixed(2)} 秒。`;
         footer.replaceChildren(elapsed);
         const usage = metrics?.token_usage;
-        if (metrics?.status === 'cached' || metrics?.status === 'no_evidence') {
+        if (['cached', 'no_evidence', 'bomb_simulation'].includes(metrics?.status)) {
             const source = metrics.status === 'cached' ? '快取' : '未呼叫模型';
             footer.append(node('span', `本次 0 tokens（${source}）`));
         } else if (usage) {
@@ -220,7 +220,7 @@
         result.hidden = true;
         result.replaceChildren();
         status.dataset.state = 'loading';
-        status.textContent = '正在分析判定數據與切片熱力圖…';
+        status.textContent = '正在讀取判定資料…';
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 45000);
         try {
@@ -235,7 +235,9 @@
             if (data.suspected_cause || data.visual_tiles?.length) {
                 const row = node('div', undefined, 'il-cause-row');
                 if (data.suspected_cause) {
-                    const badge = node('span', `初步定因：${data.suspected_cause}`, 'il-cause-badge');
+                    const label = data.suspected_cause_code === 'bomb_simulation'
+                        ? data.suspected_cause : `初步定因：${data.suspected_cause}`;
+                    const badge = node('span', label, 'il-cause-badge');
                     if (data.suspected_cause_code) badge.dataset.cause = data.suspected_cause_code;
                     row.append(badge);
                 }

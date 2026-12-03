@@ -17,9 +17,10 @@ import httpx
 from openai import (APIConnectionError, APIError, APITimeoutError, AsyncOpenAI,
                     RateLimitError)
 
-from .evidence_builder import RecordNotFound, build_evidence, build_evidence_with_visuals
+from .evidence_builder import (RecordNotFound, build_evidence, build_evidence_with_visuals,
+                               exclude_bomb_evidence, is_bomb_visual)
 from .prompts import messages_for
-from .schemas import Explanation, RunMetrics, Selection, render_explanation
+from .schemas import Explanation, RunMetrics, Selection, render_bomb_explanation, render_explanation
 
 
 DEADLINE_SECONDS = 35
@@ -206,7 +207,7 @@ class Gateway:
             evidence, images = loaded
         else:
             evidence, images = loaded, []
-        images = list(images or ())
+        images = [item for item in images or () if not is_bomb_visual(evidence, item["tile_key"])]
         trace["visual_count"] = len(images)
         trace["mode"] = "multimodal" if images else "quick"
 
@@ -218,15 +219,19 @@ class Gateway:
             return cached[1].model_copy(update={"trace_id": trace["trace_id"]})
 
         try:
-            selection = None
-            status = "no_evidence"
-            if any(v is not None for v in evidence.values()):
-                if images:
-                    selection = await self._select(evidence, trace, images=images)
-                else:
-                    selection = await self._select(evidence, trace)
-                status = "ok"
-            result = render_explanation(evidence, selection, trace["trace_id"], images=images)
+            analysis, bomb_fields = exclude_bomb_evidence(evidence)
+            result = render_bomb_explanation(evidence, analysis, bomb_fields, trace["trace_id"])
+            status = "bomb_simulation"
+            if result is None:
+                selection = None
+                status = "no_evidence"
+                if any(v is not None for v in analysis.values()):
+                    if images:
+                        selection = await self._select(analysis, trace, images=images)
+                    else:
+                        selection = await self._select(analysis, trace)
+                    status = "ok"
+                result = render_explanation(analysis, selection, trace["trace_id"], images=images)
         except RateLimitError as exc:
             raise GatewayError(429, "model_busy", "內網模型忙碌中，請稍後重試。") from exc
         except (APITimeoutError, httpx.TimeoutException) as exc:
