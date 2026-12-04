@@ -56,6 +56,10 @@
                 <td>
                     {% if t.get('within_spec_converted') %}
                     {{ within_spec_badge() }}
+                    {% elif t.get('scratch_same_position') %}
+                    {% set match = t.scratch_same_position %}
+                    <span style="color: #0D9488; font-weight: 600;">跨畫面刮痕 OK</span>
+                    <small>沿用 {{ match.source_image }} AOI ({{ match.source_product_xy | join(', ') }})，距離 {{ match.distance_product_px | round(2) }} 產品像素</small>
                     {% elif aoi_is_scratch %}
                     <span style="color: #0D9488; font-weight: 600;">🧽 Scratch 救回 OK</span>
                     <span style="color: #0D9488; font-size: 0.8rem;"> (score={{ aoi_scr_score | round(3) }})</span>
@@ -115,6 +119,8 @@
                 <span style="color: #38BDF8;">shift({% if aoi_dx > 0 %}+{% endif %}{{ aoi_dx }},{% if aoi_dy > 0 %}+{% endif %}{{ aoi_dy }})</span>
                 {% if t.get('within_spec_converted') %}
                 {{ within_spec_badge() }}
+                {% elif t.get('scratch_same_position') %}
+                <span style="color: #0D9488;">[跨畫面刮痕 OK]</span>
                 {% elif t.get("scratch_filtered") %}
                 <span style="color: #0D9488;">[🧽 Scratch 救回 OK]</span>
                 {% elif t.get('is_bomb') and t.get('is_anomaly') %}

@@ -9,6 +9,7 @@ CAPI 配置管理模組
     config = CAPIConfig.from_yaml("configs/capi_3f.yaml")
 """
 
+import logging
 import math
 import yaml
 import copy
@@ -16,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Dict, Optional, Any, Tuple
 from capi_image_naming import canonical_image_prefix
+
+logger = logging.getLogger("capi.config")
 
 
 def normalize_side_white_params(value=None) -> Dict[str, Any]:
@@ -187,6 +190,94 @@ def _default_within_spec_judgment_rules() -> Dict[str, Any]:
             },
         }
     }
+
+
+MAX_SCRATCH_MATCH_RADIUS_PRODUCT_PX = 10
+DEFAULT_SCRATCH_MATCH_RADIUS_PRODUCT_PX = MAX_SCRATCH_MATCH_RADIUS_PRODUCT_PX
+DEFAULT_SCRATCH_MATCH_DONOR_MIN_SCORE = 0.0
+MAX_SCRATCH_MATCH_DONOR_MIN_SCORE = 0.9999
+
+
+def normalize_scratch_match_radius(value) -> int:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isascii() and stripped.isdigit():
+            value = int(stripped)
+    if type(value) is not int or not 0 <= value <= MAX_SCRATCH_MATCH_RADIUS_PRODUCT_PX:
+        raise ValueError(f"跨畫面刮痕配對半徑須為 0 到 {MAX_SCRATCH_MATCH_RADIUS_PRODUCT_PX} 的整數")
+    return value
+
+
+def _coerce_scratch_match_radius(value, default: int = DEFAULT_SCRATCH_MATCH_RADIUS_PRODUCT_PX) -> int:
+    if value is None:
+        return default
+    try:
+        return normalize_scratch_match_radius(value)
+    except ValueError:
+        raw = value
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if stripped.startswith(("-", "+")):
+                digits = stripped[1:]
+                if digits.isascii() and digits.isdigit():
+                    raw = int(stripped)
+            elif stripped.isascii() and stripped.isdigit():
+                raw = int(stripped)
+        if type(raw) is int:
+            clamped = max(0, min(MAX_SCRATCH_MATCH_RADIUS_PRODUCT_PX, raw))
+            logger.warning(
+                "DB scratch_match_radius_product_px=%r 超出範圍 [0, %d]，已安全夾限為 %d",
+                value, MAX_SCRATCH_MATCH_RADIUS_PRODUCT_PX, clamped,
+            )
+            return clamped
+        logger.warning(
+            "DB scratch_match_radius_product_px=%r 無效，已退回預設值 %d",
+            value, default,
+        )
+        return default
+
+
+def normalize_scratch_match_donor_min_score(value) -> float:
+    if isinstance(value, bool):
+        raise ValueError(
+            f"跨畫面刮痕來源最低分數須為 0 到 {MAX_SCRATCH_MATCH_DONOR_MIN_SCORE} 的數值"
+        )
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        score = math.nan
+    if not math.isfinite(score) or not 0.0 <= score <= MAX_SCRATCH_MATCH_DONOR_MIN_SCORE:
+        raise ValueError(
+            f"跨畫面刮痕來源最低分數須為 0 到 {MAX_SCRATCH_MATCH_DONOR_MIN_SCORE} 的數值"
+        )
+    return score
+
+
+def _coerce_scratch_match_donor_min_score(
+    value, default: float = DEFAULT_SCRATCH_MATCH_DONOR_MIN_SCORE
+) -> float:
+    if value is None:
+        return default
+    try:
+        return normalize_scratch_match_donor_min_score(value)
+    except ValueError:
+        if not isinstance(value, bool):
+            try:
+                score = float(value)
+            except (TypeError, ValueError):
+                score = math.nan
+            if math.isfinite(score):
+                clamped = max(0.0, min(MAX_SCRATCH_MATCH_DONOR_MIN_SCORE, score))
+                logger.warning(
+                    "DB scratch_match_donor_min_score=%r 超出範圍 [0, %s]，已安全夾限為 %s",
+                    value, MAX_SCRATCH_MATCH_DONOR_MIN_SCORE, clamped,
+                )
+                return clamped
+        logger.warning(
+            "DB scratch_match_donor_min_score=%r 無效，已退回預設值 %s",
+            value, default,
+        )
+        return default
 
 
 def normalize_edge_aoi_min_tilt_deg(value) -> float:
@@ -442,7 +533,7 @@ class CAPIConfig:
     bomb_area_force_detection_enabled: bool = False  # AOI 漏給炸彈座標時，使用 Client 炸彈座標補切 tile 偵測
     aoi_judgment_roi_enabled: bool = False  # 只判定 AOI 產品座標附近的區域
     aoi_judgment_radius_px: int = 25  # 產品座標 X/Y 各 ±radius（非圖片像素）
-    edge_aoi_min_tilt_deg: float = 0.2  # CAPI 邊緣 AOI 開始依實際玻璃四角取樣的角度
+    edge_aoi_min_tilt_deg: float = 0.2  # CAPI 邊緣 AOI 玻璃歪斜診斷日誌門檻（度；不再旋轉重採樣像素）
     
     # 機種第六碼 → 產品解析度映射表 (寬, 高)
     # 例: {'B': [1366, 768], 'H': [1920, 1080], 'J': [1920, 1200], 'K': [2560, 1440], 'G': [2560, 1600], 'N': [1920, 1280]}
@@ -467,6 +558,8 @@ class CAPIConfig:
     # Scratch classifier post-filter (over-review reduction)
     scratch_classifier_enabled: bool = True
     scratch_safety_multiplier: float = 1.1
+    scratch_match_radius_product_px: int = DEFAULT_SCRATCH_MATCH_RADIUS_PRODUCT_PX  # 0 停用跨畫面沿用
+    scratch_match_donor_min_score: float = DEFAULT_SCRATCH_MATCH_DONOR_MIN_SCORE  # 來源畫面最低分數（與有效門檻取較高者）
     scratch_bundle_path: str = "deployment/scratch_classifier_v1.pkl"
     scratch_dinov2_weights_path: str = "deployment/dinov2_vitb14.pth"
     # Local path to DINOv2 repo code for torch.hub source="local" (offline deploy).
@@ -805,6 +898,16 @@ class CAPIConfig:
             aoi_report_path_replace_to=data.get("aoi_report_path_replace_to", "Report"),
             scratch_classifier_enabled=data.get("scratch_classifier_enabled", True),
             scratch_safety_multiplier=float(data.get("scratch_safety_multiplier", 1.1)),
+            scratch_match_radius_product_px=normalize_scratch_match_radius(
+                DEFAULT_SCRATCH_MATCH_RADIUS_PRODUCT_PX
+                if data.get("scratch_match_radius_product_px") is None
+                else data.get("scratch_match_radius_product_px")
+            ),
+            scratch_match_donor_min_score=normalize_scratch_match_donor_min_score(
+                DEFAULT_SCRATCH_MATCH_DONOR_MIN_SCORE
+                if data.get("scratch_match_donor_min_score") is None
+                else data.get("scratch_match_donor_min_score")
+            ),
             scratch_bundle_path=data.get("scratch_bundle_path", "deployment/scratch_classifier_v1.pkl"),
             scratch_dinov2_weights_path=data.get("scratch_dinov2_weights_path", "deployment/dinov2_vitb14.pth"),
             scratch_dinov2_repo_path=data.get("scratch_dinov2_repo_path", ""),
@@ -947,6 +1050,8 @@ class CAPIConfig:
             "aoi_report_path_replace_to": self.aoi_report_path_replace_to,
             "scratch_classifier_enabled": self.scratch_classifier_enabled,
             "scratch_safety_multiplier": self.scratch_safety_multiplier,
+            "scratch_match_radius_product_px": self.scratch_match_radius_product_px,
+            "scratch_match_donor_min_score": self.scratch_match_donor_min_score,
             "scratch_bundle_path": self.scratch_bundle_path,
             "scratch_dinov2_weights_path": self.scratch_dinov2_weights_path,
             "scratch_dinov2_repo_path": self.scratch_dinov2_repo_path,
@@ -1076,6 +1181,8 @@ class CAPIConfig:
             "aoi_report_path_replace_to": self.aoi_report_path_replace_to,
             "scratch_classifier_enabled": self.scratch_classifier_enabled,
             "scratch_safety_multiplier": self.scratch_safety_multiplier,
+            "scratch_match_radius_product_px": self.scratch_match_radius_product_px,
+            "scratch_match_donor_min_score": self.scratch_match_donor_min_score,
             "scratch_bundle_path": self.scratch_bundle_path,
             "scratch_dinov2_weights_path": self.scratch_dinov2_weights_path,
             "scratch_dinov2_repo_path": self.scratch_dinov2_repo_path,
@@ -1343,6 +1450,14 @@ class CAPIConfig:
             self.scratch_classifier_enabled = str(val).lower() == "true" if isinstance(val, str) else bool(val)
         if "scratch_safety_multiplier" in param_map:
             self.scratch_safety_multiplier = float(param_map["scratch_safety_multiplier"])
+        if "scratch_match_radius_product_px" in param_map:
+            self.scratch_match_radius_product_px = _coerce_scratch_match_radius(
+                param_map["scratch_match_radius_product_px"]
+            )
+        if "scratch_match_donor_min_score" in param_map:
+            self.scratch_match_donor_min_score = _coerce_scratch_match_donor_min_score(
+                param_map["scratch_match_donor_min_score"]
+            )
         if "scratch_bundle_path" in param_map:
             self.scratch_bundle_path = str(param_map["scratch_bundle_path"])
         if "scratch_dinov2_weights_path" in param_map:

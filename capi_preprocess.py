@@ -1476,6 +1476,240 @@ def resolve_inward_polygon_tile(
     return best[0], best[1], best_cov, best != original
 
 
+def _strict_tile_outside_count(
+    tx: int,
+    ty: int,
+    width: int,
+    height: int,
+    polygon: np.ndarray,
+) -> Tuple[bool, int, float]:
+    """Check whether an axis-aligned integer crop stays strictly inside polygon.
+
+    Requires both zero outside pixels under ``build_tile_polygon_mask`` and all
+    four inclusive corner pixel centres on or inside ``polygon`` (min_dist >= 0).
+    """
+    mask = build_tile_polygon_mask((tx, ty, tx + width, ty + height), polygon)
+    outside_px = 0 if mask is None else int(np.count_nonzero(mask == 0))
+    corners = (
+        (tx, ty),
+        (tx + width - 1, ty),
+        (tx + width - 1, ty + height - 1),
+        (tx, ty + height - 1),
+    )
+    min_dist = min(
+        float(cv2.pointPolygonTest(polygon, (float(cx), float(cy)), True))
+        for cx, cy in corners
+    )
+    return (outside_px == 0 and min_dist >= 0.0), outside_px, min_dist
+
+
+def resolve_strict_aoi_inward_tile(
+    anchor_xy: Tuple[int, int],
+    polygon: Optional[np.ndarray],
+    image_shape: Tuple[int, int],
+    tile_size: int,
+    *,
+    initial_origin: Optional[Tuple[int, int]] = None,
+    shift_axes: str = "xy",
+    roi_polygon: Optional[np.ndarray] = None,
+    anchor_margin_px: int = 32,
+) -> Dict[str, Any]:
+    """Pick the nearest axis-aligned integer crop with zero outside-panel pixels.
+
+    Never resamples image pixels. When a tilted edge prevents covering both the
+    entire in-panel AOI judgment ROI and zero outside pixels simultaneously,
+    gracefully relaxes coverage in priority order:
+      1. 0 outside pixels + full in-panel ROI (when ``roi_polygon`` is given)
+      2. 0 outside pixels + ``anchor_margin_px`` defect neighbourhood
+      3. 0 outside pixels + AOI anchor pixel itself
+      4. Fallback minimum-protrusion crop flagged ``insufficient_coverage=True``
+         so callers keep the tile as NG for manual review.
+    """
+    allowed_axes = set(shift_axes or "xy")
+    if not allowed_axes or allowed_axes - {"x", "y"}:
+        raise ValueError("shift_axes must be one of 'xy', 'x', or 'y'")
+    axes_key = "".join(sorted(allowed_axes))
+
+    img_h, img_w = image_shape[:2]
+    width, height = min(tile_size, img_w), min(tile_size, img_h)
+    ax, ay = int(anchor_xy[0]), int(anchor_xy[1])
+    if initial_origin is None:
+        raw_x, raw_y = ax - tile_size // 2, ay - tile_size // 2
+    else:
+        raw_x, raw_y = int(initial_origin[0]), int(initial_origin[1])
+    orig_x, orig_y = _clamp_tile_origin(raw_x, raw_y, img_w, img_h, tile_size)
+
+    if polygon is None or len(polygon) < 3 or width <= 0 or height <= 0:
+        return {
+            "x": orig_x, "y": orig_y, "shifted": False, "outside_px": 0,
+            "roi_valid_px": 0, "roi_clipped_px": 0,
+            "status": "in_panel", "insufficient_coverage": False,
+        }
+
+    poly = np.asarray(polygon, dtype=np.float32)
+
+    valid_roi = None
+    rx1 = ry1 = rx2 = ry2 = 0
+    roi_valid_px = 0
+    roi_need_bounds = None
+    if roi_polygon is not None:
+        roi_pts = np.asarray(roi_polygon, dtype=np.float32).reshape(-1, 2)
+        if len(roi_pts) >= 3 and np.isfinite(roi_pts).all():
+            rx1 = max(0, int(np.floor(float(roi_pts[:, 0].min()))))
+            ry1 = max(0, int(np.floor(float(roi_pts[:, 1].min()))))
+            rx2 = min(img_w, int(np.ceil(float(roi_pts[:, 0].max()))) + 1)
+            ry2 = min(img_h, int(np.ceil(float(roi_pts[:, 1].max()))) + 1)
+            if rx2 > rx1 and ry2 > ry1:
+                roi_m = np.zeros((ry2 - ry1, rx2 - rx1), dtype=np.uint8)
+                contour = np.rint(roi_pts - [rx1, ry1]).astype(np.int32)
+                cv2.fillConvexPoly(roi_m, cv2.convexHull(contour), 1)
+                panel_m = np.zeros((ry2 - ry1, rx2 - rx1), dtype=np.uint8)
+                cv2.fillPoly(panel_m, [(poly - [rx1, ry1]).astype(np.int32)], 1)
+                valid_roi = (roi_m > 0) & (panel_m > 0)
+                roi_valid_px = int(np.count_nonzero(valid_roi))
+                if roi_valid_px > 0:
+                    vy, vx = np.nonzero(valid_roi)
+                    need_x1 = min(rx1 + int(vx.min()), ax)
+                    need_x2 = max(rx1 + int(vx.max()), ax)
+                    need_y1 = min(ry1 + int(vy.min()), ay)
+                    need_y2 = max(ry1 + int(vy.max()), ay)
+                    roi_need_bounds = (
+                        max(0, need_x2 - width + 1),
+                        min(img_w - width, need_x1),
+                        max(0, need_y2 - height + 1),
+                        min(img_h - height, need_y1),
+                    )
+
+    def _roi_clipped(tx: int, ty: int) -> int:
+        if valid_roi is None or roi_valid_px == 0:
+            return 0
+        ox1 = max(0, tx - rx1)
+        oy1 = max(0, ty - ry1)
+        ox2 = min(rx2 - rx1, tx + width - rx1)
+        oy2 = min(ry2 - ry1, ty + height - ry1)
+        covered = int(np.count_nonzero(valid_roi[oy1:oy2, ox1:ox2])) if (ox2 > ox1 and oy2 > oy1) else 0
+        return roi_valid_px - covered
+
+    def _make_result(tx: int, ty: int, status: str, outside_px: int, insufficient: bool = False) -> Dict[str, Any]:
+        return {
+            "x": int(tx),
+            "y": int(ty),
+            "shifted": (int(tx), int(ty)) != (orig_x, orig_y),
+            "outside_px": int(outside_px),
+            "roi_valid_px": int(roi_valid_px),
+            "roi_clipped_px": int(_roi_clipped(tx, ty)),
+            "status": status,
+            "insufficient_coverage": bool(insufficient),
+        }
+
+    orig_ok, orig_out, _ = _strict_tile_outside_count(orig_x, orig_y, width, height, poly)
+    anchor_in_orig = orig_x <= ax < orig_x + width and orig_y <= ay < orig_y + height
+    if orig_ok and anchor_in_orig and _roi_clipped(orig_x, orig_y) == 0:
+        return _make_result(orig_x, orig_y, "in_panel", 0)
+
+    if cv2.isContourConvex(poly):
+        all_lo_x, all_hi_x, all_lo_y, all_hi_y = _aoi_tile_origin_bounds(
+            (ax, ay), img_w, img_h, tile_size, 0,
+        )
+        if all_lo_x <= all_hi_x and all_lo_y <= all_hi_y:
+            xs = np.arange(all_lo_x, all_hi_x + 1)[None, :]
+            ys = np.arange(all_lo_y, all_hi_y + 1)[:, None]
+            distance_sq = (xs - orig_x) ** 2 + (ys - orig_y) ** 2
+            clearance = np.full(distance_sq.shape, np.inf, dtype=np.float64)
+            poly64 = np.asarray(poly, dtype=np.float64)
+            winding = 1.0 if cv2.contourArea(poly, oriented=True) > 0 else -1.0
+            for start, end in zip(poly64, np.roll(poly64, -1, axis=0)):
+                edge = end - start
+                edge_len = float(np.linalg.norm(edge))
+                if edge_len <= 1e-12:
+                    continue
+                normal = winding * np.array([-edge[1], edge[0]]) / edge_len
+                corner_offset = min(0.0, normal[0] * (width - 1)) + min(0.0, normal[1] * (height - 1))
+                clearance = np.minimum(
+                    clearance,
+                    normal[0] * (xs - start[0]) + normal[1] * (ys - start[1]) + corner_offset,
+                )
+            fits = clearance >= -1e-6
+            axes_to_try = [axes_key] if axes_key == "xy" else [axes_key, "xy"]
+
+            def _search_bounds(bx1: int, bx2: int, by1: int, by2: int) -> Optional[Tuple[int, int]]:
+                sx1, sx2 = max(all_lo_x, bx1), min(all_hi_x, bx2)
+                sy1, sy2 = max(all_lo_y, by1), min(all_hi_y, by2)
+                if sx1 > sx2 or sy1 > sy2:
+                    return None
+                c_slice = slice(sx1 - all_lo_x, sx2 - all_lo_x + 1)
+                r_slice = slice(sy1 - all_lo_y, sy2 - all_lo_y + 1)
+                sub_fits = fits[r_slice, c_slice]
+                if not np.any(sub_fits):
+                    return None
+                sub_dist = distance_sq[r_slice, c_slice]
+                for axes in axes_to_try:
+                    candidates = sub_fits.copy()
+                    if axes == "x":
+                        if not (sy1 <= orig_y <= sy2):
+                            continue
+                        row_keep = np.zeros(candidates.shape[0], dtype=bool)
+                        row_keep[orig_y - sy1] = True
+                        candidates &= row_keep[:, None]
+                    elif axes == "y":
+                        if not (sx1 <= orig_x <= sx2):
+                            continue
+                        col_keep = np.zeros(candidates.shape[1], dtype=bool)
+                        col_keep[orig_x - sx1] = True
+                        candidates &= col_keep[None, :]
+                    while np.any(candidates):
+                        index = int(np.argmin(np.where(candidates, sub_dist, np.inf)))
+                        r_idx, c_idx = np.unravel_index(index, candidates.shape)
+                        cx, cy = sx1 + int(c_idx), sy1 + int(r_idx)
+                        ok, _out_px, _md = _strict_tile_outside_count(cx, cy, width, height, poly)
+                        if ok:
+                            return cx, cy
+                        candidates[r_idx, c_idx] = False
+                        fits[cy - all_lo_y, cx - all_lo_x] = False
+                return None
+
+            # Tier 1: 0 outside pixels + full in-panel ROI (when ROI is active).
+            if roi_need_bounds is not None:
+                found = _search_bounds(*roi_need_bounds)
+                if found is not None:
+                    return _make_result(found[0], found[1], "shifted_full_roi", 0)
+
+            # Tier 2a: 0 outside pixels + defect safety margin.
+            if anchor_margin_px > 0:
+                m_bounds = _aoi_tile_origin_bounds((ax, ay), img_w, img_h, tile_size, anchor_margin_px)
+                found = _search_bounds(*m_bounds)
+                if found is not None:
+                    status = "shifted_anchor_margin" if roi_need_bounds is not None else "shifted_in_panel"
+                    return _make_result(found[0], found[1], status, 0)
+
+            # Tier 2b: 0 outside pixels + AOI anchor pixel itself.
+            found = _search_bounds(all_lo_x, all_hi_x, all_lo_y, all_hi_y)
+            if found is not None:
+                return _make_result(found[0], found[1], "shifted_anchor_only", 0)
+    else:
+        fx, fy, _fcov, _fshifted = resolve_inward_polygon_tile(
+            anchor_xy=(ax, ay), polygon=poly, image_shape=(img_h, img_w),
+            tile_size=tile_size, initial_origin=(orig_x, orig_y),
+            target_coverage=1.0, keep_anchor_inside=True,
+            shift_axes=axes_key, anchor_margin_px=anchor_margin_px,
+        )
+        ok, _out_px, _md = _strict_tile_outside_count(fx, fy, width, height, poly)
+        if ok and fx <= ax < fx + width and fy <= ay < fy + height:
+            status = "shifted_full_roi" if (roi_need_bounds is not None and _roi_clipped(fx, fy) == 0) else "shifted_in_panel"
+            return _make_result(fx, fy, status, 0)
+
+    # Tier 3: no 0-outside crop can even contain the AOI anchor. Keep the raw
+    # minimum-protrusion crop as evidence and flag for manual review (safe NG).
+    fb_x, fb_y, _fb_cov, _fb_shifted = resolve_inward_polygon_tile(
+        anchor_xy=(ax, ay), polygon=poly, image_shape=(img_h, img_w),
+        tile_size=tile_size, initial_origin=(orig_x, orig_y),
+        keep_anchor_inside=True, shift_axes=axes_key,
+        anchor_margin_px=anchor_margin_px,
+    )
+    _fb_ok, fb_out, _fb_md = _strict_tile_outside_count(fb_x, fb_y, width, height, poly)
+    return _make_result(fb_x, fb_y, "insufficient_coverage", fb_out, insufficient=True)
+
+
 def preprocess_panel_image(
     image_path: Path,
     lighting: str,

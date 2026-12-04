@@ -86,7 +86,8 @@ except Exception as _e:
 
 from capi_config import CAPIConfig, ExclusionZone, BombDefect
 from capi_aoi_alignment import (
-    AlignedCrop, TiltedPanel, crop_tile_image, tile_camera_grid, tile_image_pixel, tile_local_points, tile_outline,
+    AlignedCrop, TiltedPanel, crop_tile_image, measure_panel_tilt_deg,
+    tile_camera_grid, tile_image_pixel, tile_local_points, tile_outline,
 )
 from capi_dog import detect_black_mura, filter_components
 from capi_edge_cv import (
@@ -339,6 +340,8 @@ class TileInfo:
     edge_light_leak_result: Optional[dict] = field(default=None, repr=False)
     edge_light_leak_debug_image: Optional[np.ndarray] = field(default=None, repr=False)
     alignment: Optional[AlignedCrop] = field(default=None, repr=False)
+    insufficient_coverage: bool = False     # 找不到 0 板外像素且包含 AOI 報點的整數切塊（保留 NG 交複判）
+    aoi_coordinate_space: str = "product"   # AOI 原始報點座標系
 
     @property
     def center(self) -> Tuple[int, int]:
@@ -353,12 +356,18 @@ class TileInfo:
 
 
 def sample_aoi_tile(raw_image, processed_image, pre_cfg, raw_bounds, panel_polygon,
-                    image_xy, product_xy, panel, *, tile_id=0, source_prefix="", defect_code="",
-                    coordinate_space="product", is_skip_file=False) -> TileInfo:
-    """Build the same native AOI crop and camera geometry for inference and coordinate debug."""
+                    image_xy, product_xy, panel=None, *, tile_id=0, source_prefix="", defect_code="",
+                    coordinate_space="product", is_skip_file=False, roi_polygon=None) -> TileInfo:
+    """Build an axis-aligned raw integer AOI crop without resampling pixels.
+
+    When the initial centered crop crosses outside ``panel_polygon``, shifts by
+    the minimum integer pixels inward to reach zero outside-panel pixels while
+    keeping the AOI judgment ROI (or, near a tilted edge, the AOI anchor) inside.
+    ``panel`` / ``panel_polygon`` tilt is kept strictly as diagnostic metadata.
+    """
     from capi_preprocess import (
         MAX_EDGE_RESIDUAL_P95_RATIO, MIN_EDGE_RESIDUAL_P95_PX,
-        classify_anchor_zone, classify_tile_zone, resolve_inward_polygon_tile,
+        classify_anchor_zone, classify_tile_zone, resolve_strict_aoi_inward_tile,
     )
 
     size = pre_cfg.tile_size
@@ -367,40 +376,59 @@ def sample_aoi_tile(raw_image, processed_image, pre_cfg, raw_bounds, panel_polyg
     polygon = panel_polygon if panel_polygon is not None else rect_polygon_from_bounds(raw_bounds)
     tolerance = max(MIN_EDGE_RESIDUAL_P95_PX, size * MAX_EDGE_RESIDUAL_P95_RATIO) if panel_polygon is not None else 0
     zone = "bright_spot" if is_skip_file else classify_anchor_zone(image_xy, polygon, half + tolerance)[0]
-    ax, ay = image_xy
-    alignment = None
-    if zone == "edge" and panel is not None and str(coordinate_space or "product").lower() == "product":
-        alignment = panel.crop_at(product_xy, size)
-        ax, ay = (int(round(v)) for v in panel.product_to_image(product_xy))
+    ax, ay = int(image_xy[0]), int(image_xy[1])
 
     if polygon is not None and cv2.pointPolygonTest(np.asarray(polygon, np.float32), (float(ax), float(ay)), True) < -1:
         raise RuntimeError(f"[v2] AOI 座標映射到 panel 外: {defect_code} image=({ax},{ay})")
 
+    x, y = max(0, min(ax - half, w - size)), max(0, min(ay - half, h - size))
+    coverage_info = None
+    insufficient_coverage = False
+    if not is_skip_file and polygon is not None:
+        coverage_info = resolve_strict_aoi_inward_tile(
+            anchor_xy=(ax, ay),
+            polygon=polygon,
+            image_shape=(h, w),
+            tile_size=size,
+            initial_origin=(x, y),
+            shift_axes=resolve_aoi_inward_shift_axes(ax, ay, raw_bounds, size),
+            roi_polygon=roi_polygon,
+        )
+        x, y = coverage_info["x"], coverage_info["y"]
+        insufficient_coverage = bool(coverage_info["insufficient_coverage"])
+
+    x2, y2 = min(w, x + size), min(h, y + size)
+    crop = processed_image[y:y2, x:x2].copy()
+    raw_crop = raw_image[y:y2, x:x2].copy()
+    _, _, _, mask = classify_tile_zone((x, y, x2, y2), polygon, pre_cfg)
+    if mask is not None and not np.any(mask):
+        raise RuntimeError(f"[v2] AOI tile 與 panel 無有效重疊: {defect_code} image=({ax},{ay})")
+
+    tilt_deg = (
+        float(panel.angle_deg)
+        if panel is not None
+        else measure_panel_tilt_deg(panel_polygon, raw_image.shape)
+    )
     context = None
-    if alignment is not None:
-        quad = alignment.footprint()
-        x, y = (int(round(v)) for v in quad[0])
-        raw_crop = alignment.sample(raw_image)
-        crop = raw_crop if processed_image is raw_image else alignment.sample(processed_image)
-        mask = None  # Plane origin is clamped to the glass, including its outermost row/column.
-        context = {"edge_aoi_alignment": {
-            "tilt_deg": panel.angle_deg, "threshold_deg": panel.threshold_deg,
-            "source_quad": quad.tolist(), "aoi_tile_xy": alignment.product_to_local(product_xy).tolist(),
-        }}
-    else:
-        x, y = max(0, min(ax - half, w - size)), max(0, min(ay - half, h - size))
-        if not is_skip_file and polygon is not None:
-            x, y, _, _ = resolve_inward_polygon_tile(
-                anchor_xy=(ax, ay), polygon=polygon, image_shape=(h, w), tile_size=size,
-                initial_origin=(x, y), keep_anchor_inside=True,
-                shift_axes=resolve_aoi_inward_shift_axes(ax, ay, raw_bounds, size),
-            )
-        x2, y2 = min(w, x + size), min(h, y + size)
-        crop = processed_image[y:y2, x:x2].copy()
-        raw_crop = raw_image[y:y2, x:x2].copy()
-        _, _, _, mask = classify_tile_zone((x, y, x2, y2), polygon, pre_cfg)
-        if mask is not None and not np.any(mask):
-            raise RuntimeError(f"[v2] AOI tile 與 panel 無有效重疊: {defect_code} image=({ax},{ay})")
+    if coverage_info is not None or tilt_deg is not None:
+        crop_ctx = {
+            "mode": "raw_inward_shift",
+            "status": coverage_info["status"] if coverage_info is not None else "in_panel",
+            "outside_px": int(coverage_info["outside_px"]) if coverage_info is not None else 0,
+            "shifted": bool(coverage_info["shifted"]) if coverage_info is not None else False,
+            "shift_dx": x - (ax - half),
+            "shift_dy": y - (ay - half),
+            "roi_valid_px": int(coverage_info["roi_valid_px"]) if coverage_info is not None else 0,
+            "roi_clipped_px": int(coverage_info["roi_clipped_px"]) if coverage_info is not None else 0,
+            "insufficient_coverage": insufficient_coverage,
+        }
+        if insufficient_coverage:
+            crop_ctx["reason"] = "anchor_cannot_fit_without_outside_pixels"
+        if tilt_deg is not None:
+            crop_ctx["tilt_deg"] = round(float(tilt_deg), 4)
+        if panel is not None:
+            crop_ctx["tilt_threshold_deg"] = float(panel.threshold_deg)
+        context = {"aoi_crop_coverage": crop_ctx}
 
     left, top, right, bottom = raw_bounds
     return TileInfo(
@@ -411,7 +439,8 @@ def sample_aoi_tile(raw_image, processed_image, pre_cfg, raw_bounds, panel_polyg
         aoi_tile_shift_dx=x - (ax - half), aoi_tile_shift_dy=y - (ay - half),
         is_top_edge=ay - top < half, is_bottom_edge=bottom - ay < half,
         is_left_edge=ax - left < half, is_right_edge=right - ax < half,
-        alignment=alignment, decision_context=context,
+        alignment=None, decision_context=context,
+        insufficient_coverage=insufficient_coverage, aoi_coordinate_space=coordinate_space,
     )
 
 
@@ -6443,6 +6472,8 @@ class CAPIInferencer:
                 is_left_edge=is_left,
                 is_right_edge=is_right,
                 is_aoi_coord_tile=True,
+                aoi_coordinate_space=getattr(defect, "coordinate_space", "product"),
+                aoi_source_prefix=getattr(defect, "image_prefix", ""),
                 aoi_defect_code=defect.defect_code,
                 aoi_product_x=product_x,
                 aoi_product_y=product_y,
@@ -7476,11 +7507,27 @@ class CAPIInferencer:
                 panel_polygon=polygon,
             )
 
+            roi_polygon = None
+            if (
+                not is_skip_file
+                and getattr(self.config, "aoi_judgment_roi_enabled", False)
+                and str(defect.coordinate_space or "product").lower() == "product"
+                and product_x >= 0 and product_y >= 0
+            ):
+                res_w, res_h = product_resolution or DEFAULT_PRODUCT_RESOLUTION
+                radius = max(1, int(getattr(self.config, "aoi_judgment_radius_px", 25)))
+                rx1, ry1 = max(0, product_x - radius), max(0, product_y - radius)
+                rx2, ry2 = min(res_w, product_x + radius), min(res_h, product_y + radius)
+                roi_polygon = [
+                    self._map_aoi_coords(cx, cy, result.raw_bounds, (res_w, res_h), result.panel_polygon)
+                    for cx, cy in ((rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2))
+                ]
+
             tile = sample_aoi_tile(
                 raw_image, processed_image, pre_cfg, result.raw_bounds, result.panel_polygon,
                 (img_x, img_y), (product_x, product_y), panel, is_skip_file=is_skip_file,
                 tile_id=next_tile_id, source_prefix=defect.image_prefix, defect_code=defect.defect_code,
-                coordinate_space=defect.coordinate_space,
+                coordinate_space=defect.coordinate_space, roi_polygon=roi_polygon,
             )
             defect.resolved_image_x, defect.resolved_image_y = tile.aoi_image_x, tile.aoi_image_y
 
@@ -7500,10 +7547,33 @@ class CAPIInferencer:
                         pipeline_result.get("total_elapsed_ms") or 0.0
                     )
 
-            if tile.alignment is not None:
-                logger.info("[EDGE_AOI_ALIGN] image=%s tile=%d tilt=%.3f deg aoi=(%d,%d) camera=(%d,%d)",
-                            result.image_path.name, tile.tile_id, panel.angle_deg, product_x, product_y,
-                            tile.aoi_image_x, tile.aoi_image_y)
+            crop_cov = (tile.decision_context or {}).get("aoi_crop_coverage") or {}
+            if panel is not None and tile.zone == "edge":
+                logger.info(
+                    "[EDGE_AOI_TILT] image=%s tile=%d tilt=%.3f deg mode=raw_inward_shift "
+                    "aoi=(%d,%d) camera=(%d,%d) origin=(%d,%d) shift=(%+d,%+d) outside_px=%d status=%s",
+                    result.image_path.name, tile.tile_id, panel.angle_deg,
+                    product_x, product_y, tile.aoi_image_x, tile.aoi_image_y,
+                    tile.x, tile.y, tile.aoi_tile_shift_dx, tile.aoi_tile_shift_dy,
+                    int(crop_cov.get("outside_px", 0)), crop_cov.get("status", "in_panel"),
+                )
+            if tile.insufficient_coverage:
+                logger.warning(
+                    "[AOI_CROP_COVERAGE] image=%s tile=%d aoi=(%d,%d) camera=(%d,%d) "
+                    "origin=(%d,%d) outside_px=%d status=insufficient_coverage -> KEEP_NG_FOR_REVIEW",
+                    result.image_path.name, tile.tile_id, product_x, product_y,
+                    tile.aoi_image_x, tile.aoi_image_y, tile.x, tile.y,
+                    int(crop_cov.get("outside_px", 0)),
+                )
+            elif int(crop_cov.get("roi_clipped_px", 0)) > 0:
+                logger.info(
+                    "[AOI_CROP_COVERAGE] image=%s tile=%d aoi=(%d,%d) origin=(%d,%d) "
+                    "status=%s outside_px=0 roi_clipped_px=%d/%d",
+                    result.image_path.name, tile.tile_id, product_x, product_y,
+                    tile.x, tile.y, crop_cov.get("status", ""),
+                    int(crop_cov.get("roi_clipped_px", 0)),
+                    int(crop_cov.get("roi_valid_px", 0)),
+                )
             if is_skip_file:
                 self._prepare_black_mura_tile(
                     tile, raw_image, image_prefix=self._get_image_prefix(result.image_path.name),
@@ -9144,19 +9214,7 @@ class CAPIInferencer:
             except Exception as e:
                 logger.error(f"排除區域檢查失敗: {e}", exc_info=True)
 
-        sf = self._get_scratch_filter()
-        if sf is not None:
-            panel_tiles = panel_filtered = 0
-            panel_ms = 0.0
-            for result in results:
-                if result.anomaly_tiles:
-                    sf.apply_to_image_result(result)
-                    panel_tiles += len(result.anomaly_tiles)
-                    panel_filtered += getattr(result, "scratch_filter_count", 0)
-                    panel_ms += getattr(result, "scratch_elapsed_ms", 0.0)
-            if panel_tiles:
-                logger.info("[scratch] Panel 總計: 檢查 %d tiles, filtered=%d, TT=%.1fms",
-                            panel_tiles, panel_filtered, panel_ms)
+        self._apply_scratch_postprocess(results, product_resolution)
 
         total_panel_time = preprocess_time + inference_time + postprocess_time
         print(f"📊 Panel {panel_dir.name} 總計: 預處理 {preprocess_time:.2f}s + 推論 {inference_time:.2f}s + 後處理 {postprocess_time:.2f}s = {total_panel_time:.2f}s")
@@ -9615,6 +9673,18 @@ class CAPIInferencer:
                 tile.dust_mask = dust_mask
                 tile.dust_bright_ratio = bright_ratio
 
+                if getattr(tile, 'insufficient_coverage', False):
+                    tile.is_suspected_dust_or_scratch = False
+                    detail_text += " INSUFFICIENT_COVERAGE -> REVIEW_NG"
+                    tile.dust_detail_text = detail_text
+                    zone_tag = f" [{tile.zone}]" if tile.zone else ""
+                    aoi_suffix = self._format_aoi_tile_log_suffix(tile)
+                    print(
+                        f"🔴 {result.image_path.name} Tile@({tx},{ty}){zone_tag}{aoi_suffix} "
+                        f"Score:{score:.3f} → {detail_text}"
+                    )
+                    continue
+
                 if getattr(tile, 'is_aoi_coord_below_threshold', False):
                     tile.is_suspected_dust_or_scratch = False
                     detail_text += " TRACK_ONLY Score<THR -> AI_OK"
@@ -9779,7 +9849,10 @@ class CAPIInferencer:
                     # including weaker defects next to a stronger bomb or dust spot.
                     minimum_map_score = float(threshold) * float(np.max(amap)) / float(score)
                     limited[limited < minimum_map_score] = 0
-                tile.is_aoi_coord_below_threshold = roi_score < threshold or np.max(limited) <= 0
+                if getattr(tile, "insufficient_coverage", False):
+                    tile.is_aoi_coord_below_threshold = False
+                else:
+                    tile.is_aoi_coord_below_threshold = roi_score < threshold or np.max(limited) <= 0
                 if np.max(limited) > 0:
                     py, px = np.unravel_index(np.argmax(limited), limited.shape)
                     tile.anomaly_peak_x, tile.anomaly_peak_y = tile_image_pixel(
@@ -9788,7 +9861,11 @@ class CAPIInferencer:
                     tile.anomaly_peak_source = "aoi_roi"
                 else:
                     tile.anomaly_peak_x, tile.anomaly_peak_y = tile.aoi_image_x, tile.aoi_image_y
-                    tile.anomaly_peak_source = "aoi_roi_empty"
+                    tile.anomaly_peak_source = (
+                        "aoi_insufficient_coverage"
+                        if getattr(tile, "insufficient_coverage", False)
+                        else "aoi_roi_empty"
+                    )
                 tile.decision_context = dict(tile.decision_context or {}, aoi_judgment_roi={
                     "enabled": True, "radius_product_px": radius,
                     "aoi_product_xy": [ax, ay],
@@ -10570,23 +10647,23 @@ class CAPIInferencer:
         except Exception as e:
             logger.error(f"排除區域檢查失敗: {e}", exc_info=True)
 
-    def _apply_scratch_postprocess(self, results: List[ImageResult]) -> None:
-        """Apply the optional DINOv2 scratch classifier post-filter."""
+    def _apply_scratch_postprocess(self, results: List[ImageResult], product_resolution=None) -> None:
+        """Review scratch evidence across the current panel's AOI lightings."""
         sf = self._get_scratch_filter()
         if sf is None:
             return
-        panel_tiles = panel_filtered = 0
-        panel_ms = 0.0
-        for result in results:
-            if result.anomaly_tiles:
-                sf.apply_to_image_result(result)
-                panel_tiles += len(result.anomaly_tiles)
-                panel_filtered += getattr(result, "scratch_filter_count", 0)
-                panel_ms += getattr(result, "scratch_elapsed_ms", 0.0)
+        sf.apply_to_panel_results(
+            results, station=self.station_adapter,
+            product_resolution=product_resolution or self._product_resolution(),
+            radius_product_px=self.config.scratch_match_radius_product_px,
+            donor_min_score=self.config.scratch_match_donor_min_score,
+        )
+        panel_tiles = sum(len(result.anomaly_tiles or ()) for result in results)
         if panel_tiles:
             logger.info(
                 "[scratch] Panel 總計: 檢查 %d tiles, filtered=%d, TT=%.1fms",
-                panel_tiles, panel_filtered, panel_ms,
+                panel_tiles, sum(result.scratch_filter_count for result in results),
+                sum(getattr(result, "scratch_elapsed_ms", 0.0) for result in results),
             )
 
     def _process_panel_v2(
@@ -11196,9 +11273,9 @@ class CAPIInferencer:
                         f"[v2] {lighting}/{zone} tile({ti.x},{ti.y}) 推論失敗: {exc}"
                     ) from exc
 
-                if score >= threshold:
+                if score >= threshold or getattr(ti, "insufficient_coverage", False):
                     # 計算熱力圖峰值座標（圖片絕對座標）
-                    if anomaly_map is not None:
+                    if anomaly_map is not None and score >= threshold:
                         peak_idx = int(np.argmax(anomaly_map))
                         ah, aw = anomaly_map.shape[:2]
                         peak_y_rel = peak_idx // aw
@@ -11210,6 +11287,10 @@ class CAPIInferencer:
                         else:
                             ti.anomaly_peak_x = ti.x + peak_x_rel
                             ti.anomaly_peak_y = ti.y + peak_y_rel
+                    elif getattr(ti, "insufficient_coverage", False):
+                        ti.anomaly_peak_x = ti.aoi_image_x if ti.aoi_image_x >= 0 else ti.center[0]
+                        ti.anomaly_peak_y = ti.aoi_image_y if ti.aoi_image_y >= 0 else ti.center[1]
+                        ti.anomaly_peak_source = "aoi_insufficient_coverage"
                     anomaly_tiles.append((ti, score, anomaly_map))
                 elif ti.is_aoi_coord_tile:
                     # AOI 座標 tile 即使低於閾值也保留，供紀錄頁追蹤查看。
@@ -11253,7 +11334,7 @@ class CAPIInferencer:
         self._apply_aoi_peak_postprocess(results)
         self._apply_bomb_postprocess(results, bomb_info, product_resolution)
         self._apply_exclude_zone_postprocess(results, model_id)
-        self._apply_scratch_postprocess(results)
+        self._apply_scratch_postprocess(results, product_resolution)
         post_elapsed = time.time() - post_start
         print(f"🧹 Phase 3 完成: 後處理耗時 {post_elapsed:.2f}s")
 
@@ -11477,14 +11558,14 @@ class CAPIInferencer:
             cv2.line(vis, (x, otsu_y1), (x, otsu_y2), (0, 255, 0), 1, cv2.LINE_AA)
         
         # 異常 tiles（紅色粗框 + 分數）
-        effective_anomaly_tiles = [
+        above_threshold_tiles = [
             t for t in result.anomaly_tiles
             if not getattr(t[0], 'is_aoi_coord_below_threshold', False)
         ]
-        track_only_count = len(result.anomaly_tiles) - len(effective_anomaly_tiles)
-        if effective_anomaly_tiles:
+        track_only_count = len(result.anomaly_tiles) - len(above_threshold_tiles)
+        if above_threshold_tiles:
             suffix = f"，另 {track_only_count} 個 track-only" if track_only_count else ""
-            print(f"🔍 發現異常 tiles，共 {len(effective_anomaly_tiles)} 個{suffix}")
+            print(f"🔍 發現異常 tiles，共 {len(above_threshold_tiles)} 個{suffix}")
         elif track_only_count:
             print(f"🟡 AOI track-only tiles，共 {track_only_count} 個 (Score<THR，不列 NG)")
         for tile, score, _ in result.anomaly_tiles:
@@ -11514,6 +11595,10 @@ class CAPIInferencer:
                 metric_name = "COV" if self.config.dust_heatmap_metric == "coverage" else "IOU"
                 rcov = getattr(tile, 'dust_region_max_cov', 0.0)
                 label = f"{score:.2f} DUST(R.{metric_name}:{rcov:.3f})"
+            elif tile.scratch_filtered:
+                color = (180, 220, 100)
+                label = "SCR OK (Same AOI)" if (tile.decision_context or {}).get("scratch_same_position") else "SCR OK"
+                thickness = 3
             elif getattr(tile, 'dust_heatmap_iou', 0.0) > 0:
                 # 有 OMIT 分析結果但非灰塵，顯示 per-region max COV
                 metric_name = "COV" if self.config.dust_heatmap_metric == "coverage" else "IOU"
@@ -11564,6 +11649,15 @@ class CAPIInferencer:
             if not getattr(ed, 'is_suspected_dust_or_scratch', False)
             and not getattr(ed, 'is_bomb', False)
             and not getattr(ed, 'is_cv_ok', False)
+        ]
+        effective_anomaly_tiles = [
+            entry for entry in above_threshold_tiles
+            if not (
+                entry[0].scratch_filtered
+                and not entry[0].is_in_exclude_zone
+                and not entry[0].is_bomb
+                and not entry[0].is_suspected_dust_or_scratch
+            )
         ]
         status = "NG" if effective_anomaly_tiles else "OK"
         # 檢查是否所有異常都是疑似灰塵

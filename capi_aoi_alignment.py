@@ -17,6 +17,29 @@ def _pixel(point):
     return tuple(int(round(v)) for v in point)
 
 
+def measure_panel_tilt_deg(polygon, image_shape):
+    """Return consistent four-side mean tilt angle (degrees), or None if unusable/sheared."""
+    if polygon is None:
+        return None
+    q = np.asarray(polygon, dtype=np.float32)
+    if q.shape != (4, 2) or not np.isfinite(q).all() or not cv2.isContourConvex(q):
+        return None
+    height, width = image_shape[:2]
+    if np.any(q < 0) or np.any(q > [width - 1, height - 1]):
+        return None
+    top, right, bottom, left = np.roll(q, -1, axis=0) - q
+    # Orient both horizontal sides rightward and both vertical sides downward.
+    sides = np.array([top, (right[1], -right[0]), -bottom, (-left[1], left[0])], dtype=float)
+    if np.any(sides[:, 0] <= 0):
+        return None
+    angles = np.degrees(np.arctan2(sides[:, 1], sides[:, 0]))
+    angle = float(np.mean(angles))
+    # Opposite signs on a badly fitted side must not turn shear or a single outlier into tilt.
+    if angle != 0.0 and np.any(angles * np.sign(angle) <= 0):
+        return None
+    return angle
+
+
 @dataclass
 class TiltedPanel:
     angle_deg: float
@@ -31,25 +54,13 @@ class TiltedPanel:
     def from_polygon(cls, polygon, image_shape, resolution, tile_size, min_angle_deg):
         """Use the fitted TL/TR/BR/BL pixel centres, never extrapolate off the sensor."""
         min_angle_deg = normalize_edge_aoi_min_tilt_deg(min_angle_deg)
-        if polygon is None:
+        if min(resolution) <= 0:
+            return None
+        angle = measure_panel_tilt_deg(polygon, image_shape)
+        if angle is None or abs(angle) + 1e-5 < min_angle_deg:
             return None
         q = np.asarray(polygon, dtype=np.float32)
-        if q.shape != (4, 2) or not np.isfinite(q).all() or not cv2.isContourConvex(q):
-            return None
         height, width = image_shape[:2]
-        if np.any(q < 0) or np.any(q > [width - 1, height - 1]) or min(resolution) <= 0:
-            return None
-        top, right, bottom, left = np.roll(q, -1, axis=0) - q
-        # Orient both horizontal sides rightward and both vertical sides downward.
-        sides = np.array([top, (right[1], -right[0]), -bottom, (-left[1], left[0])], dtype=float)
-        if np.any(sides[:, 0] <= 0):
-            return None
-        angles = np.degrees(np.arctan2(sides[:, 1], sides[:, 0]))
-        angle = float(np.mean(angles))
-        # The threshold is inclusive. Opposite signs on a badly fitted side
-        # must not turn shear or a single outlier into a rotation trigger.
-        if abs(angle) + 1e-5 < min_angle_deg or np.any(angles * np.sign(angle) <= 0):
-            return None
         size = panel_rectified_size(q)
         if min(size) < tile_size:
             return None

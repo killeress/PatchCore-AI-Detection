@@ -1646,23 +1646,44 @@ def test_process_panel_v2_skips_cv_edge_inspector(tmp_path):
 
 
 def test_process_panel_v2_runs_scratch_filter(tmp_path):
+    import cv2
+    from capi_inference import AOIReportDefect, CAPIInferencer
+    from scratch_filter import ScratchFilter
+
     _write_grey_panel_image(tmp_path, "G0F00000")
+    _write_grey_panel_image(tmp_path, "W0F00000")
+    # Clean dark OMIT image so single-defect per-region breakdown runs.
+    cv2.imwrite(str(tmp_path / "PINIGBI_test.png"), np.zeros((1024, 1024), dtype=np.uint8))
     cfg = _make_config(tmp_path)
     cfg.scratch_classifier_enabled = True
-
-    from capi_inference import CAPIInferencer
-
+    cfg.aoi_coord_inspection_enabled = True
+    cfg.aoi_judgment_roi_enabled = True
+    cfg.grid_tiling_enabled = False
+    cfg.model_mapping["W0F00000"] = cfg.model_mapping["G0F00000"]
+    cfg.threshold_mapping["W0F00000"] = cfg.threshold_mapping["G0F00000"]
+    report = {
+        "W0F00000": [AOIReportDefect("PCDK2", 683, 384, "W0F00000")],
+        "G0F00000": [AOIReportDefect("PCDK2", 675, 383, "G0F00000")],
+    }
     fake_model = MagicMock()
     fake_model.predict.return_value = _make_fake_predict_result(0.9)
-    fake_filter = MagicMock()
+    classifier = MagicMock(conformal_threshold=.7)
+    classifier.predict.side_effect = [.95, .12]
 
     with patch.object(CAPIInferencer, "_get_model_for", return_value=fake_model), \
-         patch.object(CAPIInferencer, "_get_scratch_filter", return_value=fake_filter):
+         patch.object(CAPIInferencer, "_get_scratch_filter", return_value=ScratchFilter(classifier)):
         inferencer = CAPIInferencer(cfg)
         inferencer.edge_inspector.config.enabled = False
-        inferencer.process_panel(tmp_path)
+        results, *_ = inferencer.process_panel(
+            tmp_path, aoi_report_override=report, client_product_resolution=(1366, 768),
+        )
 
-    assert fake_filter.apply_to_image_result.called
+    assert classifier.predict.call_count == 2
+    assert [r.scratch_filter_count for r in results] == [1, 1]
+    match = results[1].tiles[0].decision_context["scratch_same_position"]
+    assert match["source_image"] == results[0].image_path.name
+    assert match["local_score"] == pytest.approx(.12)
+    assert match["peak_distance_product_px"] <= 10
 
 
 def test_predict_tile_applies_mask(tmp_path):

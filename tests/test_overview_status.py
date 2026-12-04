@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from capi_edge_cv import EdgeDefect
-from capi_inference import CAPIInferencer, ImageResult
+from capi_inference import CAPIInferencer, ImageResult, TileInfo
 
 
 def _make_inferencer_for_overview():
@@ -86,3 +86,34 @@ def test_overview_status_stays_ok_for_cv_ok_edge_record(tmp_path, monkeypatch):
 
     status_text = [text for text, org in captured if org == (30, 110)]
     assert status_text == ["OK"]
+
+
+def test_overview_marks_inherited_scratch_as_ok(tmp_path, monkeypatch):
+    captured = _capture_put_text(monkeypatch)
+    path = tmp_path / "G0F00000_083816.tif"
+    image = np.full((300, 300), 128, dtype=np.uint8)
+    cv2.imwrite(str(path), image)
+    tile = TileInfo(tile_id=3, x=50, y=50, width=200, height=200, image=image[50:250, 50:250],
+                    scratch_filtered=True, decision_context={"scratch_same_position": {"source_image": "W0F00000"}})
+    result = _make_result(path, [])
+    result.tiles.append(tile)
+    result.anomaly_tiles.append((tile, .8, None))
+    _make_inferencer_for_overview().visualize_inference_result(path, result)
+    assert ("OK", (30, 110)) in captured
+    assert any("SCR OK (Same AOI)" in text for text, _ in captured)
+
+
+def test_overview_keeps_dust_status_when_tile_also_scratch_filtered(tmp_path, monkeypatch):
+    captured = _capture_put_text(monkeypatch)
+    path = tmp_path / "G0F00000_083816.tif"
+    image = np.full((300, 300), 128, dtype=np.uint8)
+    cv2.imwrite(str(path), image)
+    tile = TileInfo(
+        tile_id=1, x=50, y=50, width=200, height=200, image=image[50:250, 50:250],
+        is_suspected_dust_or_scratch=True, scratch_filtered=True,
+    )
+    result = _make_result(path, [])
+    result.tiles.append(tile)
+    result.anomaly_tiles.append((tile, .8, None))
+    _make_inferencer_for_overview().visualize_inference_result(path, result)
+    assert ("NG (Dust?)", (30, 110)) in captured

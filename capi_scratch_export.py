@@ -26,6 +26,7 @@ from typing import Dict, Optional
 import cv2
 import numpy as np
 from capi_image_orientation import read_detection_image
+from capi_tile_diagnostics import scratch_position_match
 
 from capi_dataset_export import (
     CROP_SIZE,
@@ -49,6 +50,8 @@ MANIFEST_FIELDS = [
     "tile_seq", "x", "y", "width", "height",
     "crop_path",
     "scratch_score", "ai_score",
+    "rescue_mode", "source_image", "source_tile_id",
+    "source_scratch_score", "source_distance_product_px",
     "reviewed_at", "review_note",
     "inference_timestamp", "ai_judgment", "status",
 ]
@@ -100,6 +103,7 @@ def export_misrescue_samples(
     stats = {
         "exported": 0, "skipped_dup": 0,
         "missing_source": 0, "out_of_bounds": 0,
+        "inherited_exported": 0,
     }
 
     pending = []
@@ -170,6 +174,8 @@ def export_misrescue_samples(
         row["status"] = "ok"
         rows[sid] = row
         stats["exported"] += 1
+        if row["rescue_mode"] == "same_position":
+            stats["inherited_exported"] += 1
 
     if rows:
         write_manifest(job_dir / "manifest.csv", rows, fieldnames=MANIFEST_FIELDS)
@@ -188,6 +194,10 @@ def _mark_fail(row: dict, rows: dict, sid: str, stats: dict, status: str) -> Non
 
 
 def _row_stub(sample_id: str, cand: dict) -> Dict[str, str]:
+    match = cand.get("scratch_same_position")
+    if not isinstance(match, dict) or not match.get("source_image"):
+        match = scratch_position_match(cand.get("decision_context"))
+    is_inherited = bool(match)
     return {
         "sample_id": sample_id,
         "collected_at": datetime.now().isoformat(timespec="seconds"),
@@ -206,6 +216,20 @@ def _row_stub(sample_id: str, cand: dict) -> Dict[str, str]:
         "crop_path": "",
         "scratch_score": f"{float(cand.get('scratch_score') or 0.0):.6f}",
         "ai_score": f"{float(cand.get('score') or 0.0):.4f}",
+        "rescue_mode": "same_position" if is_inherited else "direct",
+        "source_image": str(match.get("source_image") or "") if is_inherited else "",
+        "source_tile_id": (
+            str(match["source_tile_id"])
+            if is_inherited and match.get("source_tile_id") is not None else ""
+        ),
+        "source_scratch_score": (
+            f"{float(match['source_score']):.6f}"
+            if is_inherited and match.get("source_score") is not None else ""
+        ),
+        "source_distance_product_px": (
+            f"{float(match['distance_product_px']):.3f}"
+            if is_inherited and match.get("distance_product_px") is not None else ""
+        ),
         "reviewed_at": cand.get("reviewed_at") or "",
         "review_note": cand.get("review_note") or "",
         "inference_timestamp": cand.get("created_at") or "",

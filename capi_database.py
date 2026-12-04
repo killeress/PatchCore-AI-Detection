@@ -24,7 +24,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Any, Tuple
 from urllib.parse import urlparse
-from capi_tile_diagnostics import decorate_edge_ng_evidence
+from capi_tile_diagnostics import decorate_edge_ng_evidence, scratch_position_match
 from capi_version import get_version_info
 
 # Snapshot at process startup so in-place updates cannot relabel running code.
@@ -3664,15 +3664,30 @@ class CAPIDatabase:
         finally:
             conn.close()
 
+    _SCRATCH_INHERITED_SQL = (
+        "(COALESCE(t.decision_context, '') LIKE '%\"scratch_same_position\"%' "
+        "AND COALESCE(t.decision_context, '') LIKE '%\"source_image\"%')"
+    )
+
     _SCRATCH_REVIEW_ORDER = {
         "latest": "ir.created_at DESC, t.id DESC",
-        "score_asc": "t.scratch_score ASC, ir.created_at DESC",
+        "score_asc": (
+            f"CASE WHEN {_SCRATCH_INHERITED_SQL} THEN 1 ELSE 0 END ASC, "
+            "CASE WHEN t.scratch_score > 0 THEN 0 ELSE 1 END ASC, "
+            "t.scratch_score ASC, ir.created_at DESC"
+        ),
     }
 
     _SCRATCH_REVIEW_FILTER = {
         "pending": "srr.id IS NULL",
         "marked": "srr.is_misrescue = 1",
         "all": None,
+    }
+
+    _SCRATCH_REVIEW_SOURCE = {
+        "all": None,
+        "direct": f"NOT {_SCRATCH_INHERITED_SQL}",
+        "inherited": _SCRATCH_INHERITED_SQL,
     }
 
     def list_scratch_rescued_tiles(
@@ -3683,10 +3698,12 @@ class CAPIDatabase:
         limit: int = 24,
         offset: int = 0,
         filter_state: str = "pending",
+        source_mode: str = "all",
     ) -> list:
         """列出被 scratch filter 救回的 tile（scratch_filtered=1），含誤救標記狀態。
 
         filter_state: pending（未審查）/ marked（已標記誤救）/ all。
+        source_mode: all（全部）/ direct（直接救回）/ inherited（跨畫面沿用）。
 
         回傳 list of dict：
           tile_id, record_id, glass_id, machine_no, created_at, ai_judgment,
@@ -3708,6 +3725,9 @@ class CAPIDatabase:
         filter_clause = self._SCRATCH_REVIEW_FILTER.get(filter_state, self._SCRATCH_REVIEW_FILTER["pending"])
         if filter_clause:
             where.append(filter_clause)
+        source_clause = self._SCRATCH_REVIEW_SOURCE.get(source_mode)
+        if source_clause:
+            where.append(source_clause)
         where_sql = " AND ".join(where)
 
         conn = self._get_conn()
@@ -3721,6 +3741,7 @@ class CAPIDatabase:
                     t.y                  AS y,
                     t.score              AS score,
                     t.scratch_score      AS scratch_score,
+                    t.decision_context   AS decision_context,
                     t.heatmap_path       AS tile_heatmap,
                     img.id               AS image_id,
                     img.image_name       AS image_name,
@@ -3753,6 +3774,7 @@ class CAPIDatabase:
                     "y": r["y"],
                     "score": float(r["score"] or 0.0),
                     "scratch_score": float(r["scratch_score"] or 0.0),
+                    "scratch_same_position": scratch_position_match(r["decision_context"]),
                     "heatmap_path": heatmap,
                     "image_id": r["image_id"],
                     "image_name": r["image_name"],
@@ -3801,17 +3823,18 @@ class CAPIDatabase:
                     t.y              AS y,
                     t.width          AS width,
                     t.height         AS height,
-                    t.score          AS score,
-                    t.scratch_score  AS scratch_score,
-                    img.id           AS image_result_id,
-                    img.image_path   AS image_path,
-                    img.image_name   AS image_name,
-                    ir.id            AS record_id,
-                    ir.glass_id      AS glass_id,
-                    ir.created_at    AS created_at,
-                    ir.ai_judgment   AS ai_judgment,
-                    srr.updated_at   AS reviewed_at,
-                    srr.note         AS review_note
+                    t.score            AS score,
+                    t.scratch_score    AS scratch_score,
+                    t.decision_context AS decision_context,
+                    img.id             AS image_result_id,
+                    img.image_path     AS image_path,
+                    img.image_name     AS image_name,
+                    ir.id              AS record_id,
+                    ir.glass_id        AS glass_id,
+                    ir.created_at      AS created_at,
+                    ir.ai_judgment     AS ai_judgment,
+                    srr.updated_at     AS reviewed_at,
+                    srr.note           AS review_note
                 FROM tile_results t
                 JOIN image_results img ON img.id = t.image_result_id
                 JOIN inference_records ir ON ir.id = img.record_id
@@ -3821,11 +3844,21 @@ class CAPIDatabase:
                 """,
                 params
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["scratch_same_position"] = scratch_position_match(item.get("decision_context"))
+                out.append(item)
+            return out
         finally:
             conn.close()
 
-    def count_scratch_rescued_tiles(self, start_date: str = None, end_date: str = None) -> dict:
+    def count_scratch_rescued_tiles(
+        self,
+        start_date: str = None,
+        end_date: str = None,
+        source_mode: str = "all",
+    ) -> dict:
         """回傳 {total, marked}：被救回 tile 總數、已標記誤救 tile 數。"""
         where = ["t.scratch_filtered = 1"]
         params = []
@@ -3835,6 +3868,9 @@ class CAPIDatabase:
         if end_date:
             where.append("DATE(ir.created_at) <= DATE(?)")
             params.append(end_date)
+        source_clause = self._SCRATCH_REVIEW_SOURCE.get(source_mode)
+        if source_clause:
+            where.append(source_clause)
         where_sql = " AND ".join(where)
         conn = self._get_conn()
         try:
@@ -7707,9 +7743,13 @@ class CAPIDatabase:
             ("bomb_area_force_detection_enabled", config.bomb_area_force_detection_enabled, "bool", "炸彈區域強制偵測：AOI Report 未給 Client 炸彈座標時補切 tile 偵測"),
             ("aoi_judgment_roi_enabled", config.aoi_judgment_roi_enabled, "bool", "AOI 限定範圍判定：只使用 AOI 產品座標判定範圍內的熱區；範圍外不參與判定。預設關閉。"),
             ("aoi_judgment_radius_px", config.aoi_judgment_radius_px, "int", "AOI 判定半徑：產品座標 X、Y 各 ±此數值（px），預設 25；與炸彈匹配容忍度分開設定。"),
-            ("edge_aoi_min_tilt_deg", config.edge_aoi_min_tilt_deg, "float", "CAPI v2 邊緣 AOI 歪斜校正門檻（度）。玻璃向任一方向傾斜達此值時，沿玻璃邊線切圖。"),
+            ("edge_aoi_min_tilt_deg", config.edge_aoi_min_tilt_deg, "float", "CAPI v2 邊緣 AOI 歪斜診斷門檻（度）。僅記錄玻璃傾斜日誌，切圖維持原圖整數移框不改像素。"),
             ("aoi_report_path_replace_from", "yuantu", "string", "報告路徑替換來源字串"),
             ("aoi_report_path_replace_to", "Report", "string", "報告路徑替換目標字串"),
+            ("scratch_match_radius_product_px", config.scratch_match_radius_product_px, "int",
+             "同片跨畫面刮痕配對半徑（0–10 產品像素，預設 10；0 停用）。需啟用 AOI 限定範圍與 OMIT 單一熱區確認，且同缺陷碼、無異碼鄰近干擾、AOI 距離 ≤ 半徑且實際熱區峰值距離 ≤ ceil(1.5×半徑) 才沿用。"),
+            ("scratch_match_donor_min_score", config.scratch_match_donor_min_score, "float",
+             "跨畫面刮痕沿用的來源畫面最低分數（0–0.9999，預設 0 沿用有效門檻；實際門檻取 max(有效門檻, 此值)）。調高可限制僅高信心刮痕帶動其他畫面沿用 OK。"),
         ]
 
         # 新架構：threshold_mapping / model_mapping 不灌進 DB，避免「首次啟動灌
@@ -7745,6 +7785,8 @@ class CAPIDatabase:
             "cv_edge_light_leak_enabled",
             "cv_edge_light_leak_min_length",
             "cv_edge_light_leak_max_dust_overlap",
+            "scratch_match_radius_product_px",
+            "scratch_match_donor_min_score",
         }
 
         count = 0

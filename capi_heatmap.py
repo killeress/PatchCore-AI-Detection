@@ -28,6 +28,68 @@ def heatmap_to_uint8(anomaly_map: np.ndarray) -> np.ndarray:
     return (np.clip(values, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
+def normalize_heatmap_for_display(
+    anomaly_map: np.ndarray,
+    valid_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Normalize an anomaly map to uint8 [0, 255] for colormap display.
+
+    Ignores zeroed/masked-out pixels when computing the min-max stretch so a
+    small outside-panel or exclusion mask does not push flat normal background
+    scores into orange/red. Display-only; never changes anomaly scores.
+    """
+    values = np.asarray(anomaly_map, dtype=np.float32)
+    if values.size == 0:
+        return np.zeros(values.shape, dtype=np.uint8)
+    finite = np.isfinite(values)
+    mask_full = None
+    mask_any = None
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask)
+        if vm.ndim == 3:
+            vm = cv2.cvtColor(vm, cv2.COLOR_BGR2GRAY)
+        vm_bin = (vm > 0).astype(np.float32)
+        if vm_bin.shape[:2] != values.shape[:2]:
+            resized = cv2.resize(
+                vm_bin, (values.shape[1], values.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            mask_full = resized >= (1.0 - 1e-3)
+            mask_any = resized > 0.0
+        else:
+            mask_full = vm_bin > 0.0
+            mask_any = mask_full
+
+    if mask_full is not None:
+        active = finite & mask_full & (values > 0.0)
+        if not np.any(active):
+            active = finite & mask_any & (values > 0.0)
+    else:
+        active = finite & (values > 0.0)
+
+    if not np.any(active):
+        if mask_any is not None:
+            active = finite & mask_any
+        else:
+            active = finite
+        if not np.any(active):
+            return np.zeros(values.shape, dtype=np.uint8)
+
+    vmin = float(np.min(values[active]))
+    vmax = float(np.max(values[active]))
+    norm = np.zeros(values.shape, dtype=np.uint8)
+    if vmax > vmin:
+        paint = finite & (mask_any if mask_any is not None else True) & (values > 0.0)
+        if not np.any(paint):
+            paint = active
+        scaled = (values[paint] - vmin) / (vmax - vmin) * 255.0
+        norm[paint] = np.clip(np.rint(scaled), 0, 255).astype(np.uint8)
+    elif vmax > 0.0 and not bool(np.all(active)):
+        # Constant positive hotspot on a zeroed background stays visible.
+        norm[active] = 255
+    return norm
+
+
 def _blend_color_on_mask(image: np.ndarray, mask: np.ndarray, color, alpha: float = 0.5):
     """在 mask > 0 的像素上疊加半透明顏色 (in-place 修改 image)"""
     pixels = mask > 0
@@ -84,6 +146,7 @@ def build_dust_iou_debug_image(
     iou_threshold: float = 0.01,
     roi_core_display: bool = False,
     roi_mask: Optional[np.ndarray] = None,
+    valid_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     產生灰塵 IOU 交叉驗證的 Debug 可視化圖
@@ -123,7 +186,7 @@ def build_dust_iou_debug_image(
 
     # --- 左上: Heatmap Overlay ---
     if anomaly_map is not None:
-        norm = cv2.normalize(anomaly_map, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        norm = normalize_heatmap_for_display(anomaly_map, valid_mask=valid_mask)
         norm = cv2.resize(norm, (sz, sz))
         heatmap_color = cv2.applyColorMap(norm, cv2.COLORMAP_JET)
         panel_tl = cv2.addWeighted(base, 0.5, heatmap_color, 0.5, 0)
@@ -266,6 +329,7 @@ def build_two_stage_debug_image(
     display_anomaly_map: Optional[np.ndarray] = None,
     heatmap_binary: Optional[np.ndarray] = None,
     evaluation_mask: Optional[np.ndarray] = None,
+    valid_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     產生兩階段灰塵判定的 Debug 可視化圖
@@ -313,7 +377,7 @@ def build_two_stage_debug_image(
 
     # --- 左上: Heatmap + Hot Zone ---
     display_values = anomaly_f if display_anomaly_map is None else display_anomaly_map
-    norm = cv2.normalize(display_values, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    norm = normalize_heatmap_for_display(display_values, valid_mask=valid_mask)
     norm_rsz = cv2.resize(norm, (sz, sz))
     hm_color = cv2.applyColorMap(norm_rsz, cv2.COLORMAP_JET)
     panel_tl = cv2.addWeighted(base_sm, 0.5, hm_color, 0.5, 0)
@@ -434,6 +498,7 @@ def build_aoi_roi_debug_panel(
     iou: float = 0.0,
     metric_name: str = "COV",
     iou_threshold: float = 0.01,
+    valid_mask: Optional[np.ndarray] = None,
 ) -> Optional[np.ndarray]:
     """AOI Top% 核心沿用一般灰塵診斷圖，保留完整 tile 的底圖與比例。"""
     if (heatmap_binary is None or dust_mask is None or roi_mask is None
@@ -460,6 +525,7 @@ def build_aoi_roi_debug_panel(
         region_details=region_details, region_labels=labels,
         original_image=original_image, metric_name=metric_name,
         iou_threshold=iou_threshold, roi_core_display=True, roi_mask=roi_mask,
+        valid_mask=valid_mask,
     )
     return cv2.resize(debug, (tile_size, tile_size), interpolation=cv2.INTER_NEAREST)
 
@@ -1134,6 +1200,7 @@ class HeatmapManager:
         tile_image: np.ndarray,
         anomaly_map: np.ndarray,
         alpha: float = 0.5,
+        valid_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """
         將 anomaly_map 以熱力圖方式疊加到原始 tile 上
@@ -1142,6 +1209,7 @@ class HeatmapManager:
             tile_image: 原始 tile 圖片 (BGR 或灰階)
             anomaly_map: 異常熱圖 (2D float)
             alpha: 熱力圖透明度
+            valid_mask: 有效區域遮罩（可選，0 區域不納入 min-max 色階）
 
         Returns:
             疊加後的 BGR 圖片
@@ -1154,12 +1222,8 @@ class HeatmapManager:
         else:
             base = tile_image.copy()
 
-        # 將 anomaly_map 正規化到 0-255（僅用於顯示）
-        if anomaly_map.max() > anomaly_map.min():
-            norm_map = ((anomaly_map - anomaly_map.min()) /
-                        (anomaly_map.max() - anomaly_map.min()) * 255).astype(np.uint8)
-        else:
-            norm_map = np.zeros_like(anomaly_map, dtype=np.uint8)
+        # 將 anomaly_map 正規化到 0-255（僅用於顯示，排除遮罩歸零像素）
+        norm_map = normalize_heatmap_for_display(anomaly_map, valid_mask=valid_mask)
 
         # 調整大小匹配 tile
         if norm_map.shape != base.shape[:2]:
@@ -1239,6 +1303,9 @@ class HeatmapManager:
             alignment = (tile_info.decision_context or {}).get("edge_aoi_alignment")
             if alignment:
                 headline += f" | EDGE ALIGNED {alignment['tilt_deg']:+.2f} deg"
+            crop_cov = (tile_info.decision_context or {}).get("aoi_crop_coverage") or {}
+            if getattr(tile_info, 'insufficient_coverage', False) or crop_cov.get("insufficient_coverage"):
+                headline += " | COVERAGE INSUFFICIENT"
             cv2.putText(banner, headline, (14, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 0), 2)
             detail = (f"ROI score: {score:.4f} | THR: {score_threshold:.4f} | "
                       f"Full tile score: {roi['full_tile_score']:.4f} (reference only) | "
@@ -1385,11 +1452,12 @@ class HeatmapManager:
             return str(filepath)
 
         # --- Panel 2: Heatmap Overlay ---
+        tile_valid_mask = getattr(tile_info, 'mask', None) if tile_info is not None else None
         if anomaly_map is not None:
             display_map = getattr(tile_info, 'aoi_roi_full_map', None)
             if display_map is None:
                 display_map = anomaly_map
-            norm_map = cv2.normalize(display_map, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+            norm_map = normalize_heatmap_for_display(display_map, valid_mask=tile_valid_mask)
             heatmap_color = cv2.applyColorMap(norm_map, cv2.COLORMAP_JET)
             heatmap_color = cv2.resize(heatmap_color, (tile_size, tile_size))
             heatmap_panel = cv2.addWeighted(preprocessed, 0.5, heatmap_color, 0.5, 0)
@@ -1555,6 +1623,7 @@ class HeatmapManager:
                         tile_image, anomaly_map, display_dust, ts_features or [], is_dust,
                         top_percent=roi_top_percent, display_anomaly_map=display_map,
                         heatmap_binary=roi_core, evaluation_mask=roi_mask,
+                        **({"valid_mask": tile_valid_mask} if tile_valid_mask is not None else {}),
                     )
                 else:
                     roi_debug = build_aoi_roi_debug_panel(
@@ -1563,6 +1632,7 @@ class HeatmapManager:
                         is_dust=is_dust, region_details=getattr(tile_info, 'dust_region_details', None),
                         decision_binary=decision_binary, iou=dust_iou,
                         metric_name=metric_name, iou_threshold=iou_threshold,
+                        **({"valid_mask": tile_valid_mask} if tile_valid_mask is not None else {}),
                     )
                 if roi_debug is not None:
                     iou_debug_panel = roi_debug
@@ -1660,8 +1730,12 @@ class HeatmapManager:
 
         is_below_threshold = score < score_threshold
         is_aoi_track_only = bool(getattr(tile_info, 'is_aoi_coord_below_threshold', False)) if tile_info else False
+        crop_cov = ((getattr(tile_info, 'decision_context', None) or {}).get('aoi_crop_coverage') or {}) if tile_info else {}
+        is_insufficient_coverage = bool(
+            getattr(tile_info, 'insufficient_coverage', False) or crop_cov.get('insufficient_coverage')
+        ) if tile_info else False
         edge_evidence = edge_ng_evidence({
-            "is_anomaly": not is_below_threshold and not is_aoi_track_only,
+            "is_anomaly": (not is_below_threshold and not is_aoi_track_only) or is_insufficient_coverage,
             "is_dust": is_dust,
             "is_bomb": is_bomb,
             "scratch_filtered": getattr(tile_info, 'scratch_filtered', False),
@@ -1697,6 +1771,9 @@ class HeatmapManager:
             else:
                 verdict = "DUST (Filtered as OK)"
             verdict_color = (0, 200, 255)
+        elif is_insufficient_coverage:
+            verdict = "NG (Insufficient Coverage - Review)"
+            verdict_color = (0, 0, 255)
         elif is_below_threshold:
             verdict = f"AI OK | Score < THR ({score_threshold:.4f})"
             verdict_color = (0, 255, 255)
@@ -1711,7 +1788,11 @@ class HeatmapManager:
         scratch_filtered_val = bool(getattr(tile_info, 'scratch_filtered', False)) if tile_info else False
 
         if scratch_filtered_val and not is_bomb and not is_dust:
-            verdict = f"[SCR] Scratch Filter OK (score={scratch_score_val:.3f})"
+            match = (getattr(tile_info, 'decision_context', None) or {}).get('scratch_same_position')
+            if match:
+                verdict = f"[SCR] Same AOI OK ({match['source_image']}, {match['distance_product_px']:.2f} product px)"
+            else:
+                verdict = f"[SCR] Scratch Filter OK (score={scratch_score_val:.3f})"
             verdict_color = (180, 220, 100)  # 青綠色
 
         header_text = f"Score: {score:.4f} | {verdict}"

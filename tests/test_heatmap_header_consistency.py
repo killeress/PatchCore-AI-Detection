@@ -23,6 +23,20 @@ def _capture_put_text(monkeypatch):
     return captured
 
 
+def test_inherited_scratch_header_identifies_the_other_screen(tmp_path, monkeypatch):
+    from capi_inference import TileInfo
+
+    captured = _capture_put_text(monkeypatch)
+    img = np.full((512, 512), 128, dtype=np.uint8)
+    tile = TileInfo(tile_id=3, x=0, y=0, width=512, height=512, image=img, scratch_filtered=True,
+                    decision_context={"scratch_same_position": {
+                        "source_image": "W0F00000_083811.tif", "distance_product_px": 8.062}})
+    HeatmapManager(base_dir=str(tmp_path)).save_tile_heatmap(
+        tmp_path, "G0F00000", 3, img, np.ones(img.shape, dtype=np.float32), .8, tile_info=tile,
+    )
+    assert any("[SCR] Same AOI OK (W0F00000_083811.tif, 8.06 product px)" in line for line in captured)
+
+
 def test_tile_header_prefers_two_stage_reason_over_region_text(tmp_path, monkeypatch):
     captured = _capture_put_text(monkeypatch)
 

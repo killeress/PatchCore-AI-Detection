@@ -829,6 +829,8 @@
                                 <td style="font-size: 13px;">
                                     {% if t.get('within_spec_converted') %}
                                     {{ within_spec_badge() }}
+                                    {% elif t.get('scratch_same_position') %}
+                                    <span style="color: #0D9488;">跨畫面刮痕 OK · {{ t.scratch_same_position.source_image }}</span>
                                     {% elif t.get('decision_evidence') %}
                                     <span style="color: {{ '#0D9488' if t.decision_evidence.status == 'OK' else '#DC2626' }};">最終 {{ t.decision_evidence.status }}</span>
                                     {% elif is_scratch %}

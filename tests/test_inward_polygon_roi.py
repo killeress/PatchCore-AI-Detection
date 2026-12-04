@@ -195,8 +195,10 @@ def test_v2_logged_aoi_crop_preserves_defect_pixels_and_original_coordinates():
     )
     assert count == 1
     tile = result.tiles[0]
-    assert (tile.x, tile.y) == (5456, 3015)
-    assert (tile.aoi_tile_shift_dx, tile.aoi_tile_shift_dy) == (-82, -214)
+    assert (tile.x, tile.y) == (5456, 3014)
+    assert (tile.aoi_tile_shift_dx, tile.aoi_tile_shift_dy) == (-82, -215)
+    assert tile.mask is None
+    assert tile.alignment is None
     assert (tile.aoi_product_x, tile.aoi_product_y, tile.aoi_defect_code) == (1850, 1184, "CM00")
     assert (tile.aoi_image_x, tile.aoi_image_y) == (5794, 3485)
     assert tile.zone == "edge"
@@ -698,8 +700,9 @@ def test_v2_aoi_zone_uses_defect_center_for_logged_w0f_case():
     assert [tile.zone for tile in result.tiles] == ["inner", "inner"]
 
 
-@pytest.mark.parametrize("tilt_threshold,expected_origin", [(.3, (1724, 1389)), (.2, (1733, 1391))])
-def test_v2_aoi_near_polygon_fit_boundary_routes_to_edge(tilt_threshold, expected_origin):
+@pytest.mark.parametrize("tilt_threshold", [0.3, 0.2])
+def test_v2_aoi_near_polygon_fit_boundary_routes_to_edge(tilt_threshold):
+    expected_origin = (1724, 1389)
     cfg = CAPIConfig()
     cfg.edge_aoi_min_tilt_deg = tilt_threshold
     cfg.is_new_architecture = True
@@ -752,6 +755,8 @@ def test_v2_aoi_near_polygon_fit_boundary_routes_to_edge(tilt_threshold, expecte
     tile = result.tiles[0]
     assert (tile.x, tile.y) == expected_origin
     assert tile.zone == "edge"
+    assert tile.alignment is None
+    assert tile.mask is None
 
 
 def test_v2_aoi_coord_tile_keeps_anchor_inside_when_inward_conflicts():

@@ -447,6 +447,13 @@
             <button id="sr-filter-all" onclick="srSetFilter('all')">全部</button>
         </div>
 
+        <label style="margin-left:18px;">來源：</label>
+        <div class="sr-order-toggle">
+            <button id="sr-source-all" class="active" onclick="srSetSource('all')">全部</button>
+            <button id="sr-source-direct" onclick="srSetSource('direct')">直接救回</button>
+            <button id="sr-source-inherited" onclick="srSetSource('inherited')">跨畫面沿用</button>
+        </div>
+
         <label style="margin-left:18px;">排序：</label>
         <div class="sr-order-toggle">
             <button id="sr-order-latest" class="active" onclick="srSetOrder('latest')">最新在前</button>
@@ -501,6 +508,7 @@
     // 由外部呼叫 window.srInit() 觸發初始化（避免 tab 未啟動時就 fetch）
     var srCurrentOrder = 'latest';
     var srCurrentFilter = 'pending';
+    var srCurrentSource = 'all';
     var srCurrentPage = 1;
     var srPageSize = 24;
     var srTotalCount = 0;
@@ -511,6 +519,15 @@
         srCurrentOrder = o;
         document.getElementById('sr-order-latest').classList.toggle('active', o === 'latest');
         document.getElementById('sr-order-score').classList.toggle('active', o === 'score_asc');
+        srCurrentPage = 1;
+        srFetchAndRender();
+    }
+
+    function srSetSource(s) {
+        srCurrentSource = s;
+        ['all', 'direct', 'inherited'].forEach(k => {
+            document.getElementById('sr-source-' + k).classList.toggle('active', k === s);
+        });
         srCurrentPage = 1;
         srFetchAndRender();
     }
@@ -565,6 +582,7 @@
         const params = new URLSearchParams({
             order: srCurrentOrder,
             filter: srCurrentFilter,
+            source: srCurrentSource,
             limit: srPageSize,
             offset: offset,
         });
@@ -588,8 +606,9 @@
             const pct = srTotalAll > 0 ? ((data.marked / srTotalAll) * 100).toFixed(1) : 0;
             document.getElementById('sr-marked-pct').textContent = `${pct}% of 總數`;
             const filterLabel = { pending: '未審查', marked: '已標記誤救', all: '全部' }[srCurrentFilter];
+            const sourceLabel = { all: '全部來源', direct: '直接救回', inherited: '跨畫面沿用' }[srCurrentSource];
             const orderLabel = srCurrentOrder === 'latest' ? '最新在前' : '分數低優先';
-            document.getElementById('sr-order-info').textContent = `${filterLabel} · ${orderLabel}`;
+            document.getElementById('sr-order-info').textContent = `${filterLabel} · ${sourceLabel} · ${orderLabel}`;
 
             const from = srTotalCount === 0 ? 0 : offset + 1;
             const to = Math.min(offset + (data.items || []).length, srTotalCount);
@@ -629,12 +648,17 @@
             ? `<img src="${it.heatmap_url}" alt="tile heatmap" loading="lazy">`
             : `<div class="img-missing">無熱力圖</div>`;
 
-        const scoreCls = srScoreClass(it.scratch_score);
+        const match = it.scratch_same_position;
+        const score = match ? match.local_score : it.scratch_score;
+        const scoreCls = score == null ? '' : srScoreClass(score);
+        const scoreLabel = match
+            ? (score == null ? '跨畫面沿用 · 本圖未評分' : '跨畫面沿用 · 本圖 ' + score.toFixed(3))
+            : 'DINOv2: ' + score.toFixed(3);
 
         card.innerHTML = `
             <div class="img-wrap" onclick="${it.heatmap_url ? `openLightbox('${it.heatmap_url}')` : ''}">
                 ${imgHtml}
-                <div class="score-overlay ${scoreCls}">DINOv2: ${it.scratch_score.toFixed(3)}</div>
+                <div class="score-overlay ${scoreCls}">${scoreLabel}</div>
             </div>
             <div class="info">
                 <div class="pnl-row">
@@ -652,6 +676,18 @@
                 <a class="btn-record" href="/record/${it.record_id}" target="_blank" title="開啟完整推論紀錄">🔗</a>
             </div>
         `;
+        if (match) {
+            const peakNote = match.peak_distance_product_px != null
+                ? `，峰值距離 ${match.peak_distance_product_px} 產品像素`
+                : '';
+            card.querySelector('.score-overlay').title =
+                `來源 ${match.source_image} (#${match.source_tile_id})，AOI 距離 ${match.distance_product_px} 產品像素${peakNote}`;
+            const srcLine = document.createElement('div');
+            srcLine.className = 'time';
+            srcLine.style.color = '#0D9488';
+            srcLine.textContent = `來源：${match.source_image} (${Number(match.source_score || 0).toFixed(3)})`;
+            card.querySelector('.info').appendChild(srcLine);
+        }
         return card;
     }
 

@@ -95,6 +95,9 @@ def decorate_edge_ng_evidence(record):
             origin = (tile.get("x"), tile.get("y"))
             old_detail = history.get((image.get("image_name"), *origin)) if counts[origin] == 1 else None
             tile["edge_ng_evidence"] = edge_ng_evidence(tile, old_detail)
+            tile["scratch_same_position"] = (
+                scratch_position_match(tile.get("decision_context")) if tile.get("scratch_filtered") else None
+            )
             tile["decision_evidence"] = decision_evidence(tile)
         image["has_edge_ng"] = any(t["edge_ng_evidence"] for t in image.get("tiles", []))
         for edge in image.get("edge_defects", []):
@@ -113,6 +116,11 @@ def _context(raw):
         except (ValueError, TypeError):
             return {}
     return raw if isinstance(raw, dict) else {}
+
+
+def scratch_position_match(raw_context):
+    match = _context(raw_context).get("scratch_same_position")
+    return match if isinstance(match, dict) and match.get("source_image") else None
 
 
 def tile_decision_context(tile):
@@ -185,9 +193,10 @@ def _metric(label, value, threshold=None, *, op="≥", unit="", digits=2):
 def decision_evidence(item, is_cv=False):
     """Explain final status separately from intermediate detector/filter results."""
     ctx = _context(item.get("decision_context"))
+    match = scratch_position_match(ctx) if item.get("scratch_filtered") else None
     filters = [label for flag, label in (
         ("is_exclude_zone", "排除區"), ("is_bomb", "BOMB 比對"),
-        ("scratch_filtered", "刮痕過濾"), ("is_dust", "灰塵過濾"),
+        ("scratch_filtered", "跨畫面沿用刮痕" if match else "刮痕過濾"), ("is_dust", "灰塵過濾"),
     ) if item.get(flag)]
     ng = not filters and (not item.get("is_cv_ok") if is_cv else bool(item.get("is_anomaly")))
     status = "NG" if ng else "OK"
@@ -284,7 +293,20 @@ def decision_evidence(item, is_cv=False):
         notes.append("此項目已過濾，不計入最終 NG。")
         if item.get("is_bomb") and item.get("bomb_code"):
             notes.append("BOMB 缺陷碼：" + str(item["bomb_code"]))
-    if item.get("scratch_filtered") or (_number(item.get("scratch_score")) or 0) > 0:
+    if match:
+        x, y = match["source_product_xy"]
+        notes.append(f"沿用 {match['source_image']} 的 AOI ({x}, {y})。")
+        metrics.append(_metric("AOI 產品座標距離", match["distance_product_px"], match["radius_product_px"], op="≤", unit=" px"))
+        if match.get("peak_distance_product_px") is not None:
+            peak_limit = match.get("peak_radius_product_px", match["radius_product_px"])
+            metrics.append(_metric("熱區峰值距離", match["peak_distance_product_px"], peak_limit, op="≤", unit=" px"))
+        donor_thr = match.get("donor_threshold", match.get("threshold"))
+        metrics.append(_metric("來源畫面刮痕分數", match["source_score"], donor_thr, op=">", digits=4))
+        if match.get("local_score") is None:
+            notes.append("本畫面未取得獨立刮痕分數。")
+        else:
+            metrics.append(_metric("本畫面原始刮痕分數", match["local_score"], digits=4))
+    elif item.get("scratch_filtered") or (_number(item.get("scratch_score")) or 0) > 0:
         metrics.append(_metric("刮痕複核分數", item.get("scratch_score"), digits=4))
     if not filters and not ng:
         title = "檢查通過"

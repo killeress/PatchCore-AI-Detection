@@ -2253,6 +2253,8 @@
     const SCRATCH_CLASSIFIER_PARAMS = [
         'scratch_classifier_enabled',
         'scratch_safety_multiplier',
+        'scratch_match_radius_product_px',
+        'scratch_match_donor_min_score',
         'scratch_bundle_path',
         'scratch_dinov2_repo_path',
         'scratch_dinov2_weights_path'
@@ -5098,10 +5100,12 @@
         'bomb_area_force_detection_enabled': '炸彈區域強制偵測：AOI 未給 Client 炸彈座標時補切 tile',
         'aoi_judgment_roi_enabled': 'AOI 限定範圍判定：只判定 AOI 產品座標附近區域；框外不參與判定',
         'aoi_judgment_radius_px': 'AOI 判定半徑：產品座標 X、Y 各 ±此值；預設 25 px，與炸彈容忍度獨立',
-        'edge_aoi_min_tilt_deg': 'CAPI v2 邊緣 AOI 歪斜校正門檻（度），預設 0.2°',
+        'edge_aoi_min_tilt_deg': 'CAPI v2 邊緣 AOI 歪斜診斷門檻（度），預設 0.2°（僅記日誌，切圖維持原圖不重採樣）',
         // Scratch classifier
         'scratch_classifier_enabled': '啟用刮痕分類器',
         'scratch_safety_multiplier': '刮痕判定安全倍率',
+        'scratch_match_radius_product_px': '跨畫面刮痕配對半徑（0–10 產品像素，預設 10，0 停用；峰值容忍 1.5 倍）',
+        'scratch_match_donor_min_score': '跨畫面刮痕來源最低分數（0–0.9999，預設 0 沿用有效門檻）',
         'scratch_bundle_path': '刮痕分類器模型檔路徑',
         'scratch_dinov2_repo_path': 'DINOv2 本地 repo 路徑',
         'scratch_dinov2_weights_path': 'DINOv2 權重檔路徑',

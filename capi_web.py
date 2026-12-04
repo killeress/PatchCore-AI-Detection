@@ -826,7 +826,11 @@ def tile_info(t):
         info += f" | 炸彈代碼: {t.get('bomb_code','')}"
     if t.get("scratch_filtered") and not t.get("is_bomb") and not t.get("is_dust"):
         badge = "badge-ok"
-        info += f" | 🧽 DINOv2 救回 (scratch={t.get('scratch_score', 0):.3f})"
+        match = t.get("scratch_same_position")
+        if match:
+            info += f" | 🧽 沿用 {match['source_image']} 同位置刮痕"
+        else:
+            info += f" | 🧽 DINOv2 救回 (scratch={t.get('scratch_score', 0):.3f})"
     return badge, info
 
 def get_img_stem(img):
@@ -3581,6 +3585,29 @@ def _evaluate_within_spec_suggestion_detail(
         )
 
         for tile in target_tiles:
+            raw_ctx = tile.get("decision_context")
+            if isinstance(raw_ctx, str):
+                try:
+                    tile_ctx = json.loads(raw_ctx) if raw_ctx.strip() else {}
+                except (ValueError, TypeError):
+                    tile_ctx = {}
+            elif isinstance(raw_ctx, dict):
+                tile_ctx = raw_ctx
+            else:
+                tile_ctx = {}
+            crop_cov = tile_ctx.get("aoi_crop_coverage") if isinstance(tile_ctx, dict) else None
+            if isinstance(crop_cov, dict) and (
+                crop_cov.get("insufficient_coverage")
+                or crop_cov.get("status") == "insufficient_coverage"
+            ):
+                insuff = {
+                    "image": image.get("image_name") or image_path.name,
+                    "tile_id": tile.get("tile_id"),
+                    "reason": "檢測範圍不足，保留 NG 交複判",
+                }
+                result["missed_dot_tiles"].append(insuff)
+                add_step("切片檢測範圍不足：保留 NG，不轉規格內", **insuff)
+                continue
             try:
                 quad = _saved_tile_quad(tile)
             except (KeyError, ValueError, TypeError, AttributeError) as exc:
@@ -8818,6 +8845,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             filter_state = query.get('filter', ['pending'])[0] or 'pending'
             if filter_state not in self.db._SCRATCH_REVIEW_FILTER:
                 filter_state = 'pending'
+            source_mode = query.get('source', ['all'])[0] or 'all'
+            if source_mode not in self.db._SCRATCH_REVIEW_SOURCE:
+                source_mode = 'all'
             try:
                 limit = int(query.get('limit', ['24'])[0])
             except (ValueError, TypeError):
@@ -8834,13 +8864,16 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 limit=limit,
                 offset=offset,
                 filter_state=filter_state,
+                source_mode=source_mode,
             )
             base = self.heatmap_base_dir
             for it in items:
                 hm = it.pop("heatmap_path", "")
                 it["heatmap_url"] = f"/heatmaps/{hm_relative(hm, base)}" if (hm and base and hm_relative(hm, base)) else ""
 
-            counts = self.db.count_scratch_rescued_tiles(start_date=start_date, end_date=end_date)
+            counts = self.db.count_scratch_rescued_tiles(
+                start_date=start_date, end_date=end_date, source_mode=source_mode,
+            )
             total_all = counts["total"]
             marked = counts["marked"]
             filtered_total = {
@@ -8854,6 +8887,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 "total_all": total_all,
                 "marked": marked,
                 "filter": filter_state,
+                "source": source_mode,
                 "items": items,
                 "limit": limit,
                 "offset": offset,
@@ -11866,9 +11900,21 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 if not is_skip_file and self._station_adapter().profile == "capi":
                     panel = TiltedPanel.from_polygon(polygon, image.shape, (product_w, product_h),
                                                      tile_size, self.inferencer.config.edge_aoi_min_tilt_deg)
+                debug_roi_polygon = None
+                if not is_skip_file and getattr(self.inferencer.config, "aoi_judgment_roi_enabled", False):
+                    radius = max(1, int(getattr(self.inferencer.config, "aoi_judgment_radius_px", 25)))
+                    rx1, ry1 = max(0, product_x - radius), max(0, product_y - radius)
+                    rx2, ry2 = min(product_w, product_x + radius), min(product_h, product_y + radius)
+                    debug_roi_polygon = [
+                        self.inferencer._map_aoi_coords(
+                            cx, cy, raw_bounds, (product_w, product_h), panel_polygon=polygon,
+                        )
+                        for cx, cy in ((rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2))
+                    ]
                 tile_info = sample_aoi_tile(
                     image, tile_source_image, pre_cfg, raw_bounds, polygon, (img_cx, img_cy),
                     (product_x, product_y), panel, source_prefix=img_prefix,
+                    roi_polygon=debug_roi_polygon,
                 )
                 tile_info.score_threshold = debug_threshold
                 img_cx, img_cy = tile_info.aoi_image_x, tile_info.aoi_image_y
@@ -11989,12 +12035,15 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             # 8. 儲存熱力圖
             heatmap_url = ""
             if anomaly_map is not None:
+                tile_valid_mask = getattr(tile_info, "mask", None) if is_v2 else None
                 if self.heatmap_manager:
                     overlay = self.heatmap_manager.generate_heatmap_overlay(
-                        tile_image, anomaly_map, alpha=0.5
+                        tile_image, anomaly_map, alpha=0.5,
+                        valid_mask=tile_valid_mask,
                     )
                 else:
-                    norm_map = cv2.normalize(anomaly_map, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+                    from capi_heatmap import normalize_heatmap_for_display
+                    norm_map = normalize_heatmap_for_display(anomaly_map, valid_mask=tile_valid_mask)
                     heatmap_color = cv2.applyColorMap(norm_map, cv2.COLORMAP_JET)
                     if heatmap_color.shape[:2] != crop_bgr.shape[:2]:
                         heatmap_color = cv2.resize(heatmap_color, (crop_bgr.shape[1], crop_bgr.shape[0]))
@@ -14838,6 +14887,22 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                             f"請改 /models 介面，或直接編輯 model/<bundle>/machine_config.yaml。"
                         )
                     })
+                    return
+
+            if param_name == "scratch_match_radius_product_px":
+                from capi_config import normalize_scratch_match_radius
+                try:
+                    new_value = normalize_scratch_match_radius(new_value)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+
+            if param_name == "scratch_match_donor_min_score":
+                from capi_config import normalize_scratch_match_donor_min_score
+                try:
+                    new_value = normalize_scratch_match_donor_min_score(new_value)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
                     return
 
             if param_name == "edge_aoi_min_tilt_deg":
