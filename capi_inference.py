@@ -90,6 +90,7 @@ from capi_aoi_alignment import (
     tile_camera_grid, tile_image_pixel, tile_local_points, tile_outline,
 )
 from capi_dog import detect_black_mura, filter_components
+from capi_dust_review import refine_two_stage_feature_masks
 from capi_edge_cv import (
     CVEdgeInspector, EdgeInspectionConfig, EdgeDefect, clamp_median_kernel,
     compute_fg_aware_diff, compute_boundary_band_mask, compute_pc_roi_offset,
@@ -5123,6 +5124,7 @@ class CAPIInferencer:
             has_real, peak, features, note = self.check_dust_two_stage(
                 tile.image, anomaly_map, precise, score, score_threshold=tile.score_threshold,
                 candidate_dust_mask=tile.dust_mask,
+                original_image=tile.original_image, panel_mask=tile.mask,
                 **({"evaluation_mask": tile.aoi_roi_mask} if tile.aoi_roi_mask is not None else {}),
             )
             tile.dust_two_stage_features = features
@@ -5584,13 +5586,16 @@ class CAPIInferencer:
         candidate_dust_mask: Optional[np.ndarray] = None,
         evaluation_mask: Optional[np.ndarray] = None,
         heatmap_core_mask: Optional[np.ndarray] = None,
+        *,
+        original_image: Optional[np.ndarray] = None,
+        panel_mask: Optional[np.ndarray] = None,
     ) -> tuple:
         """
         兩階段灰塵判定：
           Stage 1: 用原 heatmap 的 Top 5% 找候選區；若有擴展 dust mask，
                    另做一份灰塵抑制後的 heatmap 重新排名（原 score 不變）
-          Stage 2: 回到原圖找 feature 點，依原 Top 核心、重排核心或
-                   feature 局部等效分數確認，再精準比對無擴展 dust mask
+          Stage 2: 以高斯差值提出候選，在原圖依周圍背景確認亮暗輪廓，再檢查
+                   熱圖支持與無擴展 dust mask。原圖或背景不足時沿用候選輪廓。
           AOI 傳入已選定的 heatmap_core_mask 時，沿用該核心及其候選範圍，避免重複取 TOP %。
 
         Returns:
@@ -5631,6 +5636,25 @@ class CAPIInferencer:
         if evaluation_mask is not None:
             allowed_tile = cv2.resize(np.asarray(evaluation_mask, dtype=np.uint8),
                                      (tile_w, tile_h), interpolation=cv2.INTER_NEAREST) > 0
+
+        # Preprocessing can change local contrast. Verify only on a registered
+        # original tile, without resizing or substituting the preprocessed pixels.
+        raw_gray = None
+        if original_image is not None and original_image.shape[:2] == (tile_h, tile_w):
+            if original_image.ndim == 2:
+                raw_gray = original_image
+            elif original_image.ndim == 3 and original_image.shape[2] == 1:
+                raw_gray = original_image[:, :, 0]
+            elif original_image.ndim == 3 and original_image.shape[2] in (3, 4):
+                raw_gray = cv2.cvtColor(original_image, cv2.COLOR_BGR2GRAY)
+        raw_valid = allowed_tile
+        if panel_mask is not None:
+            if panel_mask.shape != (tile_h, tile_w):
+                raw_gray = None
+            else:
+                raw_valid = panel_mask > 0
+                if allowed_tile is not None:
+                    raw_valid &= allowed_tile
 
         anomaly_f = np.asarray(anomaly_map, dtype=np.float32)
         anomaly_f = np.maximum(anomaly_f, 0.0)
@@ -5758,6 +5782,7 @@ class CAPIInferencer:
         reranked_after_dust_features = 0
         local_score_rescued_features = 0
         feature_border_margin_px = 8
+        raw_counts = dict(rejected=0, trimmed=0, insufficient=0)
 
         for lid in range(1, n_labels):
             rm = labels == lid
@@ -5797,12 +5822,13 @@ class CAPIInferencer:
 
             blur = cv2.GaussianBlur(crop_gray, (bk, bk), 0)
 
-            # detect dark + bright spots
-            for diff, spot_type in [
-                (blur.astype(np.float32) - crop_gray.astype(np.float32), "dark"),
-                (crop_gray.astype(np.float32) - blur.astype(np.float32), "bright"),
-            ]:
-                allowed_crop = allowed_tile[ty1:ty2, tx1:tx2] if allowed_tile is not None else None
+            proposals = {}
+            strong_masks = {}
+            crop_box = np.s_[ty1:ty2, tx1:tx2]
+            allowed_crop = allowed_tile[crop_box] if allowed_tile is not None else None
+            morph_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            difference = crop_gray.astype(np.float32) - blur.astype(np.float32)
+            for diff, spot_type in ((-difference, "dark"), (difference, "bright")):
                 diff_pos = diff[(diff > 0) & allowed_crop] if allowed_crop is not None else diff[diff > 0]
                 if len(diff_pos) < 10:
                     continue
@@ -5810,9 +5836,17 @@ class CAPIInferencer:
                 binary = (diff >= thr).astype(np.uint8) * 255
                 if allowed_crop is not None:
                     binary[~allowed_crop] = 0
-                morph_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-                binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, morph_k)
+                strong_masks[spot_type] = binary
+                proposals[spot_type] = cv2.morphologyEx(binary, cv2.MORPH_OPEN, morph_k)
 
+            if raw_gray is not None and proposals:
+                proposals, counts = refine_two_stage_feature_masks(
+                    raw_gray[crop_box], proposals, raw_valid[crop_box] if raw_valid is not None else None,
+                    zone_mask_tile[crop_box], bk, min_area, strong_masks=strong_masks, dust_mask=crop_dust,
+                )
+                for key, count in counts.items():
+                    raw_counts[key] += count
+            for spot_type, binary in proposals.items():
                 n_feat, feat_labels = cv2.connectedComponents(binary, connectivity=8)
                 for fid in range(1, n_feat):
                     fm = feat_labels == fid
@@ -5822,6 +5856,9 @@ class CAPIInferencer:
 
                     fys, fxs = np.where(fm)
                     fcy, fcx = int(np.mean(fys)), int(np.mean(fxs))
+                    if raw_gray is not None and not fm[fcy, fcx]:
+                        nearest = np.argmin((fys - fcy) ** 2 + (fxs - fcx) ** 2)
+                        fcy, fcx = int(fys[nearest]), int(fxs[nearest])
                     fmin_x = int(np.min(fxs))
                     fmax_x = int(np.max(fxs))
                     fmin_y = int(np.min(fys))
@@ -5990,6 +6027,9 @@ class CAPIInferencer:
             if feature.get("dust_reason") == "association_halo"
         )
         ignored_parts = []
+        for key, count in raw_counts.items():
+            if count:
+                ignored_parts.append(f"raw_footprint_{key}={count}")
         if ignored_border_features:
             ignored_parts.append(f"ignored_border={ignored_border_features}")
         if ignored_outside_hot_core_features:
@@ -9776,6 +9816,25 @@ class CAPIInferencer:
         limited[~allowed] = 0
         return limited
 
+    def _aoi_judgment_geometry(self, tile, raw_bounds, resolution, panel_polygon, radius, shape):
+        """Map the configured product-space square to the evaluation image."""
+        ax, ay = tile.aoi_product_x, tile.aoi_product_y
+        x1, y1 = max(0, ax - radius), max(0, ay - radius)
+        x2, y2 = min(resolution[0], ax + radius), min(resolution[1], ay + radius)
+        corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+        if tile.alignment is not None:
+            local_polygon = tile.alignment.product_to_local(corners)
+        else:
+            polygon = [self._map_aoi_coords(x, y, raw_bounds, resolution, panel_polygon) for x, y in corners]
+            local_polygon = tile_local_points(tile, polygon)
+        h, w = shape
+        contour = np.rint(local_polygon * [w / tile.width, h / tile.height]).astype(np.int32)
+        mask = np.zeros(shape, dtype=np.uint8)
+        cv2.fillConvexPoly(mask, cv2.convexHull(contour), 1)
+        if x1 > x2 or y1 > y2 or not np.any(mask):
+            raise ValueError("AOI judgment ROI does not intersect the tile")
+        return [x1, y1, x2, y2], local_polygon, mask
+
     def _apply_aoi_judgment_roi(self, results, product_resolution):
         """Keep full tiles for inference/display; restrict downstream evidence to AOI ROI.
 
@@ -9802,21 +9861,10 @@ class CAPIInferencer:
                 if amap.ndim != 2 or not amap.size or not np.isfinite(amap).all():
                     raise ValueError("AOI ROI received invalid anomaly map")
                 ax, ay = tile.aoi_product_x, tile.aoi_product_y
-                x1, y1 = max(0, ax - radius), max(0, ay - radius)
-                x2, y2 = min(resolution[0], ax + radius), min(resolution[1], ay + radius)
-                corners = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
-                if tile.alignment is not None:
-                    local_polygon = tile.alignment.product_to_local(corners)
-                else:
-                    polygon = [self._map_aoi_coords(x, y, result.raw_bounds, resolution, result.panel_polygon)
-                               for x, y in corners]
-                    local_polygon = tile_local_points(tile, polygon)
                 h, w = amap.shape
-                contour = np.rint(local_polygon * [w / tile.width, h / tile.height]).astype(np.int32)
-                mask = np.zeros(amap.shape, dtype=np.uint8)
-                cv2.fillConvexPoly(mask, cv2.convexHull(contour), 1)
-                if x1 > x2 or y1 > y2 or not np.any(mask):
-                    raise ValueError("AOI judgment ROI does not intersect the tile")
+                product_bounds, local_polygon, mask = self._aoi_judgment_geometry(
+                    tile, result.raw_bounds, resolution, result.panel_polygon, radius, amap.shape,
+                )
                 tile.aoi_roi_mask = mask
                 tile.aoi_roi_full_map = amap.copy()
                 limited = np.where(mask > 0, amap, 0).astype(np.float32)
@@ -9870,7 +9918,7 @@ class CAPIInferencer:
                     "enabled": True, "radius_product_px": radius,
                     "aoi_product_xy": [ax, ay],
                     "aoi_image_xy": [tile.aoi_image_x, tile.aoi_image_y],
-                    "product_bounds": [x1, y1, x2, y2],
+                    "product_bounds": product_bounds,
                     "tile_polygon": local_polygon.tolist(),
                     "full_tile_score": float(score), "roi_score": roi_score,
                     "display_top_percent": float(self.config.dust_heatmap_top_percent),

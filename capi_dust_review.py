@@ -1,13 +1,116 @@
-"""Select AOI Top% cores and verify low-coverage regions against image features.
-
-Unlike the legacy two-stage check, this review starts from an NG decision.
-An empty or incomplete observation must therefore never suppress a region.
-"""
+"""Raw-image feature contours, AOI Top% cores, and low-coverage dust review."""
 
 import cv2
 import numpy as np
 
 GRID_DUST_TOP_PERCENT = 0.4
+
+
+def _enclose_gaussian_outlines(strong, opened, valid):
+    # A real flat spot may have only a thin closed Gaussian rim above the
+    # percentile cutoff. Opening the rim alone can erase every seed.
+    if valid is not None:
+        strong = np.where(valid, strong, 0).astype(np.uint8)
+    contours, hierarchy = cv2.findContours(strong, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None:
+        return opened
+    holes = [c for c, entry in zip(contours, hierarchy[0]) if entry[3] >= 0]
+    if not holes:
+        return opened
+    filled = strong.copy()
+    cv2.drawContours(filled, holes, -1, 255, cv2.FILLED)
+    if valid is not None:
+        filled[~valid] = 0
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    return cv2.morphologyEx(filled, cv2.MORPH_OPEN, kernel)
+
+
+def refine_two_stage_feature_masks(raw, proposals, valid, zone, blur_size, min_area,
+                                   *, strong_masks=None, dust_mask=None):
+    """Confirm Gaussian proposals with same-polarity pixels in the original crop.
+
+    Use the 1st/99th percentiles as dark/bright seeds and the 10th/90th
+    percentiles for connected support. A sparse or inconsistent background
+    cannot disprove an existing feature.
+    """
+    valid = None if valid is None else np.asarray(valid, dtype=bool)
+    background = np.ones(raw.shape, dtype=bool) if valid is None else valid.copy()
+    if dust_mask is not None:
+        background[dust_mask > 0] = False
+    envelopes = proposals if strong_masks is None else {
+        p: _enclose_gaussian_outlines(strong_masks[p], b, valid) for p, b in proposals.items()
+    }
+    for binary in envelopes.values():
+        background[binary != 0] = False
+
+    # Leave a gap comparable to the Gaussian radius before sampling background.
+    gap = max(3, blur_size // 2)
+    outer = 2 * gap
+    height, width = raw.shape
+    counts = dict(rejected=0, trimmed=0, insufficient=0)
+    refined = {}
+    for polarity, binary in envelopes.items():
+        active = binary if valid is None else np.where(valid, binary, 0).astype(np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(active, connectivity=8)
+        # An enclosed interior is only eligible when the raw image confirms it.
+        result = proposals[polarity].copy()
+        if valid is not None:
+            result[~valid] = 0
+        for label, (x, y, w, h, area) in enumerate(stats[1:], 1):
+            if area < min_area:
+                continue
+            box = np.s_[y:y + h, x:x + w]
+            component = labels[box] == label
+            if not np.any(zone[box] & component):
+                continue
+            x0, x1 = max(0, x - outer), min(width, x + w + outer)
+            y0, y1 = max(0, y - outer), min(height, y + h + outer)
+            band = background[y0:y1, x0:x1].copy()
+            left, right = max(0, x - gap - x0), min(x1 - x0, x + w + gap - x0)
+            top, bottom = max(0, y - gap - y0), min(y1 - y0, y + h + gap - y0)
+            band[top:bottom, left:right] = False
+            # A one-sided band at an AOI or panel edge is not a reliable reference.
+            sides = (np.s_[:top, :], np.s_[bottom:, :], np.s_[:, :left], np.s_[:, right:])
+            if np.count_nonzero(band) < 100 or any(np.count_nonzero(band[s]) < 8 for s in sides):
+                counts["insufficient"] += 1
+                continue
+
+            window = raw[y0:y1, x0:x1]
+            low_seed, low_limit, high_limit, high_seed = np.percentile(
+                window[band], (1, 10, 90, 99),
+            )
+            values = raw[box]
+            if polarity == "bright":
+                seed = component & (values > high_seed)
+                support = component & (values > high_limit)
+            else:
+                seed = component & (values < low_seed)
+                support = component & (values < low_limit)
+            all_supported = np.any(seed) and np.array_equal(support, component)
+            if all_supported and np.all(result[box][component]):
+                continue
+            # Opposite sides of a structural edge or gradient can look like a
+            # very wide normal range. Do not erase faint signals on that basis.
+            quartiles = [np.percentile(window[s][band[s]], (25, 75)) for s in sides]
+            if max(q[0] for q in quartiles) > min(q[1] for q in quartiles):
+                counts["insufficient"] += 1
+                continue
+            if all_supported:
+                result[box][component] = active[box][component]
+                continue
+            keep = np.zeros_like(component)
+            if np.any(seed):
+                n, parts, sizes, _ = cv2.connectedComponentsWithStats(
+                    support.astype(np.uint8), connectivity=8,
+                )
+                seeded = np.zeros(n, dtype=bool)
+                seeded[parts[seed]] = True
+                keep = (seeded & (sizes[:, cv2.CC_STAT_AREA] >= min_area))[parts]
+            result[box][component] = 0
+            result[box][keep] = active[box][keep]
+            counts["trimmed" if np.any(keep) else "rejected"] += 1
+        refined[polarity] = result
+    return refined, counts
 
 
 def recover_small_particle_cores(binary, area_min, area_max, extension):

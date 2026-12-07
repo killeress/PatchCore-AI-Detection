@@ -395,6 +395,9 @@ def _coord_debug_two_stage_payload(
 
     counters = {}
     counter_labels = {
+        "raw_footprint_rejected": "原圖無足夠的相連亮暗像素，已排除候選",
+        "raw_footprint_trimmed": "依原圖亮暗對比縮小候選輪廓",
+        "raw_footprint_insufficient": "缺少可比對的周圍背景，保留原候選",
         "ignored_border": "位於切塊邊界，未採用",
         "ignored_outside_hot_core": (
             "原圖找到特徵，但未進入 Top % 核心、灰塵重排核心，"
@@ -11488,6 +11491,13 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 _detect_dust(extension_override=0)
             if precise_dust_mask is None:
                 precise_dust_mask = dust_mask
+            evaluation_mask = getattr(tile_info, "aoi_roi_mask", None)
+            if (evaluation_mask is None and getattr(config, "aoi_judgment_roi_enabled", False)
+                    and tile_info.is_aoi_coord_tile):
+                _, _, evaluation_mask = inferencer._aoi_judgment_geometry(
+                    tile_info, raw_bounds, product_resolution, panel_polygon,
+                    max(1, int(config.aoi_judgment_radius_px)), np.shape(anomaly_map_for_dust)[:2],
+                )
             ts_has_real, ts_peak_yx, two_stage_features, ts_detail = \
                 inferencer.check_dust_two_stage(
                     tile_image,
@@ -11496,6 +11506,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     float(score),
                     score_threshold=float(score_threshold),
                     candidate_dust_mask=dust_mask,
+                    original_image=getattr(tile_info, "original_image", None),
+                    panel_mask=getattr(tile_info, "mask", None),
+                    evaluation_mask=evaluation_mask,
                 )
             two_stage_ran = True
             tile_info.dust_two_stage_features = two_stage_features

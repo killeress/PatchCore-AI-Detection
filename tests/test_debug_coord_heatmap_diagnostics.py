@@ -15,6 +15,8 @@ from capi_station_adapter import create_station_adapter
 class _DiagnosticInferencer:
     check_dust_per_region = CAPIInferencer.check_dust_per_region
     _aoi_center_seed_for_tile = CAPIInferencer._aoi_center_seed_for_tile
+    _aoi_judgment_geometry = CAPIInferencer._aoi_judgment_geometry
+    _map_aoi_coords = CAPIInferencer._map_aoi_coords
 
     def __init__(self):
         self.config = SimpleNamespace(
@@ -107,13 +109,23 @@ class _DiagnosticInferencer:
         score,
         score_threshold=None,
         candidate_dust_mask=None,
+        original_image=None,
+        panel_mask=None,
+        evaluation_mask=None,
     ):
         assert score_threshold == 0.35
+        assert original_image is not None and original_image.shape[:2] == tile_image.shape[:2]
+        if getattr(self.config, "aoi_judgment_roi_enabled", False):
+            expected = np.zeros((64, 64), np.uint8)
+            expected[7:58, 7:58] = 1  # radius 25 at (32, 32) in tile coordinates
+            np.testing.assert_array_equal(evaluation_mask, expected)
+        else:
+            assert evaluation_mask is None
         return (
             False,
             None,
             [],
-            "TWO_STAGE: 0real+0dust ignored_outside_hot_core=1 -> DUST",
+            "TWO_STAGE: 0real+0dust ignored_outside_hot_core=1 raw_footprint_rejected=1 -> DUST",
         )
 
     def generate_two_stage_debug_image(
@@ -170,6 +182,9 @@ def test_coord_debug_uses_station_omit_for_dust_diagnostics(
 
     handler = CAPIWebHandler.__new__(CAPIWebHandler)
     handler.inferencer = _DiagnosticInferencer()
+    if image_name == "W0F00000_sample.tif":
+        handler.inferencer.config.aoi_judgment_roi_enabled = True
+        handler.inferencer.config.aoi_judgment_radius_px = 25
     handler.inferencer.station_adapter = create_station_adapter(profile)
     handler.heatmap_manager = None
     handler.rfile = io.BytesIO(body)
@@ -215,6 +230,7 @@ def test_coord_debug_uses_station_omit_for_dust_diagnostics(
         ["ignored_outside_hot_core"]["count"]
         == 1
     )
+    assert response["dust_analysis"]["two_stage"]["counters"]["raw_footprint_rejected"]["count"] == 1
 
     analysis = response["heatmap_analysis"]
     assert analysis["available"] is True

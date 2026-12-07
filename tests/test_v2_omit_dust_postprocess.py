@@ -25,6 +25,7 @@ def test_v2_omit_postprocess_runs_two_stage_before_suppressing_dust():
         width=16,
         height=16,
         image=np.full((16, 16), 64, dtype=np.uint8),
+        original_image=np.full((16, 16), 60, dtype=np.uint8),
         is_aoi_coord_tile=True,
         aoi_image_x=8,
         aoi_image_y=8,
@@ -74,8 +75,12 @@ def test_v2_omit_postprocess_runs_two_stage_before_suppressing_dust():
         *,
         score_threshold,
         candidate_dust_mask,
+        original_image,
+        panel_mask,
     ):
         calls["two_stage"] = True
+        assert original_image is tile.original_image and original_image is not tile_image
+        assert panel_mask is tile.mask
         assert dm is dust_mask_no_ext
         assert score_threshold == 0.35
         assert candidate_dust_mask is dust_mask
@@ -249,6 +254,8 @@ def test_v2_omit_postprocess_masks_aoi_exclude_zone_before_two_stage():
         *,
         score_threshold,
         candidate_dust_mask,
+        original_image,
+        panel_mask,
     ):
         calls["two_stage"] = True
         assert dm is dust_mask_no_ext
