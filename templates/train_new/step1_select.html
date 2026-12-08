@@ -31,7 +31,7 @@
     PT：<span style="color:#89b4fa;font-weight:600;">{{ training_scope.selected_units|join(", ") }}</span>。
     <span style="display:block;margin-top:2px;">請重新選擇此機種的訓練 panel；每片可分別勾選 INNER／EDGE，後續只會訓練選定 PT。</span>
     {% else %}
-    從最近 3 天 AOI 判 OK 紀錄勾選訓練 panel；每片可分別決定是否切 INNER／EDGE，預設兩者皆勾選。
+    每片訓練 PANEL 可分別勾選 INNER／EDGE，預設兩者皆勾選。
     <span style="color:#cdd6f4;font-size:.82rem;display:block;margin-top:2px;">至少選 1 片；系統會合併所選 PANEL 的現有畫面，完全沒有原圖的畫面不會建立 inner/edge 模型。</span>
     {% endif %}
   </p>
@@ -79,9 +79,19 @@
     <div id="source-recent-panel" class="source-panel">
       <div>
         <div class="source-title">最近推論紀錄</div>
-        <div class="source-hint">AOI OK 紀錄只查最近 3 天；選取後會以相同機種 ID 建立訓練 job。</div>
+        <div class="source-hint">只查最近 3 天。使用 AOI NG PANEL 時，請在切片審核排除缺陷區域。</div>
       </div>
-      <button id="refresh-btn" type="button" onclick="loadPanels()" class="source-primary">重新整理</button>
+      <div class="source-actions">
+        <label class="source-filter">
+          AOI 判定
+          <select id="panel-aoi-judgment" onchange="loadPanels()">
+            <option value="OK" selected>OK</option>
+            <option value="NG">NG</option>
+            <option value="ALL">OK 與 NG</option>
+          </select>
+        </label>
+        <button id="refresh-btn" type="button" onclick="loadPanels()" class="source-primary">重新整理</button>
+      </div>
     </div>
     <div id="source-manual-panel" class="source-manual" style="display:none;">
       <label>
@@ -458,6 +468,9 @@
   .source-panel { display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap; }
   .source-title { color:#cdd6f4;font-size:.95rem;font-weight:700; }
   .source-hint { color:#a6adc8;font-size:.82rem;margin-top:4px; }
+  .source-actions, .source-filter { display:flex;align-items:center;gap:8px; }
+  .source-filter { color:#cdd6f4;font-size:.82rem;font-weight:600; }
+  .source-filter select { background:#1e1e2e;color:#cdd6f4;border:1px solid #45475a;border-radius:5px;padding:6px 8px; }
   .source-primary { background:#89b4fa;color:#1e1e2e;border:none;border-radius:5px;padding:7px 16px;font-weight:700;cursor:pointer; }
   .source-manual { display:grid;grid-template-columns:minmax(190px,.7fr) minmax(320px,1.6fr) auto;gap:12px;align-items:end; }
   .source-manual label:not(.manual-confirm) { display:flex;flex-direction:column;gap:5px;color:#cdd6f4;font-size:.82rem;font-weight:600; }
@@ -681,6 +694,7 @@ let _selectedMachineId = '';
 let _selectedMachineKey = '';
 let _panelZoneModes = new Map();
 let _dataSource = 'inference_records';
+let _recentPanelsRequest = null;
 let _manualResolvedBatchRoot = '';
 let _pipelineStepsByKey = {shared: [], inner: [], edge: []};
 let _activePipelineKey = 'shared';
@@ -1188,35 +1202,47 @@ function setDataSource(source) {
   if (_dataSource === 'inference_records') {
     loadPanels();
   } else {
+    _recentPanelsRequest?.abort();
     renderPanels([], '請輸入機種 ID 與 batch 根目錄後掃描。');
     document.getElementById('manual-scan-status').textContent = '';
   }
   syncGridCanonicalization();
 }
 
-function loadPanels() {
+async function loadPanels() {
   if (_panelPrecheckPending) return;
+  _recentPanelsRequest?.abort();
+  const request = new AbortController();
+  _recentPanelsRequest = request;
   const btn = document.getElementById('refresh-btn');
   btn.disabled = true;
   btn.style.opacity = .55;
-  document.getElementById('panel-list').innerHTML = '<div style="background:#313244;padding:24px;border-radius:10px;color:#a6adc8;text-align:center;">載入最近推論紀錄中...</div>';
-  let url = '/api/train/new/panels?days=3';
+  const judgment = document.getElementById('panel-aoi-judgment').value;
+  const params = new URLSearchParams({days: '3', machine_judgment: judgment});
   if (isPartialTraining()) {
-    url += '&machine_id_prefix=' + encodeURIComponent(targetMachinePrefix());
+    params.set('machine_id_prefix', targetMachinePrefix());
   }
-  fetch(url)
-    .then(r => r.json())
-    .then(d => {
-      if (d.error) {
-        document.getElementById('panel-list').innerHTML = `<div style="background:#313244;padding:24px;border-radius:10px;color:#f38ba8;text-align:center;">${escapeHtml(d.error)}</div>`;
-        return;
-      }
-      renderPanels(d.panels || []);
-    })
-    .finally(() => {
+  renderPanels([], '載入最近推論紀錄中...');
+  try {
+    const response = await fetch(`/api/train/new/panels?${params}`, {signal: request.signal});
+    const data = await response.json();
+    if (request.signal.aborted) return;
+    if (!response.ok || data.error) throw new Error(data.error || `載入推論紀錄失敗（HTTP ${response.status}）`);
+    const emptyMessage = judgment === 'OK'
+      ? '最近 3 天沒有符合條件的 AOI OK PANEL，可切換「AOI 判定」查詢 NG。'
+      : '最近 3 天沒有符合目前 AOI 判定的 PANEL。';
+    renderPanels(data.panels || [], emptyMessage);
+  } catch (error) {
+    if (!request.signal.aborted) {
+      document.getElementById('panel-list').innerHTML = `<div style="background:#313244;padding:24px;border-radius:10px;color:#f38ba8;text-align:center;">${escapeHtml(error.message)}</div>`;
+    }
+  } finally {
+    if (_recentPanelsRequest === request) {
+      _recentPanelsRequest = null;
       btn.disabled = false;
       btn.style.opacity = 1;
-    });
+    }
+  }
 }
 
 async function loadManualPanels() {
@@ -1246,6 +1272,7 @@ async function loadManualPanels() {
       body: JSON.stringify({machine_id: machineId, batch_root: batchRoot, include_batches: document.getElementById('manual-include-batches').checked}),
     });
     const data = await resp.json();
+    if (_dataSource !== 'manual_folder') return;
     if (!resp.ok || data.error) {
       renderPanels([], data.error || '掃描失敗');
       status.className = 'manual-status error';
@@ -1259,6 +1286,7 @@ async function loadManualPanels() {
     status.textContent = `找到 ${(data.panels || []).length} 個 panel` +
       (incomplete ? `；其中 ${incomplete} 個 lighting 不完整，請在列表確認。` : '，lighting 皆完整。');
   } catch (err) {
+    if (_dataSource !== 'manual_folder') return;
     renderPanels([], '掃描資料夾失敗。');
     status.className = 'manual-status error';
     status.textContent = '掃描資料夾失敗：' + err;
@@ -1286,8 +1314,7 @@ function renderPanels(panels, emptyMessage) {
   _panelResolutionByPath = new Map();
   const root = document.getElementById('panel-list');
   if (!panels.length) {
-    const message = emptyMessage || '最近 3 天無符合條件的 AOI OK panel';
-    root.innerHTML = `<div style="background:#313244;padding:24px;border-radius:10px;color:#a6adc8;text-align:center;">${escapeHtml(message)}</div>`;
+    root.innerHTML = `<div style="background:#313244;padding:24px;border-radius:10px;color:#a6adc8;text-align:center;">${escapeHtml(emptyMessage)}</div>`;
     syncGridCanonicalization();
     updateNext();
     return;
@@ -1318,6 +1345,7 @@ function renderPanels(panels, emptyMessage) {
     {text: '機種 ID', width: '122px'},
     {text: '日期', width: '120px'},
     {text: '機台', width: '72px'},
+    {text: 'AOI 判定', width: '72px'},
     {text: 'AI 判定', width: '72px'},
     {text: 'Client 解析度', width: '112px'},
     {text: '圖片來源路徑', width: '256px'},
@@ -1371,6 +1399,7 @@ function renderPanels(panels, emptyMessage) {
     } else {
       appendTextCell(tr, p.request_time || p.timestamp || p.created_at || '', 'color:#a6adc8;font-size:.82rem;');
       appendTextCell(tr, p.machine_no || '', 'color:#a6adc8;font-size:.82rem;');
+      appendTextCell(tr, p.machine_judgment || '-', `font-size:.82rem;color:${p.machine_judgment === 'OK' ? '#a6e3a1' : '#fab387'};`);
       appendTextCell(tr, p.ai_judgment || '-', `font-size:.82rem;color:${p.ai_judgment === 'OK' ? '#a6e3a1' : '#fab387'};`);
     }
     appendTextCell(

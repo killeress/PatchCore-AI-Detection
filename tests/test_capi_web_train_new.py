@@ -81,93 +81,39 @@ def _make_handler_with_server(server, path="/api/train/new/start"):
     return h
 
 
-def _make_real_db():
-    """建一個 in-memory SQLite，填入測試資料，包裝成 minimal DB 物件。"""
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute("""
-        CREATE TABLE inference_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            glass_id TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            machine_no TEXT NOT NULL,
-            machine_judgment TEXT DEFAULT '',
-            ai_judgment TEXT DEFAULT '',
-            image_dir TEXT DEFAULT '',
-            request_time TEXT NOT NULL,
-            created_at TEXT DEFAULT (datetime('now', 'localtime'))
-        )
-    """)
-    conn.execute("""
-        INSERT INTO inference_records
-            (glass_id, model_id, machine_no, machine_judgment, ai_judgment,
-             image_dir, request_time, created_at)
-        VALUES
-            ('G001', 'GN160', 'CAPI07', 'OK', 'OK',
-             '/data/G001', datetime('now'), datetime('now'))
-    """)
-    conn.execute("""
-        INSERT INTO inference_records
-            (glass_id, model_id, machine_no, machine_judgment, ai_judgment,
-             image_dir, request_time, created_at)
-        VALUES
-            ('G002', 'GN160', 'CAPI07', 'OK', 'NG@img(10,20)',
-             '/data/G002', datetime('now'), datetime('now'))
-    """)
-    conn.execute("""
-        INSERT INTO inference_records
-            (glass_id, model_id, machine_no, machine_judgment, ai_judgment,
-             image_dir, request_time, created_at)
-        VALUES
-            ('G003', 'OTHER_MODEL', 'CAPI07', 'OK', 'OK',
-             '/data/G003', datetime('now'), datetime('now'))
-    """)
-    conn.execute("""
-        INSERT INTO inference_records
-            (glass_id, model_id, machine_no, machine_judgment, ai_judgment,
-             image_dir, request_time, created_at)
-        VALUES
-            ('G004', 'GN160A', 'CAPI07', 'OK', 'OK',
-             '/data/G004', datetime('now'), datetime('now'))
-    """)
-    conn.commit()
+@pytest.fixture
+def panel_db(tmp_path):
+    from capi_database import CAPIDatabase
 
-    def _list_ok_panels(machine_id="", days=3, limit=100, machine_id_prefix=""):
-        cur = conn.cursor()
-        where = []
-        params = []
-        if machine_id_prefix:
-            where.append("substr(model_id, 1, ?) = ?")
-            params.extend([len(machine_id_prefix), machine_id_prefix])
-        elif machine_id:
-            where.append("model_id = ?")
-            params.append(machine_id)
-        where.extend(["machine_judgment = 'OK'", "created_at >= datetime('now', ? || ' days')"])
-        params.append(f"-{days}")
-        params.append(limit)
-        cur.execute(
-            f"""SELECT id, glass_id, model_id, machine_no,
-                       machine_judgment, ai_judgment, image_dir, request_time, created_at
-                FROM inference_records
-                WHERE {' AND '.join(where)}
-                ORDER BY created_at DESC LIMIT ?""",
-            params,
-        )
-        cols = [d[0] for d in cur.description]
-        return [dict(zip(cols, r)) for r in cur.fetchall()]
-
-    db_mock = MagicMock()
-    db_mock._get_conn.return_value = conn
-    db_mock.list_ok_panels_for_machine.side_effect = _list_ok_panels
-    return db_mock
+    db = CAPIDatabase(tmp_path / "panels.db")
+    conn = sqlite3.connect(db.db_path)
+    try:
+        conn.executemany("""
+            INSERT INTO inference_records
+                (glass_id, model_id, machine_no, machine_judgment, ai_judgment,
+                 image_dir, request_time, created_at)
+            VALUES (?, ?, 'CAPI07', ?, ?, ?, datetime('now'), datetime('now', ?))
+        """, [
+            ("G001", "GN160", "OK", "OK", "/data/G001", "0 days"),
+            ("G002", "GN160", "OK", "NG@img(10,20)", "/data/G002", "0 days"),
+            ("G003", "OTHER_MODEL", "OK", "OK", "/data/G003", "0 days"),
+            ("G004", "GN160A", "OK", "OK", "/data/G004", "0 days"),
+            ("G005", "GN160", "NG", "OK", "/data/G005", "0 days"),
+            ("G006", "GN160", "HY", "ERR:HY", "/data/G006", "0 days"),
+            ("G007", "GN160", "NG", "NG", "/data/G007", "-4 days"),
+            ("G008", "GN160N", "NG", "NG", "/data/G008", "0 days"),
+        ])
+        conn.commit()
+    finally:
+        conn.close()
+    return db
 
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
 
-def test_handle_train_new_panels_returns_db_result():
+def test_handle_train_new_panels_returns_db_result(panel_db):
     """正常情境：回傳指定 machine_id 的 machine_judgment='OK' panel 清單（ai_judgment 不限）。"""
-    db = _make_real_db()
-    h = _make_handler(db, "/api/train/new/panels?machine_id=GN160&days=7")
+    h = _make_handler(panel_db, "/api/train/new/panels?machine_id=GN160&days=7")
     h._handle_train_new_panels()
 
     assert len(h._sent_response) == 1
@@ -182,6 +128,28 @@ def test_handle_train_new_panels_returns_db_result():
     assert all(p["image_path"] == p["image_dir"] for p in body["panels"])
 
 
+@pytest.mark.parametrize(("query", "expected_glass_ids"), [
+    ("machine_id=GN160N", set()),
+    ("machine_id=GN160N&machine_judgment=NG", {"G008"}),
+    ("machine_id=GN160&machine_judgment=ALL", {"G001", "G002", "G005"}),
+    ("machine_id_prefix=GN160&machine_judgment=NG", {"G005", "G008"}),
+])
+def test_handle_train_new_panels_filters_aoi_judgment(panel_db, query, expected_glass_ids):
+    h = _make_handler(panel_db, f"/api/train/new/panels?{query}")
+    h._handle_train_new_panels()
+
+    assert h._sent_response[0]["status"] == 200
+    body = json.loads(h._sent_response[0]["body"])
+    assert {panel["glass_id"] for panel in body["panels"]} == expected_glass_ids
+
+
+def test_handle_train_new_panels_rejects_unsupported_judgment(panel_db):
+    h = _make_handler(panel_db, "/api/train/new/panels?machine_judgment=HY")
+    h._handle_train_new_panels()
+
+    assert h._sent_response[0]["status"] == 400
+
+
 def test_handle_train_new_panels_adds_w0_preview_image_path(tmp_path):
     panel_dir = tmp_path / "panel"
     panel_dir.mkdir()
@@ -191,7 +159,7 @@ def test_handle_train_new_panels_adds_w0_preview_image_path(tmp_path):
     g0_path.write_bytes(b"g0")
 
     db = MagicMock()
-    db.list_ok_panels_for_machine.return_value = [{
+    db.list_training_panels_for_machine.return_value = [{
         "id": 1,
         "glass_id": "G001",
         "model_id": "GN160",
@@ -211,10 +179,9 @@ def test_handle_train_new_panels_adds_w0_preview_image_path(tmp_path):
     assert body["panels"][0]["preview_image_path"] == str(w0_path)
 
 
-def test_handle_train_new_panels_supports_machine_id_prefix():
+def test_handle_train_new_panels_supports_machine_id_prefix(panel_db):
     """局部重訓可用料號前綴找同 family panel。"""
-    db = _make_real_db()
-    h = _make_handler(db, "/api/train/new/panels?machine_id_prefix=GN160&days=3")
+    h = _make_handler(panel_db, "/api/train/new/panels?machine_id_prefix=GN160&days=3")
     h._handle_train_new_panels()
 
     body = json.loads(h._sent_response[0]["body"])
@@ -222,10 +189,9 @@ def test_handle_train_new_panels_supports_machine_id_prefix():
     assert {p["glass_id"] for p in body["panels"]} == {"G001", "G002", "G004"}
 
 
-def test_handle_train_new_panels_all_recent_without_machine_id():
+def test_handle_train_new_panels_all_recent_without_machine_id(panel_db):
     """未指定 machine_id 時，回傳最近 AOI OK 推論紀錄供前端直接挑選。"""
-    db = _make_real_db()
-    h = _make_handler(db, "/api/train/new/panels?days=3")
+    h = _make_handler(panel_db, "/api/train/new/panels?days=3")
     h._handle_train_new_panels()
 
     body = json.loads(h._sent_response[0]["body"])
@@ -234,16 +200,14 @@ def test_handle_train_new_panels_all_recent_without_machine_id():
     assert body["days"] == 3
 
 
-def test_handle_train_new_panels_clamps_days_to_three():
+def test_handle_train_new_panels_clamps_days_to_three(panel_db):
     """機台只保留 3 天，API 即使收到更大 days 也只查 3 天。"""
-    db = MagicMock()
-    db.list_ok_panels_for_machine.return_value = []
-    h = _make_handler(db, "/api/train/new/panels?days=30")
+    h = _make_handler(panel_db, "/api/train/new/panels?days=30&machine_judgment=NG")
     h._handle_train_new_panels()
 
-    db.list_ok_panels_for_machine.assert_called_once_with("", days=3)
     body = json.loads(h._sent_response[0]["body"])
     assert body["days"] == 3
+    assert {panel["glass_id"] for panel in body["panels"]} == {"G005", "G008"}
 
 
 def test_handle_train_new_panels_db_not_set():

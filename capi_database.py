@@ -8868,14 +8868,16 @@ class CAPIDatabase:
         finally:
             conn.close()
 
-    def list_ok_panels_for_machine(
+    def list_training_panels_for_machine(
         self,
         machine_id: str = "",
         days: int = 3,
         limit: int = 100,
         machine_id_prefix: str = "",
+        *,
+        machine_judgments: Tuple[str, ...] = ("OK",),
     ) -> list:
-        """回傳近 N 天 machine_judgment='OK' 的 inference_records。
+        """回傳近 N 天符合指定 AOI 判定的 inference_records。
 
         供訓練 wizard 第一步選擇訓練樣本使用。
         machine_id 為空時回傳所有機種，供 UI 從最近推論紀錄直接挑選。
@@ -8887,16 +8889,18 @@ class CAPIDatabase:
         conn = self._get_conn()
         try:
             cur = conn.cursor()
-            params = []
-            where = []
+            judgment_placeholders = ", ".join("?" for _ in machine_judgments)
+            params = [*machine_judgments, f"-{days}"]
+            where = [
+                f"machine_judgment IN ({judgment_placeholders})",
+                "created_at >= datetime('now', ? || ' days')",
+            ]
             if machine_id_prefix:
                 where.append("substr(model_id, 1, ?) = ?")
                 params.extend([len(machine_id_prefix), machine_id_prefix])
             elif machine_id:
                 where.append("model_id = ?")
                 params.append(machine_id)
-            where.extend(["machine_judgment = 'OK'", "created_at >= datetime('now', ? || ' days')"])
-            params.append(f"-{days}")
             params.append(limit)
             cur.execute(
                 f"""SELECT id, glass_id, model_id, machine_no,

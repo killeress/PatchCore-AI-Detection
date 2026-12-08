@@ -17718,10 +17718,10 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         self._send_json({"job_id": job_id, "started_at": new_job["started_at"]})
 
     def _handle_train_new_panels(self):
-        """GET /api/train/new/panels?machine_id=X&days=3
+        """GET /api/train/new/panels?machine_id=X&days=3&machine_judgment=OK
 
-        回傳近 3 天內 machine_judgment='OK'
-        的 inference_records，供訓練 wizard 第一步選擇訓練樣本使用。
+        回傳近 3 天內的 inference_records，AOI 判定預設為 OK。
+        machine_judgment 可指定 NG，或用 ALL 同時查詢 OK 與 NG。
         machine_id 可省略，省略時回傳所有機種的最近紀錄。
         machine_id_prefix 可省略，局部重訓用來查同前綴料號。
         """
@@ -17729,6 +17729,11 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         qs = parse_qs(urlparse(self.path).query)
         machine_id = (qs.get("machine_id") or [""])[0].strip()
         machine_id_prefix = (qs.get("machine_id_prefix") or [""])[0].strip()
+        judgment = (qs.get("machine_judgment") or ["OK"])[0].strip().upper()
+        judgments = {"OK": ("OK",), "NG": ("NG",), "ALL": ("OK", "NG")}.get(judgment)
+        if judgments is None:
+            self._send_json({"error": "machine_judgment must be OK, NG or ALL"}, status=400)
+            return
         try:
             days = int((qs.get("days") or ["3"])[0])
         except (ValueError, TypeError):
@@ -17740,14 +17745,12 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             return
 
         try:
-            if machine_id_prefix:
-                panels = self.db.list_ok_panels_for_machine(
-                    machine_id,
-                    days=days,
-                    machine_id_prefix=machine_id_prefix,
-                )
-            else:
-                panels = self.db.list_ok_panels_for_machine(machine_id, days=days)
+            panels = self.db.list_training_panels_for_machine(
+                machine_id,
+                days=days,
+                machine_id_prefix=machine_id_prefix,
+                machine_judgments=judgments,
+            )
             for panel in panels:
                 image_dir = panel.get("image_dir", "")
                 panel["image_path"] = image_dir
