@@ -20177,6 +20177,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 start_date=_q("start_date", "") or None,
                 end_date=_q("end_date", "") or None,
                 machine_id=_q("machine_id", "") or None,
+                include_same_series=str(_q("include_same_series")).lower() in ("1", "true"),
                 lighting=_q("lighting", "") or None,
                 zone=_q("zone", None),
                 client_record_id=client_record_id,
@@ -20491,6 +20492,10 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         pool_ids = data.get("pool_ids")
         lighting = data.get("lighting")
         zone = data.get("zone")
+        include_same_series = data.get("include_same_series", False)
+        if not isinstance(include_same_series, bool):
+            self._send_json({"error": "include_same_series 必須為布林值"}, status=400)
+            return
         if not isinstance(pool_ids, list) or not pool_ids:
             self._send_json({"error": "pool_ids 必須是非空陣列"}, status=400)
             return
@@ -20519,7 +20524,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._send_json({"error": "pool_ids 必須為整數陣列"}, status=400)
             return
-        items = db.get_over_retrain_pool_items(pool_ids)
+        items = db.get_over_retrain_pool_items(
+            pool_ids, target_machine_id=bundle["machine_id"], include_same_series=include_same_series,
+        )
         if len(items) != len(set(pool_ids)):
             self._send_json({"error": "pool_ids 含不存在項目"}, status=404)
             return
@@ -20537,15 +20544,16 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             }, status=409)
             return
 
-        wrong_machine = [i for i in items if i.get("machine_id") != bundle.get("machine_id")]
+        wrong_machine = [i for i in items if not i["matches_target_machine"]]
         if wrong_machine:
-            self._send_json({"error": f"有 {len(wrong_machine)} 筆 Pool 機種不屬於此 bundle"}, status=400)
+            scope = "本機種或前 8 碼相同的系列" if include_same_series else "本機種"
+            self._send_json({"error": f"有 {len(wrong_machine)} 筆 Pool 樣本不屬於{scope}"}, status=400)
             return
         wrong_lighting = [i for i in items if i.get("lighting") != lighting]
         if wrong_lighting:
             self._send_json({"error": f"有 {len(wrong_lighting)} 筆 Pool lighting 不是 {lighting}"}, status=400)
             return
-        wrong_zone = [i for i in items if i.get("zone") and i.get("zone") != zone]
+        wrong_zone = [i for i in items if i.get("zone") != zone]
         if wrong_zone:
             self._send_json({"error": f"有 {len(wrong_zone)} 筆 Pool zone 不是 {zone}"}, status=400)
             return

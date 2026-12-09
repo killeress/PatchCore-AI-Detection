@@ -24,6 +24,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Any, Tuple
 from urllib.parse import urlparse
+from capi_auto_model_switch import SERIES_PREFIX_LENGTH
 from capi_tile_diagnostics import decorate_edge_ng_evidence, scratch_position_match
 from capi_version import get_version_info
 
@@ -33,6 +34,7 @@ _APP_VERSION = get_version_info()["version"]
 _DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _FACTORY_DAY_START_TIME = "07:30:00"
 _MES_COMPARISON_FULL_SCAN_DAYS = 30
+_POOL_SERIES_SQL = f"substr(trim(machine_id), 1, {SERIES_PREFIX_LENGTH}) COLLATE NOCASE"
 logger = logging.getLogger(__name__)
 
 _DEFAULT_CENTRAL_DASHBOARD_CONFIG = {
@@ -1099,11 +1101,13 @@ class CAPIDatabase:
                     "sample_source",
                     "TEXT NOT NULL DEFAULT 'ric_over_review'",
                 )
-                conn.executescript("""
+                conn.executescript(f"""
                     CREATE INDEX IF NOT EXISTS idx_over_retrain_pool_created
                         ON over_retrain_pool(created_at DESC);
                     CREATE INDEX IF NOT EXISTS idx_over_retrain_pool_machine
                         ON over_retrain_pool(machine_id, lighting, zone);
+                    CREATE INDEX IF NOT EXISTS idx_over_retrain_pool_series
+                        ON over_retrain_pool({_POOL_SERIES_SQL}, lighting, zone);
                     CREATE INDEX IF NOT EXISTS idx_over_retrain_pool_client
                         ON over_retrain_pool(client_record_id);
                 """)
@@ -3438,6 +3442,14 @@ class CAPIDatabase:
         finally:
             conn.close()
 
+    @staticmethod
+    def _retrain_pool_machine_match(machine_id: str, include_same_series: bool) -> Tuple[str, str]:
+        """Use the same literal machine/series comparison for listing and importing."""
+        prefix = machine_id.strip(" ")[:SERIES_PREFIX_LENGTH]  # SQLite trim() removes spaces.
+        if include_same_series and len(prefix) == SERIES_PREFIX_LENGTH:
+            return f"{_POOL_SERIES_SQL} = ?", prefix
+        return "machine_id = ?", machine_id
+
     def list_over_retrain_pool(
         self,
         start_date: Optional[str] = None,
@@ -3448,12 +3460,16 @@ class CAPIDatabase:
         client_record_id: Optional[int] = None,
         limit: int = 500,
         offset: int = 0,
+        *,
+        include_same_series: bool = False,
     ) -> Tuple[list, int]:
         """查詢過檢重訓 pool，支援日期/機種/lighting/zone/來源 record 過濾。"""
         if start_date and not _DATE_RE.match(start_date):
             raise ValueError(f"Invalid start_date format: {start_date}")
         if end_date and not _DATE_RE.match(end_date):
             raise ValueError(f"Invalid end_date format: {end_date}")
+        if include_same_series and not (machine_id or "").strip():
+            raise ValueError("查詢同系列樣本必須指定機種")
 
         def _next_date_str(date_str: str) -> str:
             from datetime import timedelta
@@ -3468,8 +3484,9 @@ class CAPIDatabase:
             where.append("created_at < ?")
             params.append(_next_date_str(end_date))
         if machine_id:
-            where.append("machine_id = ?")
-            params.append(machine_id)
+            clause, value = self._retrain_pool_machine_match(machine_id, include_same_series)
+            where.append(clause)
+            params.append(value)
         if lighting:
             where.append("lighting = ?")
             params.append(lighting)
@@ -3500,17 +3517,26 @@ class CAPIDatabase:
         finally:
             conn.close()
 
-    def get_over_retrain_pool_items(self, pool_ids: list) -> list:
-        """依 id 清單查詢 pool item。"""
+    def get_over_retrain_pool_items(
+        self, pool_ids: list, *, target_machine_id: Optional[str] = None,
+        include_same_series: bool = False,
+    ) -> list:
+        """依 id 取樣本，指定目標機種時也回傳來源機種是否符合範圍。"""
         ids = [int(x) for x in pool_ids if str(x).strip()]
         if not ids:
             return []
         placeholders = ",".join("?" * len(ids))
+        fields = "*"
+        params = []
+        if target_machine_id is not None:
+            clause, value = self._retrain_pool_machine_match(target_machine_id, include_same_series)
+            fields += f", ({clause}) AS matches_target_machine"
+            params.append(value)
         conn = self._get_conn()
         try:
             rows = conn.execute(
-                f"SELECT * FROM over_retrain_pool WHERE id IN ({placeholders})",
-                ids,
+                f"SELECT {fields} FROM over_retrain_pool WHERE id IN ({placeholders})",
+                [*params, *ids],
             ).fetchall()
             by_id = {int(r["id"]): dict(r) for r in rows}
             return [by_id[i] for i in ids if i in by_id]

@@ -418,6 +418,10 @@
             <option>inner</option><option>edge</option>
           </select>
         </label>
+        <label title="包含機種前 8 碼相同的樣本，勾選圖片後才會加入訓練清單">
+          <input type="checkbox" id="mlibPoolSameSeries" onchange="loadRetrainPoolForBundle()">
+          顯示同系列樣本
+        </label>
         <span id="mlibPoolCount" style="color:#a6adc8;font-size:.78rem;"></span>
         <a href="/models/retrain-pool" target="_blank" rel="noopener" class="mlib-btn" style="text-decoration:none;">開啟 Pool 頁</a>
       </div>
@@ -437,6 +441,7 @@
             <tr>
               <th style="width:34px;"></th>
               <th>Tile</th>
+              <th>來源機種</th>
               <th>Lighting</th>
               <th>Zone</th>
               <th>Panel</th>
@@ -515,6 +520,7 @@
 const UNIT_ORDER = {{ unit_labels|tojson }};
 let currentBundleId = null;
 let currentDetail = null;
+let poolRequestId = 0;
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, ch => ({
@@ -960,8 +966,12 @@ function doDelete(id) {
 
 async function showDetail(id) {
   currentBundleId = id;
+  currentDetail = null;
+  poolRequestId++;
+  document.getElementById('mlibPoolSameSeries').checked = false;
   const r = await fetch(`/api/models/${id}/detail`);
   const d = await r.json();
+  if (currentBundleId !== id) return;
   if (d.error) { alert(d.error); return; }
   currentDetail = d;
   renderDetail(d);
@@ -990,7 +1000,7 @@ function closeModal() {
   currentBundleId = null;
   currentDetail = null;
   _bundleDetail = null;
-  _poolRowsCache = [];
+  poolRequestId++;
   if (_retrainPollTimer) { clearInterval(_retrainPollTimer); _retrainPollTimer = null; }
 }
 
@@ -1522,52 +1532,64 @@ function loadTiles(source) {
     .catch(e => { grid.innerHTML = `<div class="mlib-empty">載入失敗：${e}</div>`; });
 }
 
-let _poolRowsCache = [];
-
 async function loadRetrainPoolForBundle() {
   const body = document.getElementById('mlibPoolBody');
   const cnt = document.getElementById('mlibPoolCount');
   const status = document.getElementById('mlibPoolStatus');
   if (!currentDetail) return;
-  body.innerHTML = `<tr><td colspan="9" class="mlib-empty">載入中...</td></tr>`;
+  const requestId = ++poolRequestId;
+  const selectAll = document.getElementById('mlibPoolSelectAll');
+  selectAll.checked = false;
+  selectAll.disabled = true;
+  cnt.textContent = '';
   status.textContent = '';
+  if (!currentDetail.machine_id) {
+    body.innerHTML = '<tr><td colspan="10" class="mlib-empty">此模型未設定機種</td></tr>';
+    return;
+  }
+  body.innerHTML = '<tr><td colspan="10" class="mlib-empty">載入中...</td></tr>';
   const params = new URLSearchParams({
     machine_id: currentDetail.machine_id,
     limit: '500',
   });
   const lighting = document.getElementById('mlibPoolLighting').value;
   const zone = document.getElementById('mlibPoolZone').value;
+  const unitSelected = Boolean(lighting && zone);
+  const includeSameSeries = document.getElementById('mlibPoolSameSeries').checked;
+  if (includeSameSeries) params.set('include_same_series', '1');
   if (lighting) params.set('lighting', lighting);
   if (zone) params.set('zone', zone);
 
   try {
     const resp = await fetch(`/api/retrain-pool?${params}`);
     const data = await resp.json();
+    if (requestId !== poolRequestId) return;
     if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
-    _poolRowsCache = data.items || [];
+    const rows = data.items || [];
     cnt.textContent = `共 ${data.total || 0} 個（顯示前 ${Math.min(data.total || 0, data.limit || 500)} 個）`;
-    document.getElementById('mlibPoolSelectAll').checked = false;
-    if (!_poolRowsCache.length) {
-      body.innerHTML = `<tr><td colspan="9" class="mlib-empty">此機種目前沒有符合條件的 Pool tile</td></tr>`;
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="10" class="mlib-empty">目前沒有符合條件的 Pool 樣本</td></tr>';
       return;
     }
-    body.innerHTML = _poolRowsCache.map(item => `
+    if (!unitSelected) status.textContent = '請先選擇單一光源與區域，再勾選樣本。';
+    selectAll.disabled = !unitSelected || rows.every(item => item.added_to_job_id);
+    body.innerHTML = rows.map(item => `
       <tr style="${item.added_to_job_id ? 'opacity:.58;' : ''}">
-        <td><input type="checkbox" class="pool-check" value="${item.id}" ${item.added_to_job_id ? 'disabled' : ''}></td>
+        <td><input type="checkbox" class="pool-check" value="${item.id}" ${!unitSelected || item.added_to_job_id ? 'disabled' : ''}></td>
         <td><a href="${item.image_url}" target="_blank" rel="noopener"><img class="mlib-pool-thumb" src="${item.thumb_url}" loading="lazy"></a></td>
+        <td><code>${renderText(item.machine_id)}</code></td>
         <td><code>${renderText(item.lighting)}</code></td>
         <td>${renderText(item.zone || '未分區')}</td>
         <td><code>${renderText(item.pnl_id)}</code></td>
         <td>${item.score != null ? Number(item.score).toFixed(3) : '—'}</td>
         <td>${renderText(item.created_at || '')}</td>
-        <td>${item.added_to_job_id ? `已加入 ${renderText(item.added_to_unit || '')}` : '可加入'}</td>
+        <td>${item.added_to_job_id ? `已加入 ${renderText(item.added_to_unit || '')}` : (item.zone ? '可加入' : '未分區')}</td>
         <td><a href="/record/${item.inference_record_id}" target="_blank" rel="noopener" style="color:#89b4fa;">推論</a></td>
       </tr>
     `).join('');
   } catch (e) {
-    _poolRowsCache = [];
-    cnt.textContent = '';
-    body.innerHTML = `<tr><td colspan="9" class="mlib-empty">載入失敗：${renderText(e.message)}</td></tr>`;
+    if (requestId !== poolRequestId) return;
+    body.innerHTML = `<tr><td colspan="10" class="mlib-empty">載入失敗：${renderText(e.message)}</td></tr>`;
   }
 }
 
@@ -1582,31 +1604,37 @@ function selectedPoolIds() {
 }
 
 async function addSelectedPoolToTrainingList() {
-  if (!currentBundleId) return;
+  const bundleId = currentBundleId;
+  const detail = currentDetail;
+  if (!bundleId || !detail) return;
   const lighting = document.getElementById('mlibPoolLighting').value;
   const zone = document.getElementById('mlibPoolZone').value;
+  const includeSameSeries = document.getElementById('mlibPoolSameSeries').checked;
   const ids = selectedPoolIds();
   if (!lighting || !zone) { alert('請先指定單一 lighting/zone'); return; }
   if (!ids.length) { alert('請先勾選要加入的 Pool tile'); return; }
-  if (!confirm(`確認將 ${ids.length} 個 Pool tile 加入 ${lighting}-${zone} 的訓練清單？\n加入後不會立刻重訓，可再到 OK tiles 按「重訓此子模型」。`)) return;
+  if (!confirm(`確認將 ${ids.length} 個樣本加入 ${detail.machine_id} 的 ${lighting} / ${zone} 訓練清單？\n加入後不會立刻重訓，可再到 OK tiles 按「重訓此子模型」。`)) return;
 
   const btn = document.getElementById('mlibPoolAddBtn');
   const status = document.getElementById('mlibPoolStatus');
   btn.disabled = true;
   status.textContent = '匯入 Pool...';
   try {
-    const addResp = await fetch(`/api/models/${currentBundleId}/retrain_pool/add`, {
+    const addResp = await fetch(`/api/models/${bundleId}/retrain_pool/add`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ pool_ids: ids, lighting, zone }),
+      body: JSON.stringify({ pool_ids: ids, lighting, zone, include_same_series: includeSameSeries }),
     });
     const addData = await addResp.json();
     if (!addResp.ok || addData.error) throw new Error(addData.error || `HTTP ${addResp.status}`);
+    if (currentDetail !== detail) return;
 
     document.getElementById('mlibOkLighting').value = lighting;
     document.getElementById('mlibOkZone').value = zone;
-    await refreshPendingIndicator(currentBundleId);
+    await refreshPendingIndicator(bundleId);
+    if (currentDetail !== detail) return;
     await loadRetrainPoolForBundle();
+    if (currentDetail !== detail) return;
     status.textContent = (addData.message || '已加入訓練清單') + '；到 OK tiles 可啟動重訓';
     if (document.getElementById('mlibPaneOk').classList.contains('active')) {
       loadTiles('ok');
@@ -1649,7 +1677,9 @@ function currentZone() {
 async function refreshPendingIndicator(bundleId) {
   const resp = await fetch(`/api/models/${bundleId}/detail`);
   if (!resp.ok) return;
-  _bundleDetail = await resp.json();
+  const detail = await resp.json();
+  if (!currentDetail || currentDetail.id !== detail.id) return;
+  _bundleDetail = detail;
   updatePendingBar();
   checkTrainingDataAvailability();
 }
