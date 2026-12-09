@@ -105,6 +105,11 @@ deployment/**/*.zip
 deployment/*.tar.gz
 deployment/*.tar.gz.sha256
 deployment/mark_shadow_worker_hotfix_*/
+# Release archives and their checksum files are local, including custom output directories.
+patchcore_ai_*.zip
+patchcore_ai_*.zip.sha256
+deployment/**/*.sha256
+deployment/**/*.tar.gz
 # Local reference documents
 deployment/AI操作20260911V1.pdf
 deployment/SoftPatch_與目前特徵域清洗比較.pdf
