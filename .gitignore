@@ -113,3 +113,9 @@ deployment/側拍效益及資訊串接.pptx
 deployment/dinov2_repo/
 # Offline backbone cache for new training wizard (~264 MB; rebuilt by scripts/build_deploy_zip.py)
 deployment/torch_hub_cache/
+
+# Keep release archives and checksum files local.
+patchcore_ai_*.zip
+patchcore_ai_*.zip.sha256
+deployment/**/*.sha256
+deployment/**/*.tar.gz
