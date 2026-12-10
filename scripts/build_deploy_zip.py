@@ -8,6 +8,7 @@ Output:
 ZIP layout preserves project-root relative paths so operator just unzips
 on top of production install. Includes:
   - application files listed in CODE_FILES
+  - the build machine's Git-ignored capi_mes_credentials.py (all package types)
   - VERSION / CHANGELOG.md / release_manifest.json / checksums.txt
   - deployment/torch_hub_cache/ (offline backbone cache, ~264 MB)
   - server_config_patch.yaml.example (showing fields to merge)
@@ -193,11 +194,8 @@ CODE_FILES = [
     "setup_auto_update_client.sh",
 ]
 
-# MES Oracle 密碼是設備本機的 ignored secret。預設不打包；只有呼叫端明確
-# 指定 --include-local-credentials 時才納入，並要求使用 --allow-dirty。
-CODEONLY_LOCAL_FILES = [
-    "capi_mes_credentials.py",
-]
+# The only Git-ignored credential file shipped in project releases.
+MES_CREDENTIALS_FILE = PROJECT_ROOT / "capi_mes_credentials.py"
 
 PATCH_UTILITY_FILES = [
     "start_server.sh",
@@ -287,7 +285,7 @@ training:
   gpu_memory_fraction: 0.50
 
 # Report 數據比對：每台設備只選擇一個廠別 Oracle TNS
-# 更新包預設不含 capi_mes_credentials.py；除非建包時明確要求，否則請保留設備既有檔。
+# 更新包根目錄的 capi_mes_credentials.py 提供 MES Oracle 密碼。
 mes_report:
   facility: MOD2
   oracle:
@@ -322,7 +320,7 @@ README_TEXT = """新機種 PatchCore 訓練 Wizard — Production 部署說明
    - 加 fallback_model_config
    - 加 training 區段
    - 加 mes_report.oracle 區段
-   - 若啟用 MES Report，請保留設備既有的 capi_mes_credentials.py；除非建包時明確要求，更新包不含明文密碼
+   - 若啟用 MES Report，請確認服務帳號能讀取解壓後的 capi_mes_credentials.py
    - 安裝 Oracle thin driver：python3 -m pip install "oracledb>=2.0.0"
 
 4. 確認 deployment/torch_hub_cache/ 目錄完整（應 ~264 MB）：
@@ -406,16 +404,10 @@ CODEONLY_README_TEXT = """CAPI AI code-only 更新包
 - 不含 PaddleOCR runtime 與模型，沿用 /aidata/capi_ai/mark_shadow/current 既有安裝
 """
 
-CODEONLY_CREDENTIALS_EXCLUDED_README_NOTE = """\
-
-【本機 credentials】
-- 本 ZIP 不含 capi_mes_credentials.py，請保留 production 機既有檔案
-"""
-
-CODEONLY_CREDENTIALS_README_NOTE = """\
+MES_CREDENTIALS_README_NOTE = """\
 
 【敏感檔案警告】
-- 本 ZIP 依明確要求納入 capi_mes_credentials.py；此檔含有 MES 密碼
+- 本 ZIP 根目錄包含 capi_mes_credentials.py，其中有 MES Oracle 明文密碼。安裝時會覆蓋設備上的同名檔案。
 - 請限制 ZIP 與解壓後檔案的存取權限及傳輸範圍
 """
 
@@ -426,7 +418,7 @@ PATCH_README_TEXT = """CAPI AI Patch 更新包
 用途
 ----------------------------------------------------------------
 
-本 ZIP 是 patch-only 更新包，只包含本次 Git 變更中可部署到現場的檔案，
+本 ZIP 包含本次 Git 變更中可部署到現場的檔案、更新腳本、MES 密碼檔，
 以及 VERSION、CHANGELOG.md、release_manifest.json、checksums.txt。
 
 第一次使用 install_patch.sh 的設備
@@ -462,7 +454,7 @@ install_patch.sh 完成後會顯示 rollback 指令，例如：
 注意事項
 ----------------------------------------------------------------
 
-- 此包只更新程式檔與版本資訊，不應包含 DB、模型權重、heatmap、現場設定檔。
+- 此包不含 DB、模型權重、heatmap 或設備的 server_config.yaml。
 - 若更新包內包含 start_server.sh，會一併更新現場啟動腳本。
 - Report 數據比對需安裝 `oracledb`；設定範例請取自 full/code-only ZIP 內的 server_config_patch.yaml.example。
 """
@@ -549,28 +541,16 @@ def _is_codeonly_excluded_file(rel: str) -> bool:
     return rel.startswith(CODEONLY_EXCLUDED_PREFIXES) and rel not in CODEONLY_REQUIRED_STATIC_FILES
 
 
-def _required_code_files(
-    *,
-    codeonly: bool = False,
-    include_local_credentials: bool = False,
-) -> list[str]:
+def _required_code_files(*, codeonly: bool = False) -> list[str]:
     if codeonly:
         files = [rel for rel in CODE_FILES if not _is_codeonly_excluded_file(rel)]
         files.extend(CODEONLY_ASSISTANT_FILES)
-        if include_local_credentials:
-            files.extend(CODEONLY_LOCAL_FILES)
         return files
     return CODE_FILES
 
 
-def _release_files(
-    *,
-    codeonly: bool = False,
-    include_local_credentials: bool = False,
-) -> list[str]:
-    required = _required_code_files(
-        codeonly=codeonly, include_local_credentials=include_local_credentials
-    )
+def _release_files(*, codeonly: bool = False) -> list[str]:
+    required = _required_code_files(codeonly=codeonly)
     assets = _git_managed_asset_files()
     if codeonly:
         assets = [rel for rel in assets if not _is_codeonly_excluded_file(rel)]
@@ -585,14 +565,8 @@ def _codeonly_excluded_changes(changed_files: list[str]) -> list[str]:
     })
 
 
-def _validate_required_code_files(
-    *,
-    codeonly: bool = False,
-    include_local_credentials: bool = False,
-) -> None:
-    required_files = _required_code_files(
-        codeonly=codeonly, include_local_credentials=include_local_credentials
-    )
+def _validate_required_code_files(*, codeonly: bool = False) -> None:
+    required_files = _required_code_files(codeonly=codeonly)
     missing = [rel for rel in required_files if not (PROJECT_ROOT / rel).is_file()]
     if missing:
         raise FileNotFoundError(f"required CODE_FILES missing: {', '.join(missing)}")
@@ -732,10 +706,7 @@ def main(argv=None) -> int:
     )
     parser.add_argument(
         "--include-local-credentials", action="store_true",
-        help=(
-            "Include the ignored local capi_mes_credentials.py in a code-only ZIP. "
-            "This embeds plaintext secrets and requires --allow-dirty."
-        ),
+        help="Compatibility option. Every deploy ZIP already includes capi_mes_credentials.py.",
     )
     args = parser.parse_args(argv)
 
@@ -745,32 +716,25 @@ def main(argv=None) -> int:
 
     if args.patch_only:
         args.no_backbone = True
-    if args.include_local_credentials and (args.patch_only or not args.no_backbone):
-        parser.error("--include-local-credentials is only valid with --no-backbone")
-    if args.include_local_credentials and not args.allow_dirty:
-        parser.error("--include-local-credentials requires --allow-dirty")
+    if not MES_CREDENTIALS_FILE.is_file():
+        raise FileNotFoundError(f"missing required local MES credentials file {MES_CREDENTIALS_FILE.name}")
+    if MES_CREDENTIALS_FILE.stat().st_size == 0:
+        raise ValueError(f"required local MES credentials file {MES_CREDENTIALS_FILE.name} is empty")
 
     if not args.patch_only:
-        _validate_required_code_files(
-            codeonly=args.no_backbone,
-            include_local_credentials=args.include_local_credentials,
-        )
+        _validate_required_code_files(codeonly=args.no_backbone)
 
     changed_files = _git_changed_files()
-    if args.include_local_credentials:
-        changed_files = sorted(set(changed_files) | {
-            rel for rel in CODEONLY_LOCAL_FILES
-            if (PROJECT_ROOT / rel).is_file()
-        })
     if args.patch_only:
         package_files, skipped_files = _patch_files(changed_files)
         if not package_files:
             raise RuntimeError("no deployable changed files found for --patch-only")
     else:
-        package_files, skipped_files = _release_files(
-            codeonly=args.no_backbone,
-            include_local_credentials=args.include_local_credentials,
-        ), []
+        package_files, skipped_files = _release_files(codeonly=args.no_backbone), []
+
+    # The local input is independent of the Git revision and its dirty-file checks.
+    package_sources = {rel: PROJECT_ROOT / rel for rel in package_files}
+    package_sources[MES_CREDENTIALS_FILE.name] = MES_CREDENTIALS_FILE
 
     excluded_asset_changes = (
         _codeonly_excluded_changes(changed_files)
@@ -809,13 +773,12 @@ def main(argv=None) -> int:
 
     print(f"Building deploy ZIP: {zip_path}")
     print(f"Project root: {PROJECT_ROOT}")
+    print("This ZIP contains plaintext MES credentials. Limit access to authorized recipients.")
     if args.patch_only:
         print("Mode: patch-only (--patch-only)")
     if args.no_backbone and not args.patch_only:
         print("Mode: code-only (--no-backbone)")
         print("Excluded static directories: templates/imgs/, static/ (except required application assets)")
-        if args.include_local_credentials:
-            print("WARNING: including plaintext local MES credentials by explicit request")
         if excluded_asset_changes:
             print("WARNING: excluded static assets changed and will not be packaged:")
             for rel in excluded_asset_changes:
@@ -832,9 +795,8 @@ def main(argv=None) -> int:
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         # 1. Application code
-        print(f"\n[1/5] Adding {len(package_files)} code files...")
-        for rel in package_files:
-            src = PROJECT_ROOT / rel
+        print(f"\n[1/5] Adding {len(package_sources)} code files...")
+        for rel, src in package_sources.items():
             if not src.is_file():
                 raise FileNotFoundError(f"package file disappeared during build: {rel}")
             _add_file(zf, src, rel.replace("\\", "/"), entries)
@@ -892,10 +854,6 @@ def main(argv=None) -> int:
             base_readme += "\nRequired static assets included:\n" + "".join(
                 f"- {rel}\n" for rel in sorted(CODEONLY_REQUIRED_STATIC_FILES)
             )
-            if args.include_local_credentials:
-                base_readme += CODEONLY_CREDENTIALS_README_NOTE
-            else:
-                base_readme += CODEONLY_CREDENTIALS_EXCLUDED_README_NOTE
         else:
             base_readme = README_TEXT
         readme = (
@@ -903,6 +861,7 @@ def main(argv=None) -> int:
             f"Git commit: {git_commit or 'unknown'}\n"
             f"Built at: {built_at}\n\n"
             + base_readme
+            + MES_CREDENTIALS_README_NOTE
         )
         _add_text(zf, "README.txt", readme, entries)
 
@@ -920,7 +879,7 @@ def main(argv=None) -> int:
             "artifact": zip_path.name,
             "requires_restart": True,
             "package_type": "patch" if args.patch_only else ("codeonly" if args.no_backbone else "full"),
-            "contains_local_credentials": bool(args.include_local_credentials),
+            "contains_local_credentials": MES_CREDENTIALS_FILE.name in zf.namelist(),
             "files": payload_entries,
         }
         manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
@@ -937,7 +896,7 @@ def main(argv=None) -> int:
     print(f"Done!")
     print(f"  Output:        {zip_path}")
     print(f"  ZIP size:      {final_size / 1e6:.1f} MB")
-    print(f"  Code size:     {code_size / 1e6:.2f} MB ({len(package_files)} files)")
+    print(f"  Code size:     {code_size / 1e6:.2f} MB ({len(package_sources)} files)")
     if not args.no_backbone:
         print(f"  Backbone size: {backbone_size / 1e6:.1f} MB ({backbone_files} files)")
     print(f"  Total files:   {len(entries) + 1}")

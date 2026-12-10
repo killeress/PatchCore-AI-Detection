@@ -40,6 +40,20 @@
         letter-spacing: 0.5px;
         font-weight: 600;
     }
+
+    .records-heading {
+        display: flex;
+        align-items: baseline;
+        flex-wrap: wrap;
+        gap: 4px 12px;
+    }
+
+    #refresh-countdown {
+        color: var(--text-muted);
+        font-size: 0.85rem;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+    }
 </style>
 {% endblock %}
 
@@ -69,11 +83,14 @@
 <div class="card">
     <div
         style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
-        <h3>最近推論記錄
-            <span style="font-size:0.85rem;font-weight:400;color:var(--text-muted);margin-left:8px;">
-                共 {{ total_count }} 筆，第 {{ page }}/{{ total_pages }} 頁
-            </span>
-        </h3>
+        <div class="records-heading">
+            <h3>最近推論記錄
+                <span style="font-size:0.85rem;font-weight:400;color:var(--text-muted);margin-left:8px;">
+                    共 {{ total_count }} 筆，第 {{ page }}/{{ total_pages }} 頁
+                </span>
+            </h3>
+            <span id="refresh-countdown" role="timer" hidden></span>
+        </div>
         <form method="GET" action="/" style="display:flex;align-items:center;gap:8px;">
             <label style="font-size:0.85rem;color:var(--text-muted);">每頁</label>
             <select name="limit" onchange="this.form.submit()"
@@ -84,7 +101,7 @@
                 <option value="200" {% if limit==200 %}selected{% endif %}>200 筆</option>
             </select>
             <input type="hidden" name="page" value="1">
-            {% if auto_refresh_seconds %}
+            {% if preserve_auto_refresh %}
             <input type="hidden" name="auto_refresh" value="{{ auto_refresh_seconds }}">
             {% endif %}
         </form>
@@ -137,9 +154,10 @@
 
     <!-- 分頁導覽 -->
     {% if total_pages > 1 %}
+    {% set refresh_query = '&auto_refresh=' ~ auto_refresh_seconds if preserve_auto_refresh else '' %}
     <div style="display:flex;justify-content:center;align-items:center;gap:8px;margin-top:20px;flex-wrap:wrap;">
         {% if page > 1 %}
-        <a href="/?page={{ page - 1 }}&limit={{ limit }}{% if auto_refresh_seconds %}&auto_refresh={{ auto_refresh_seconds }}{% endif %}"
+        <a href="/?page={{ page - 1 }}&limit={{ limit }}{{ refresh_query }}"
             style="padding:6px 14px;background:var(--surface);border:1px solid var(--border);border-radius:6px;color:var(--text);text-decoration:none;font-size:0.9rem;">
             ← 上一頁
         </a>
@@ -151,7 +169,7 @@
             style="padding:6px 14px;background:var(--accent);border-radius:6px;color:#fff;font-size:0.9rem;font-weight:700;">{{
             p }}</span>
         {% elif p == 1 or p == total_pages or (p >= page - 2 and p <= page + 2) %} <a
-            href="/?page={{ p }}&limit={{ limit }}{% if auto_refresh_seconds %}&auto_refresh={{ auto_refresh_seconds }}{% endif %}"
+            href="/?page={{ p }}&limit={{ limit }}{{ refresh_query }}"
             style="padding:6px 14px;background:var(--surface);border:1px solid var(--border);border-radius:6px;color:var(--text);text-decoration:none;font-size:0.9rem;">
             {{ p }}
             </a>
@@ -160,7 +178,7 @@
             {% endif %}
             {% endfor %}
 
-            {% if page < total_pages %} <a href="/?page={{ page + 1 }}&limit={{ limit }}{% if auto_refresh_seconds %}&auto_refresh={{ auto_refresh_seconds }}{% endif %}"
+            {% if page < total_pages %} <a href="/?page={{ page + 1 }}&limit={{ limit }}{{ refresh_query }}"
                 style="padding:6px 14px;background:var(--surface);border:1px solid var(--border);border-radius:6px;color:var(--text);text-decoration:none;font-size:0.9rem;">
                 下一頁 →
                 </a>
@@ -168,4 +186,28 @@
     </div>
     {% endif %}
 </div>
+{% endblock %}
+
+{% block extra_js %}
+{% if auto_refresh_seconds %}
+<script>
+    window.addEventListener('load', () => {
+        const countdown = document.getElementById('refresh-countdown');
+        const refresh = document.querySelector('meta[http-equiv="refresh"]');
+        const deadline = performance.now() + Number(refresh.content) * 1000;
+
+        function updateCountdown() {
+            const remaining = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+            const minutes = String(Math.floor(remaining / 60)).padStart(2, '0');
+            const seconds = String(remaining % 60).padStart(2, '0');
+            countdown.textContent = `距下次刷新 ${minutes}:${seconds}`;
+        }
+
+        updateCountdown();
+        countdown.hidden = false;
+        window.setInterval(updateCountdown, 1000);
+        document.addEventListener('visibilitychange', updateCountdown);
+    });
+</script>
+{% endif %}
 {% endblock %}

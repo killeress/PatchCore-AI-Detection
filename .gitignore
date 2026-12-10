@@ -106,6 +106,7 @@ deployment/*.tar.gz
 deployment/*.tar.gz.sha256
 deployment/mark_shadow_worker_hotfix_*/
 # Release archives and their checksum files are local, including custom output directories.
+/deploy_packages/
 patchcore_ai_*.zip
 patchcore_ai_*.zip.sha256
 deployment/**/*.sha256

@@ -9,7 +9,8 @@ Code-only ZIP 包含 CAPI Web 與 `ai_assistant/` 的同版程式。AI 解讀的
 - `deployment/torch_hub_cache/` backbone cache
 - `static/` 與 `templates/imgs/` 靜態資源（必要程式檔例外，見下方）
 - 模型權重、資料庫、heatmap、正式機設定與現場資料
-- `capi_mes_credentials.py` 等本機密碼檔
+
+每個專案部署 ZIP（完整包、code-only、差異包）都會把打包機上的 `capi_mes_credentials.py` 放在 ZIP 根目錄。覆蓋安裝時，設備會改用包內的 MES Oracle 密碼。只有獲授權的維運人員和設備應能取得 ZIP 及解壓後的檔案。密碼檔、發布包和校驗碼都不提交至 Git，也不上傳到 GitHub 或 GitLab Releases。
 
 code-only 額外包含 `static/js/inference-log.js` 與 `static/css/inference-log.css`，確保推論 Log 共用模板可在舊環境正常使用。必要靜態程式檔清單維護於打包器的 `CODEONLY_REQUIRED_STATIC_FILES`，ZIP 內也會記錄其校驗碼。
 
@@ -31,6 +32,8 @@ git clone http://fsrserver.cminl.oa/ai_team/ngb_capi_ad.git
 cd ngb_capi_ad
 git checkout master
 ```
+
+首次 clone 後，請從授權的來源將 `capi_mes_credentials.py` 放在專案根目錄。此檔受 Git 忽略，打包時不需要 `--allow-dirty`。
 
 ## 每次打包
 
@@ -66,21 +69,24 @@ deployment/patchcore_ai_release_2026.08.31.1_codeonly.zip
 
 - 不符合 `YYYY.MM.DD.N` 的版本號
 - 不乾淨的 Git working tree
+- 專案根目錄缺少 `capi_mes_credentials.py` 或檔案為空
 - Python 版本低於 3.10
 - 覆寫已存在的同版本 ZIP
 
 ## 驗收 ZIP
 
-以下命令會顯示 ZIP 內記錄的版本、包型態、Git commit 與 dirty 狀態：
+以下命令會確認 ZIP 根目錄內有非空的密碼檔，並顯示版本、包型態、Git commit 與 dirty 狀態。Git 資訊描述版控中的程式，密碼檔的實際內容另由 ZIP 內的校驗碼驗證。
 
 ```powershell
 $zip = "deployment/patchcore_ai_release_2026.08.31.1_codeonly.zip"
-python -c "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); m=json.loads(z.read('release_manifest.json')); print(m['version'], m['package_type'], m['git_commit'], m['git_dirty'])" $zip
+python -c "import json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); m=json.loads(z.read('release_manifest.json')); assert m['contains_local_credentials'] and z.getinfo('capi_mes_credentials.py').file_size > 0; print(m['version'], m['package_type'], m['git_commit'], m['git_dirty'])" $zip
 ```
 
 預期結果中的包型態為 `codeonly`，最後一欄為 `False`。ZIP 內的 `checksums.txt` 會由 production 的 `install_patch.sh` 在安裝前逐檔驗證。
 
 ## 交付與安裝
+
+現有自動更新服務使用 HTTP。能下載 ZIP 的人也能讀取內含的密碼，請限制更新服務的網路存取範圍。
 
 將一份原始 code-only ZIP 放到第一台設備的 `/aidata/capi_ai/update_repo/staging/`，等該台停止檢測後執行：
 

@@ -5422,13 +5422,12 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             page = max(1, page)
         except (ValueError, TypeError):
             page = 1
-        auto_refresh_seconds = 0
-        if "auto_refresh" in query:
-            try:
-                auto_refresh_seconds = int(query.get("auto_refresh", ["300"])[0])
-            except (ValueError, TypeError, IndexError):
-                auto_refresh_seconds = 300
-            auto_refresh_seconds = max(60, min(auto_refresh_seconds, 3600))
+        default_refresh_seconds = 300
+        try:
+            auto_refresh_seconds = int(query.get("auto_refresh", [default_refresh_seconds])[0])
+        except (ValueError, TypeError, IndexError):
+            auto_refresh_seconds = default_refresh_seconds
+        auto_refresh_seconds = max(60, min(auto_refresh_seconds, 3600))
 
         offset = (page - 1) * limit
         records, total_count = self.db.query_paged(limit, offset) if self.db else ([], 0)
@@ -5458,6 +5457,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             total_count=total_count,
             total_pages=total_pages,
             auto_refresh_seconds=auto_refresh_seconds,
+            preserve_auto_refresh="auto_refresh" in query,
         )
         self._send_response(200, html, headers={"Vary": "Cookie", "Cache-Control": "private, no-cache"})
 

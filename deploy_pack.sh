@@ -17,6 +17,7 @@ set -e
 TAG="deployed"
 DATE=$(date +%Y%m%d_%H%M%S)
 OUTDIR="deploy_packages"
+CREDENTIALS_FILE="capi_mes_credentials.py"
 HIERARCHICAL=false
 
 if [[ "$1" == "--hierarchical" ]]; then
@@ -31,11 +32,16 @@ if ! git rev-parse "$TAG" >/dev/null 2>&1; then
 fi
 
 # 取得變更檔案列表 (排除已刪除的檔案)
-CHANGED=$(git diff --name-only --diff-filter=d "$TAG"..HEAD)
+CHANGED=$(git -c core.quotepath=false diff --name-only --diff-filter=d "$TAG"..HEAD)
 
 if [ -z "$CHANGED" ]; then
     echo "✅ 沒有新的變更需要部署 ($TAG 已是最新)"
     exit 0
+fi
+
+if [[ ! -f "$CREDENTIALS_FILE" || ! -s "$CREDENTIALS_FILE" ]]; then
+    echo "❌ 無法打包，專案根目錄缺少 $CREDENTIALS_FILE 或檔案為空。" >&2
+    exit 1
 fi
 
 echo "📦 自 $(git log -1 --format='%h %s' $TAG) 以來的變更:"
@@ -45,13 +51,14 @@ echo ""
 mkdir -p "$OUTDIR"
 ZIPNAME="deploy_${DATE}.zip"
 
+echo "⚠️  ZIP 內含 MES Oracle 明文密碼，請限制檔案的存取及傳輸範圍。"
+ZIP_OPTIONS=(-MM)
 if [ "$HIERARCHICAL" = true ]; then
-    # 保留目錄結構 — 在 Linux 目標目錄直接 unzip -o 即可覆蓋
-    echo "$CHANGED" | xargs zip -r "$OUTDIR/$ZIPNAME"
+    ZIP_OPTIONS+=(-r)
 else
-    # 平鋪 — 所有檔案放在 zip 根目錄 (舊行為)
-    echo "$CHANGED" | xargs zip -j "$OUTDIR/$ZIPNAME"
+    ZIP_OPTIONS+=(-j)
 fi
+printf '%s\n' "$CHANGED" "$CREDENTIALS_FILE" | zip "${ZIP_OPTIONS[@]}" "$OUTDIR/$ZIPNAME" -@
 
 echo ""
 echo "✅ 已打包 → $OUTDIR/$ZIPNAME"

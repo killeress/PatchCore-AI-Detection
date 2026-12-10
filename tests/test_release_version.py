@@ -179,9 +179,18 @@ def test_full_and_delta_station_releases_ship_only_the_shared_evidence_modules()
     assert set(skipped) == set(changed[1:])
 
 
-def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(tmp_path, monkeypatch):
-    from scripts import build_deploy_zip
+@pytest.fixture
+def build_deploy_zip(tmp_path, monkeypatch):
+    from scripts import build_deploy_zip as builder
 
+    # Release tests can run on a fresh clone and never copy a developer's MES password.
+    credentials = tmp_path / "capi_mes_credentials.py"
+    credentials.write_bytes(b"ORACLE_MES_PASSWORD = 'fixture-only'\n")
+    monkeypatch.setattr(builder, "MES_CREDENTIALS_FILE", credentials)
+    return builder
+
+
+def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(tmp_path, monkeypatch, build_deploy_zip):
     version = "2099.01.02.3"
     output_dir = tmp_path / "release"
     monkeypatch.setattr(build_deploy_zip, "_git_changed_files", lambda: [])
@@ -248,7 +257,7 @@ def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(
         assert "central_dashboard/styles.css" in names
         assert "central_dashboard/settings.html" in names
         assert "central_dashboard/README.md" in names
-        assert "capi_mes_credentials.py" not in names
+        assert "capi_mes_credentials.py" in names
         assert "scripts/over_review_poc/train_final_model.py" in names
         assert "scratch_classifier.py" in names
         assert "scratch_filter.py" in names
@@ -307,7 +316,7 @@ def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(
 
     assert manifest["version"] == version
     assert manifest["package_type"] == "codeonly"
-    assert manifest["contains_local_credentials"] is False
+    assert manifest["contains_local_credentials"] is True
     assert manifest["requires_restart"] is True
     assert manifest["git_commit"] == build_deploy_zip._git_commit()
     assert manifest["git_commit_full"] == build_deploy_zip._git_commit_full()
@@ -327,7 +336,7 @@ def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(
     assert any(item["path"] == "capi_grid_canonicalization.py" for item in manifest["files"])
     assert any(item["path"] == "start_server.py" for item in manifest["files"])
     assert any(item["path"] == "capi_web.py" for item in manifest["files"])
-    assert not any(item["path"] == "capi_mes_credentials.py" for item in manifest["files"])
+    assert "capi_mes_credentials.py" in manifest_hashes
     assert "  capi_mark_calibration.py\n" in checksums
     assert "  capi_mark_shadow.py\n" in checksums
     assert "  mark_shadow/paddle_shadow_worker.py\n" in checksums
@@ -336,28 +345,33 @@ def test_build_release_zip_includes_manifest_checksums_and_excludes_static_dirs(
     assert "  capi_grid_canonicalization.py\n" in checksums
     assert "  start_server.py\n" in checksums
     assert "  capi_web.py\n" in checksums
-    assert "  capi_mes_credentials.py\n" not in checksums
+    assert "  capi_mes_credentials.py\n" in checksums
     assert "./promote_update.sh" in readme
     assert "unzip -o /path/to/patchcore_ai_release_<version>_codeonly.zip install_patch.sh" not in readme
     assert "只手動解壓並重啟主程式，不會更新" in readme
     assert "full/code-only ZIP 內的 server_config_patch.yaml.example" in build_deploy_zip.PATCH_README_TEXT
 
 
-def test_codeonly_includes_local_credentials_only_with_explicit_flag(
-    tmp_path, monkeypatch, capsys,
+@pytest.mark.parametrize(
+    ("mode_args", "package_type"),
+    [
+        ([], "full"), (["--no-backbone"], "codeonly"), (["--patch-only"], "patch"),
+        (["--no-backbone", "--include-local-credentials"], "codeonly"),
+    ],
+    ids=["full", "code-only", "patch", "legacy-flag"],
+)
+def test_release_includes_local_credentials(
+    tmp_path, monkeypatch, capsys, build_deploy_zip, mode_args, package_type,
 ):
-    from scripts import build_deploy_zip
-
     version = "2099.01.02.39"
     output_dir = tmp_path / "release-with-credentials"
+    monkeypatch.setattr(build_deploy_zip, "BACKBONE_CACHE_DIR", str(tmp_path / "absent-cache"))
     monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py"])
     monkeypatch.setattr(build_deploy_zip, "_git_managed_asset_files", lambda: [])
     monkeypatch.setattr(build_deploy_zip, "_git_changed_files", lambda: [])
 
     assert build_deploy_zip.main([
-        "--no-backbone",
-        "--allow-dirty",
-        "--include-local-credentials",
+        *mode_args,
         "--version",
         version,
         "--output-dir",
@@ -365,22 +379,43 @@ def test_codeonly_includes_local_credentials_only_with_explicit_flag(
     ]) == 0
 
     output = capsys.readouterr().out
-    assert "including plaintext local MES credentials" in output
-    with zipfile.ZipFile(
-        output_dir / f"patchcore_ai_release_{version}_codeonly.zip"
-    ) as zf:
-        names = set(zf.namelist())
+    assert "contains plaintext MES credentials" in output
+    assert "fixture-only" not in output
+    name = "capi_mes_credentials.py"
+    data = build_deploy_zip.MES_CREDENTIALS_FILE.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    archive, = output_dir.glob("*.zip")
+    with zipfile.ZipFile(archive) as zf:
+        assert zf.namelist().count(name) == 1
+        assert zf.read(name) == data
+        assert f"{digest}  {name}\n" in zf.read("checksums.txt").decode()
+        assert name in zf.read("README.txt").decode()
         manifest = json.loads(zf.read("release_manifest.json").decode("utf-8"))
 
-    assert "capi_mes_credentials.py" in names
+    assert manifest["package_type"] == package_type
     assert manifest["contains_local_credentials"] is True
-    assert manifest["git_dirty_files"] == ["capi_mes_credentials.py"]
-    assert manifest["source_mode"] == "working_tree"
+    assert manifest["git_dirty_files"] == []
+    assert manifest["git_dirty"] is False
+    assert {item["path"]: item["sha256"] for item in manifest["files"]}[name] == digest
 
 
-def test_codeonly_warns_when_excluded_static_assets_change(tmp_path, monkeypatch, capsys):
-    from scripts import build_deploy_zip
+@pytest.mark.parametrize("mode_args", [[], ["--no-backbone"], ["--patch-only"]])
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "empty"])
+def test_release_rejects_missing_or_empty_credentials_before_output(
+    tmp_path, build_deploy_zip, mode_args, missing,
+):
+    credentials = build_deploy_zip.MES_CREDENTIALS_FILE
+    if missing:
+        credentials.unlink()
+    else:
+        credentials.write_bytes(b"")
+    output_dir = tmp_path / "rejected"
+    with pytest.raises(FileNotFoundError if missing else ValueError, match=r"capi_mes_credentials\.py"):
+        build_deploy_zip.main([*mode_args, "--output-dir", str(output_dir)])
+    assert not output_dir.exists()
 
+
+def test_codeonly_warns_when_excluded_static_assets_change(tmp_path, monkeypatch, capsys, build_deploy_zip):
     version = "2099.01.02.38"
     output_dir = tmp_path / "codeonly-static-warning"
     monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py"])
@@ -419,9 +454,7 @@ def test_codeonly_warns_when_excluded_static_assets_change(tmp_path, monkeypatch
     assert manifest["git_dirty_files"] == []
 
 
-def test_build_release_zip_rejects_relevant_dirty_files_unless_overridden(tmp_path, monkeypatch):
-    from scripts import build_deploy_zip
-
+def test_build_release_zip_rejects_relevant_dirty_files_unless_overridden(tmp_path, monkeypatch, build_deploy_zip):
     version = "2099.01.02.30"
     monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py", "capi_web.py"])
     monkeypatch.setattr(build_deploy_zip, "_git_managed_asset_files", lambda: [])
@@ -460,9 +493,7 @@ def test_build_release_zip_rejects_relevant_dirty_files_unless_overridden(tmp_pa
     assert manifest["source_mode"] == "working_tree"
 
 
-def test_build_release_zip_ignores_unrelated_dirty_files(tmp_path, monkeypatch):
-    from scripts import build_deploy_zip
-
+def test_build_release_zip_ignores_unrelated_dirty_files(tmp_path, monkeypatch, build_deploy_zip):
     version = "2099.01.02.31"
     output_dir = tmp_path / "unrelated-dirty"
     monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py"])
@@ -495,10 +526,8 @@ def test_build_release_zip_ignores_unrelated_dirty_files(tmp_path, monkeypatch):
     [("CODE_FILES", "missing_required_module.py"), ("CODEONLY_ASSISTANT_FILES", "ai_assistant/missing.py")],
 )
 def test_build_release_zip_fails_before_writing_when_required_code_file_is_missing(
-    tmp_path, monkeypatch, file_list, missing_file
+    tmp_path, monkeypatch, file_list, missing_file, build_deploy_zip
 ):
-    from scripts import build_deploy_zip
-
     output_dir = tmp_path / "missing"
     monkeypatch.setattr(build_deploy_zip, file_list, [missing_file])
     monkeypatch.setattr(build_deploy_zip, "_git_managed_asset_files", lambda: [])
@@ -527,10 +556,8 @@ def test_build_release_zip_fails_before_writing_when_required_code_file_is_missi
     ],
 )
 def test_build_zip_fails_closed_before_output_when_git_query_fails(
-    tmp_path, monkeypatch, mode_args, failed_query
+    tmp_path, monkeypatch, mode_args, failed_query, build_deploy_zip
 ):
-    from scripts import build_deploy_zip
-
     output_dir = tmp_path / failed_query
     real_run = subprocess.run
     monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py"])
@@ -564,9 +591,7 @@ def test_build_zip_fails_closed_before_output_when_git_query_fails(
     assert not output_dir.exists()
 
 
-def test_codeonly_dirty_gate_ignores_backbone_but_full_release_does_not(tmp_path, monkeypatch):
-    from scripts import build_deploy_zip
-
+def test_codeonly_dirty_gate_ignores_backbone_but_full_release_does_not(tmp_path, monkeypatch, build_deploy_zip):
     changed_backbone = "deployment/torch_hub_cache/models/backbone.bin"
     monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py"])
     monkeypatch.setattr(build_deploy_zip, "_git_managed_asset_files", lambda: [])
@@ -598,9 +623,7 @@ def test_codeonly_dirty_gate_ignores_backbone_but_full_release_does_not(tmp_path
     assert not full_output.exists()
 
 
-def test_release_dirty_gate_ignores_unlisted_root_python_file(tmp_path, monkeypatch):
-    from scripts import build_deploy_zip
-
+def test_release_dirty_gate_ignores_unlisted_root_python_file(tmp_path, monkeypatch, build_deploy_zip):
     output_dir = tmp_path / "unlisted-root-python"
     monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py"])
     monkeypatch.setattr(build_deploy_zip, "_git_managed_asset_files", lambda: [])
@@ -621,9 +644,7 @@ def test_release_dirty_gate_ignores_unlisted_root_python_file(tmp_path, monkeypa
     assert manifest["git_dirty_files"] == []
 
 
-def test_release_dirty_gate_keeps_deleted_web_asset_relevant(tmp_path, monkeypatch):
-    from scripts import build_deploy_zip
-
+def test_release_dirty_gate_keeps_deleted_web_asset_relevant(tmp_path, monkeypatch, build_deploy_zip):
     output_dir = tmp_path / "deleted-web-asset"
     monkeypatch.setattr(build_deploy_zip, "CODE_FILES", ["capi_version.py"])
     monkeypatch.setattr(build_deploy_zip, "_git_managed_asset_files", lambda: [])
@@ -670,9 +691,7 @@ def test_add_file_records_actual_zip_entry_bytes_when_source_changes(tmp_path, m
     }]
 
 
-def test_build_patch_zip_includes_only_deployable_changes(tmp_path, monkeypatch):
-    from scripts import build_deploy_zip
-
+def test_build_patch_zip_includes_only_deployable_changes(tmp_path, monkeypatch, build_deploy_zip):
     version = "2099.01.02.4"
     output_dir = tmp_path / "patch"
     monkeypatch.setattr(build_deploy_zip, "_git_changed_files", lambda: [
