@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def _configured_manager(tmp_path, config_name):
     with (ROOT / config_name).open(encoding="utf-8") as config_file:
-        save_format = yaml.safe_load(config_file)["heatmap"]["save_format"]
-    return HeatmapManager(tmp_path, save_format)
+        heatmap_config = yaml.safe_load(config_file)["heatmap"]
+    return HeatmapManager.for_inference_records({**heatmap_config, "base_dir": str(tmp_path)})
 
 
 @pytest.mark.parametrize("branch, filename", [
@@ -72,8 +72,31 @@ def test_local_config_still_writes_lossless_png(tmp_path):
     np.testing.assert_array_equal(cv2.imread(str(output)), pixels)
 
 
+@pytest.mark.parametrize("settings, suffix, codec", [
+    ("{}", ".jpg", "JPEG"),
+    ("save_format: png", ".jpg", "JPEG"),
+    ("save_format: jpg\nrecord_image_format: png", ".png", "PNG"),
+    ("record_image_format: JPEG", ".jpg", "JPEG"),
+], ids=["no-format-key", "legacy-production-yaml", "explicit-png-for-records", "jpeg-alias"])
+def test_record_format_on_existing_stations(tmp_path, settings, suffix, codec):
+    config = {"base_dir": str(tmp_path), **yaml.safe_load(settings)}
+    manager = HeatmapManager.for_inference_records(config)
+    pixels = np.zeros((8, 8, 3), dtype=np.uint8)
+    output = Path(manager.save_overview(tmp_path, "source", pixels))
+    assert output.suffix == suffix
+    with Image.open(output) as saved:
+        assert saved.format == codec
+        saved.load()
+
+
+@pytest.mark.parametrize("value", [None, "jpgg"])
+def test_invalid_record_format_reports_the_setting(tmp_path, value):
+    with pytest.raises(ValueError, match=r"heatmap\.record_image_format"):
+        HeatmapManager.for_inference_records({"base_dir": str(tmp_path), "record_image_format": value})
+
+
 def test_failed_write_is_not_returned_as_saved(tmp_path, monkeypatch):
-    manager = HeatmapManager(tmp_path, "jpg")
+    manager = HeatmapManager.for_inference_records({"base_dir": str(tmp_path)})
     monkeypatch.setattr(cv2, "imwrite", lambda *args: False)
     with pytest.raises(OSError, match="overview_source.jpg"):
         manager.save_overview(tmp_path, "source", np.zeros((8, 8, 3), dtype=np.uint8))

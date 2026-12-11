@@ -2224,10 +2224,8 @@ class CAPIServer:
 
         # 熱力圖管理
         heatmap_cfg = self.server_config.get("heatmap", {})
-        self.heatmap_manager = HeatmapManager(
-            base_dir=heatmap_cfg.get("base_dir", "/data/capi_ai/heatmaps"),
-            save_format=heatmap_cfg.get("save_format", "jpg"),
-        )
+        self.heatmap_manager = HeatmapManager.for_inference_records(heatmap_cfg)
+        logger.info("Inference record image format: %s", self.heatmap_manager.save_format)
         self.save_overview = heatmap_cfg.get("save_overview", True)
         self.save_tile_detail = heatmap_cfg.get("save_tile_detail", True)
 

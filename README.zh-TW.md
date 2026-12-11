@@ -75,7 +75,9 @@ chmod +x start_server.sh
 
 目前正式設定預設使用 TCP `7907`、Web `80`。實際 Port、資料庫路徑、熱力圖路徑、模型清單、路徑映射、保留期限與選用整合功能，都由 `server_config.yaml` 控制。
 
-正式推論的總覽、異常切塊熱圖與邊緣缺陷圖以 JPG 品質 95 儲存。若升級時沿用設備原有的 `server_config.yaml`，請將 `heatmap.save_format` 從 `png` 改為 `jpg` 後重啟服務。此設定只影響新產生的推論圖。紀錄頁可繼續查看原有 PNG，訓練圖格式不變。
+套用 code-only 更新包並重啟服務後，正式推論新產生的總覽、異常切塊熱圖與邊緣缺陷圖會自動改存 JPG，品質為 95。即使設備沿用舊設定 `heatmap.save_format: png` 也會生效，無須逐台修改 YAML，服務也不會改寫設備的 YAML 檔。紀錄頁可繼續查看原有 PNG，訓練圖格式不變。
+
+本機測試若需要讓新產生的推論紀錄圖維持 PNG，可在本機設定檔的 `heatmap` 區段設為 `record_image_format: png`。
 
 若要以前景模式直接啟動：
 

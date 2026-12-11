@@ -41,7 +41,7 @@ database:
 # ------------------------------------------------------------
 heatmap:
   base_dir: "./test_heatmaps"
-  save_format: "png"
+  record_image_format: "png"
   save_overview: true
   save_tile_detail: true
 

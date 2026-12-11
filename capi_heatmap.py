@@ -1127,6 +1127,16 @@ class HeatmapManager:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.save_format = save_format.lower()
 
+    @classmethod
+    def for_inference_records(cls, heatmap_config: Dict[str, Any]) -> "HeatmapManager":
+        """Use JPEG for new records even when a station retains the legacy save_format."""
+        record_format = str(heatmap_config.get("record_image_format", "jpg")).strip().lower()
+        if record_format == "jpeg":
+            record_format = "jpg"
+        if record_format not in ("jpg", "png"):
+            raise ValueError("heatmap.record_image_format must be jpg or png")
+        return cls(heatmap_config.get("base_dir", "/data/capi_ai/heatmaps"), record_format)
+
     def _write_image(self, filepath: Path, image: np.ndarray) -> str:
         if self.save_format in ("jpg", "jpeg"):
             ok = cv2.imwrite(str(filepath), image, [cv2.IMWRITE_JPEG_QUALITY, 95])
