@@ -841,7 +841,7 @@ def get_img_stem(img):
     img_stem = Path(img_path_str).stem if img_path_str else ""
     raw_name = img.get("image_name", "")
     if raw_name.startswith("overview_"):
-        img_stem = raw_name.replace("overview_", "").replace(".png", "").replace(".jpg", "")
+        img_stem = Path(raw_name[len("overview_"):]).stem
     return img_stem or raw_name
 
 def hm_relative(path_str, base_dir):
@@ -6893,7 +6893,6 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
 
     def _handle_static_file(self, path: str):
         """靜態檔案服務 (熱力圖)"""
-        # /heatmaps/20260225/GLASS001/overview_G0F00000.png
         rel_path = path[len("/heatmaps/"):]
         # 安全檢查：防止路徑穿越
         rel_path = rel_path.replace("..", "").lstrip("/")
@@ -10098,6 +10097,13 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         except (ValueError, TypeError, OSError) as exc:
             self._send_json({"error": str(exc)}, status=400)
 
+    def _debug_tile_heatmap_manager(self, debug_dir):
+        """Keep debug composites lossless without changing the shared record writer."""
+        if self.heatmap_manager is None:
+            return None
+        from capi_heatmap import HeatmapManager
+        return HeatmapManager(debug_dir, save_format="png")
+
     def _handle_debug_inference_run(self):
         """API: 執行 Debug 單圖推論"""
         import time as _time
@@ -10264,6 +10270,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             overview_url = f"/debug/heatmaps/{overview_filename}"
 
             # 5. 產生各 Tile 組合圖 (與推論記錄格式一致)
+            debug_heatmaps = self._debug_tile_heatmap_manager(debug_dir)
             tiles_data = []
             image_dir = image_path.parent
             
@@ -10321,9 +10328,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                         logger.warning(f"[DEBUG] Dust check processing failed for tile {tile.tile_id}: {e}")
 
                 # 產生組合圖
-                if self.heatmap_manager:
+                if debug_heatmaps:
                     try:
-                        composite_path = self.heatmap_manager.save_tile_heatmap(
+                        composite_path = debug_heatmaps.save_tile_heatmap(
                             save_dir=debug_dir,
                             image_name=f"debug_{image_name}",
                             tile_id=tile.tile_id,
@@ -10341,7 +10348,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     except Exception as e:
                         logger.error(f"[DEBUG] Composite image generation failed for tile {tile.tile_id}: {e}")
                         # Fallback to simple overlay if composite fails
-                        overlay = self.heatmap_manager.generate_heatmap_overlay(tile.image, anomaly_map, alpha=0.5)
+                        overlay = debug_heatmaps.generate_heatmap_overlay(tile.image, anomaly_map, alpha=0.5)
                         tile_filename = f"debug_tile_{image_name}_t{tile.tile_id}_fallback.png"
                         cv2.imwrite(str(debug_dir / tile_filename), overlay)
                         tile_url = f"/debug/heatmaps/{tile_filename}"
@@ -12399,9 +12406,10 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
 
             # 9.7 產生組合圖 (Coordinate 推論專屬)
             composite_url = ""
-            if self.heatmap_manager:
+            debug_heatmaps = self._debug_tile_heatmap_manager(debug_dir)
+            if debug_heatmaps:
                 try:
-                    composite_path = self.heatmap_manager.save_tile_heatmap(
+                    composite_path = debug_heatmaps.save_tile_heatmap(
                         save_dir=debug_dir,
                         image_name=f"coord_{image_name}_{ts}",
                         tile_id=0,
@@ -15560,14 +15568,8 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             _update_status("正在儲存 heatmap...")
             heatmap_info = {}
             if cls.heatmap_manager:
-                old_heatmap_dir = detail.get("heatmap_dir", "")
-                if old_heatmap_dir and Path(old_heatmap_dir).is_dir():
-                    import shutil
-                    try:
-                        shutil.rmtree(old_heatmap_dir)
-                    except Exception:
-                        pass
-
+                # Heatmap folders can be shared by other records with the same glass ID.
+                # Retain their images, and use the files returned by this run for the DB.
                 heatmap_info = cls.heatmap_manager.save_panel_heatmaps(
                     glass_id=detail["glass_id"],
                     results=results,

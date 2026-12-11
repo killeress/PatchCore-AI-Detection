@@ -6,8 +6,8 @@ CAPI 熱力圖管理模組
 
 目錄結構:
     {base_dir}/{YYYYMMDD}/{glass_id}/
-        overview_{image_name}.png   — 全圖異常標記總覽
-        heatmap_{image_name}_tile{N}.png — 單一 tile 熱力圖
+        overview_{image_name}.{save_format}   — 全圖異常標記總覽
+        heatmap_{image_name}_tile{N}.{save_format} — 單一 tile 熱力圖
 """
 
 import cv2
@@ -1127,6 +1127,15 @@ class HeatmapManager:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.save_format = save_format.lower()
 
+    def _write_image(self, filepath: Path, image: np.ndarray) -> str:
+        if self.save_format in ("jpg", "jpeg"):
+            ok = cv2.imwrite(str(filepath), image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        else:
+            ok = cv2.imwrite(str(filepath), image)
+        if not ok:
+            raise OSError(f"無法寫入推論圖片 {filepath}")
+        return str(filepath)
+
     @staticmethod
     def _draw_split_color_header(header, info_text, verdict, verdict_color, x=10, y=30, font_scale=0.7):
         """繪製分色 header: 資訊段白色 + verdict 段跟隨判定顏色"""
@@ -1447,9 +1456,7 @@ class HeatmapManager:
             final = _roi_banner(np.vstack([header, composite, label_bar]))
 
             filename = f"heatmap_{image_name}_tile{tile_id}.{self.save_format}"
-            filepath = save_dir / filename
-            cv2.imwrite(str(filepath), final)
-            return str(filepath)
+            return self._write_image(save_dir / filename, final)
 
         # --- Panel 2: Heatmap Overlay ---
         tile_valid_mask = getattr(tile_info, 'mask', None) if tile_info is not None else None
@@ -1825,10 +1832,7 @@ class HeatmapManager:
         final = _roi_banner(np.vstack([header, composite, label_bar]))
 
         filename = f"heatmap_{image_name}_tile{tile_id}.{self.save_format}"
-        filepath = save_dir / filename
-        cv2.imwrite(str(filepath), final)
-
-        return str(filepath)
+        return self._write_image(save_dir / filename, final)
 
     def save_edge_defect_image(
         self,
@@ -2256,10 +2260,7 @@ class HeatmapManager:
         final = np.vstack([header, composite, label_bar])
 
         filename = f"edge_{image_name}_{side}_{edge_index}.{self.save_format}"
-        filepath = save_dir / filename
-        cv2.imwrite(str(filepath), final)
-
-        return str(filepath)
+        return self._write_image(save_dir / filename, final)
 
     def _save_cv_fusion_edge_image(
         self,
@@ -2528,9 +2529,7 @@ class HeatmapManager:
         if return_array:
             return final
         filename = f"edge_cvfusion_{image_name}_{side}_{edge_index}.{self.save_format}"
-        filepath = save_dir / filename
-        cv2.imwrite(str(filepath), final)
-        return str(filepath)
+        return self._write_image(save_dir / filename, final)
 
     def _save_patchcore_edge_image(
         self,
@@ -2847,10 +2846,7 @@ class HeatmapManager:
         if return_array:
             return final
         filename = f"edge_pc_{image_name}_{side}_{edge_index}.{self.save_format}"
-        filepath = save_dir / filename
-        cv2.imwrite(str(filepath), final)
-
-        return str(filepath)
+        return self._write_image(save_dir / filename, final)
 
     def save_overview(
         self,
@@ -2879,12 +2875,9 @@ class HeatmapManager:
             scale = max_dim / max(h, w)
             new_w = int(w * scale)
             new_h = int(h * scale)
-            resized = cv2.resize(overview_image, (new_w, new_h))
-            cv2.imwrite(str(filepath), resized)
-        else:
-            cv2.imwrite(str(filepath), overview_image)
+            overview_image = cv2.resize(overview_image, (new_w, new_h))
 
-        return str(filepath)
+        return self._write_image(filepath, overview_image)
 
     def save_panel_heatmaps(
         self,

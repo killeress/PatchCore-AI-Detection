@@ -75,6 +75,8 @@ chmod +x start_server.sh
 
 The production profile currently defaults to TCP port `7907` and Web port `80`. The actual ports, database path, heatmap path, model list, path mapping, retention policy, and optional integrations are controlled by `server_config.yaml`.
 
+Production inference saves overviews, anomaly tile heatmaps, and edge defect images as JPEG at quality 95. When upgrading a station that keeps its existing `server_config.yaml`, change `heatmap.save_format` from `png` to `jpg` and restart the service. This applies to newly generated inference images. Existing PNGs remain viewable on the record page, and training image formats are unchanged.
+
 For a direct foreground start:
 
 ```bash

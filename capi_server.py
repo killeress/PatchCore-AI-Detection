@@ -1705,6 +1705,22 @@ def results_to_db_data(
 ) -> List[Dict]:
     """將推論結果轉換為資料庫儲存格式"""
     db_images = []
+    heatmap_dir = heatmap_info.get("dir", "")
+    # Multiple runs can reuse this directory. Even an empty files list is
+    # authoritative: skipped or failed writes must not pick up older images.
+    saved_by_stem = (
+        {Path(path).stem: str(path) for path in heatmap_info["files"]}
+        if "files" in heatmap_info else None
+    )
+
+    def saved_path(stem: str) -> str:
+        if saved_by_stem is not None:
+            return saved_by_stem.get(stem, "")
+        if heatmap_dir:  # Older callers supplied only a directory of PNGs.
+            legacy = Path(heatmap_dir) / f"{stem}.png"
+            if legacy.is_file():
+                return str(legacy)
+        return ""
 
     for result in results:
         image_name = result.image_path.stem
@@ -1752,14 +1768,6 @@ def results_to_db_data(
 
         max_score = max((s for _, s, _ in result.anomaly_tiles), default=0.0)
 
-        # 找到對應的 overview heatmap 路徑
-        heatmap_dir = heatmap_info.get("dir", "")
-        overview_path = ""
-        if heatmap_dir:
-            expected = Path(heatmap_dir) / f"overview_{image_name}.png"
-            if expected.exists():
-                overview_path = str(expected)
-
         img_data = {
             "image_path": str(result.image_path),
             "image_name": result.image_path.name,
@@ -1777,7 +1785,7 @@ def results_to_db_data(
             "is_dust_only": is_dust_only,
             "is_bomb": is_bomb,
             "inference_time_ms": result.inference_time * 1000,
-            "heatmap_path": overview_path,
+            "heatmap_path": saved_path(f"overview_{image_name}"),
             "scratch_filter_count": result.scratch_filter_count,
             "mark_text": getattr(result, "mark_text", ""),
             "mark_raw_text": getattr(result, "mark_raw_text", ""),
@@ -1817,12 +1825,6 @@ def results_to_db_data(
 
         # Tile 資料
         for tile, score, anomaly_map in result.anomaly_tiles:
-            tile_hp = ""
-            if heatmap_dir:
-                expected_t = Path(heatmap_dir) / f"heatmap_{image_name}_tile{tile.tile_id}.png"
-                if expected_t.exists():
-                    tile_hp = str(expected_t)
-
             is_below_thr = getattr(tile, 'is_aoi_coord_below_threshold', False)
             img_data["tiles"].append({
                 "tile_id": tile.tile_id,
@@ -1836,7 +1838,7 @@ def results_to_db_data(
                 "bomb_code": tile.bomb_defect_code,
                 "peak_x": tile.anomaly_peak_x,
                 "peak_y": tile.anomaly_peak_y,
-                "heatmap_path": tile_hp,
+                "heatmap_path": saved_path(f"heatmap_{image_name}_tile{tile.tile_id}"),
                 "is_exclude_zone": 1 if tile.is_in_exclude_zone else 0,
                 "is_aoi_coord": 1 if tile.is_aoi_coord_tile else 0,
                 "aoi_defect_code": tile.aoi_defect_code,
@@ -1860,6 +1862,12 @@ def results_to_db_data(
         img_data["edge_defects"] = []
         if hasattr(result, 'edge_defects') and result.edge_defects:
             for i, edge in enumerate(result.edge_defects):
+                edge_path = str(getattr(edge, "_heatmap_path", "") or "")
+                if saved_by_stem is not None:
+                    if edge_path != saved_by_stem.get(Path(edge_path).stem):
+                        edge_path = ""
+                elif not heatmap_dir or not Path(edge_path).is_file():
+                    edge_path = ""
                 img_data["edge_defects"].append({
                     "side": edge.side,
                     "area": int(edge.area),
@@ -1870,7 +1878,7 @@ def results_to_db_data(
                     "max_diff": float(edge.max_diff),
                     "center_x": int(edge.center[0]),
                     "center_y": int(edge.center[1]),
-                    "heatmap_path": getattr(edge, '_heatmap_path', ''),
+                    "heatmap_path": edge_path,
                     "is_dust": 1 if getattr(edge, 'is_suspected_dust_or_scratch', False) else 0,
                     "is_bomb": 1 if getattr(edge, 'is_bomb', False) else 0,
                     "bomb_code": getattr(edge, 'bomb_defect_code', ''),
@@ -2218,7 +2226,7 @@ class CAPIServer:
         heatmap_cfg = self.server_config.get("heatmap", {})
         self.heatmap_manager = HeatmapManager(
             base_dir=heatmap_cfg.get("base_dir", "/data/capi_ai/heatmaps"),
-            save_format=heatmap_cfg.get("save_format", "png"),
+            save_format=heatmap_cfg.get("save_format", "jpg"),
         )
         self.save_overview = heatmap_cfg.get("save_overview", True)
         self.save_tile_detail = heatmap_cfg.get("save_tile_detail", True)

@@ -74,13 +74,13 @@ mes_report:
 # ------------------------------------------------------------
 # 熱力圖儲存
 # ------------------------------------------------------------
-# base_dir         : 熱力圖根目錄，按 yyyy/mm/dd 分層
-# save_format      : png / jpg
+# base_dir         : 熱力圖根目錄，子目錄為 YYYYMMDD/玻璃 ID
+# save_format      : 正式推論圖片預設 jpg（JPEG 品質固定 95），亦可使用 png
 # save_overview    : 是否保存整 panel 總覽圖
 # save_tile_detail : 是否保存每個 NG tile 的細節圖
 heatmap:
   base_dir: /aidata/capi_ai/heatmaps
-  save_format: png
+  save_format: jpg
   save_overview: true
   save_tile_detail: true
 
