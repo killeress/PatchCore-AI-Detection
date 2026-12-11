@@ -1942,6 +1942,8 @@
         <span style="color:var(--text-muted);">~</span>
         <input type="date" id="inf_endDate">
         <button class="search-btn" onclick="inferenceTab.customFilter()">查詢</button>
+        <span id="inf_refreshCountdown" data-seconds="{{ auto_refresh_seconds|default(0) }}"
+              role="timer" style="color:var(--text-muted); font-variant-numeric:tabular-nums;" hidden></span>
     </div>
 
     <!-- Loading -->
@@ -4040,9 +4042,7 @@
     function switchTopTab(tabName) {
         document.querySelectorAll('.top-tab').forEach(t => t.classList.toggle('active', t.dataset.topTab === tabName));
         document.querySelectorAll('.top-tab-content').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tabName));
-        if (tabName === 'inference' && !inferenceTab._loaded) {
-            inferenceTab.quickFilter('today');
-        }
+        inferenceTab.setActive(tabName === 'inference');
         if (tabName === 'mes' && !mesReportTab._loaded) {
             mesReportTab.quickFilter('today');
         }
@@ -4060,6 +4060,12 @@
     const inferenceTab = (function () {
         let _loaded = false;
         let trendChart = null, distChart = null, machineChart = null, modelChart = null, errChart = null;
+        const countdown = document.getElementById('inf_refreshCountdown');
+        const intervalMs = Number(countdown.dataset.seconds) * 1000;
+        const startInput = document.getElementById('inf_startDate');
+        const endInput = document.getElementById('inf_endDate');
+        let preset = 'today', applied = { start: '', end: '' };
+        let active = false, timer = null, nextRefresh = 0, pending = null;
 
         const _darkScales = {
             x: { ticks: { color: '#64748b' }, grid: { color: 'rgba(148,163,184,0.1)' } },
@@ -4105,59 +4111,106 @@
         }
 
         function quickFilter(range) {
-            document.querySelectorAll('.inf-date-bar .quick-btn').forEach(b => b.classList.toggle('active', b.dataset.range === range));
-            const { start, end } = _getDateRange(range);
-            document.getElementById('inf_startDate').value = start;
-            document.getElementById('inf_endDate').value = end;
-            loadData(start, end);
+            document.querySelectorAll('#tab-inference .quick-btn').forEach(b => b.classList.toggle('active', b.dataset.range === range));
+            preset = range;
+            applied = _getDateRange(range);
+            startInput.value = applied.start;
+            endInput.value = applied.end;
+            loadData(applied.start, applied.end);
         }
 
         function customFilter() {
-            document.querySelectorAll('.inf-date-bar .quick-btn').forEach(b => b.classList.remove('active'));
-            const start = document.getElementById('inf_startDate').value;
-            const end = document.getElementById('inf_endDate').value;
-            loadData(start, end);
+            document.querySelectorAll('#tab-inference .quick-btn').forEach(b => b.classList.remove('active'));
+            preset = null;
+            applied = { start: startInput.value, end: endInput.value };
+            loadData(applied.start, applied.end);
         }
 
-        function loadData(startDate, endDate) {
+        function reloadApplied() {
+            if (preset) {
+                const editing = startInput.value !== applied.start || endInput.value !== applied.end;
+                applied = _getDateRange(preset);
+                if (!editing) {
+                    startInput.value = applied.start;
+                    endInput.value = applied.end;
+                }
+            }
+            loadData(applied.start, applied.end, _loaded);
+        }
+
+        function tick() {
+            if (!active || document.hidden) return;
+            const remaining = Math.max(0, Math.ceil((nextRefresh - Date.now()) / 1000));
+            if (!pending && !remaining) reloadApplied();
+            countdown.textContent = pending ? '更新中…' : '距下次刷新 '
+                + String(Math.floor(remaining / 60)).padStart(2, '0') + ':' + String(remaining % 60).padStart(2, '0');
+        }
+
+        function updateTimer() {
+            clearInterval(timer);
+            timer = null;
+            countdown.hidden = !intervalMs || !active || document.hidden;
+            if (!countdown.hidden) {
+                tick();
+                timer = setInterval(tick, 1000);
+            }
+        }
+
+        function setActive(value) {
+            active = value;
+            if (active && !_loaded && !pending) reloadApplied();
+            updateTimer();
+        }
+
+        if (intervalMs) document.addEventListener('visibilitychange', updateTimer);
+
+        async function loadData(startDate, endDate, background = false) {
+            if (pending) pending.abort();
+            const request = new AbortController();
+            pending = request;
             const loading = document.getElementById('inf_loading');
             const historyNote = document.getElementById('inf_historyNote');
-            historyNote.textContent = '';
-            historyNote.style.display = 'none';
-            loading.textContent = '載入中...';
-            loading.style.display = 'block';
-            ['inf_statsGrid', 'inf_chartsRow1', 'inf_chartsRow2', 'inf_chartsRow3'].forEach(id => {
-                document.getElementById(id).style.display = 'none';
-            });
+            const panels = ['inf_statsGrid', 'inf_chartsRow1', 'inf_chartsRow2', 'inf_chartsRow3'];
+            if (!background) {
+                _loaded = false;
+                historyNote.style.display = 'none';
+                loading.textContent = '載入中...';
+                loading.style.display = 'block';
+                panels.forEach(id => { document.getElementById(id).style.display = 'none'; });
+            }
 
             const qp = new URLSearchParams();
             if (startDate) qp.set('start_date', startDate);
             if (endDate) qp.set('end_date', endDate);
 
-            fetch('/api/ric/inference-stats?' + qp.toString())
-                .then(r => r.json())
-                .then(data => {
-                    if (!data.success) { loading.textContent = '載入失敗: ' + (data.error || ''); return; }
-                    loading.style.display = 'none';
-                    _loaded = true;
-                    renderCards(data.summary);
-                    renderCharts(data);
-                    renderCrossMatrix(data.cross_matrix);
-                    ['inf_statsGrid', 'inf_chartsRow1', 'inf_chartsRow2', 'inf_chartsRow3'].forEach(id => {
-                        document.getElementById(id).style.display = '';
-                    });
-                    if (data.history && data.history.initialized_at) {
-                        historyNote.textContent = '歷史統計獨立保存，清除推論明細不影響總數及 OK／NG 比率。'
-                            + '啟用時間：' + data.history.initialized_at
-                            + '；已補入啟用時仍留存的紀錄，啟用前已刪除的資料無法自動還原。';
-                        historyNote.style.display = 'block';
-                    }
-                })
-                .catch(err => {
-                    historyNote.textContent = '';
-                    historyNote.style.display = 'none';
-                    loading.textContent = '載入失敗: ' + err.message;
-                });
+            try {
+                const response = await fetch('/api/ric/inference-stats?' + qp, { signal: request.signal, cache: 'no-store' });
+                const data = await response.json();
+                if (pending !== request) return;
+                if (!data.success) throw new Error(data.error || '無法取得推論統計');
+                loading.style.display = 'none';
+                panels.forEach(id => { document.getElementById(id).style.display = ''; });
+                renderCards(data.summary);
+                renderCharts(data);
+                renderCrossMatrix(data.cross_matrix, startDate, endDate);
+                historyNote.style.display = 'none';
+                if (data.history && data.history.initialized_at) {
+                    historyNote.textContent = '歷史統計獨立保存，清除推論明細不影響總數及 OK／NG 比率。'
+                        + '啟用時間：' + data.history.initialized_at
+                        + '；已補入啟用時仍留存的紀錄，啟用前已刪除的資料無法自動還原。';
+                    historyNote.style.display = 'block';
+                }
+                _loaded = true;
+            } catch (err) {
+                if (pending !== request) return;
+                loading.textContent = (background ? '更新失敗，顯示上次結果：' : '載入失敗：') + err.message;
+                loading.style.display = 'block';
+            } finally {
+                if (pending === request) {
+                    pending = null;
+                    nextRefresh = Date.now() + intervalMs;
+                }
+            }
         }
 
         function renderCards(s) {
@@ -4434,10 +4487,7 @@
             });
         }
 
-        function renderCrossMatrix(cm) {
-            // 取得當前日期篩選，組成搜尋頁面的 URL 參數
-            const sd = document.getElementById('inf_startDate').value;
-            const ed = document.getElementById('inf_endDate').value;
+        function renderCrossMatrix(cm, sd, ed) {
             let dateParams = '';
             if (sd) dateParams += '&start_date=' + sd;
             if (ed) dateParams += '&end_date=' + ed;
@@ -4468,7 +4518,7 @@
                 </div>`;
         }
 
-        return { get _loaded() { return _loaded; }, quickFilter, customFilter, loadData, renderCards, renderCharts, renderCrossMatrix };
+        return { setActive, quickFilter, customFilter };
     })();
 
     const mesReportTab = (function () {
@@ -5815,7 +5865,7 @@
     } else if (initialParams.get('tab') === 'side-statistics') {
         switchTopTab('side-statistics');
     } else {
-        inferenceTab.quickFilter('today');
+        switchTopTab('inference');
     }
 </script>
 

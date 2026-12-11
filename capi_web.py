@@ -2044,6 +2044,13 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _auto_refresh_seconds(query: dict, *, default: int) -> int:
+    values = query.get("auto_refresh")
+    if not values:
+        return default
+    return max(60, min(_as_int(values[0], 300), 3600))
+
+
 def _as_float(value: Any, default: float = 0.0) -> float:
     try:
         return float(value)
@@ -5422,12 +5429,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             page = max(1, page)
         except (ValueError, TypeError):
             page = 1
-        default_refresh_seconds = 300
-        try:
-            auto_refresh_seconds = int(query.get("auto_refresh", [default_refresh_seconds])[0])
-        except (ValueError, TypeError, IndexError):
-            auto_refresh_seconds = default_refresh_seconds
-        auto_refresh_seconds = max(60, min(auto_refresh_seconds, 3600))
+        auto_refresh_seconds = _auto_refresh_seconds(query, default=300)
 
         offset = (page - 1) * limit
         records, total_count = self.db.query_paged(limit, offset) if self.db else ([], 0)
@@ -7887,7 +7889,10 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         """人工檢驗 (RIC) 比對報表頁面"""
         batches = self.db.get_ric_batches() if self.db else []
         template = self.jinja_env.get_template("ric_report.html")
-        html = template.render(request_path=path, batches=batches)
+        html = template.render(
+            request_path=path, batches=batches,
+            auto_refresh_seconds=_auto_refresh_seconds(query, default=0),
+        )
         self._send_response(200, html)
 
     def _handle_within_spec_report_page(self, query: dict, path: str):
