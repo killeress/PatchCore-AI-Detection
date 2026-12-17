@@ -1,0 +1,1165 @@
+#trend-section {
+    container-type: inline-size;
+    margin-top: 26px;
+    box-sizing: border-box;
+}
+#trend-section .trend-panel {
+    --paper: var(--surface);
+    --wash: var(--surface-soft);
+    --txt: var(--text);
+    --sub: var(--heading-soft);
+    --hair: #e7edf3;
+    --accent: var(--primary);
+    --active: #105a8d;
+    --on: #fff;
+    --sel: #e9f4fc;
+    --aoi: #b95b0a;
+    --ai: #007e79;
+    --qty: #286bb8;
+    --mutebar: #9ebee4;
+    --ref: #65788d;
+    --guide: #215374;
+    --read: 154px;
+    --px: 18px;
+    --track: 115px;
+    color: var(--txt);
+    background: var(--paper);
+    border: 1px solid var(--line);
+    font:
+        14px/1.45 Inter,
+        "Segoe UI",
+        "Noto Sans TC",
+        "Microsoft JhengHei",
+        sans-serif;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0;
+    border-radius: 16px;
+    text-align: start;
+    box-shadow: var(--shadow);
+}
+:root[data-theme="dark"] #trend-section .trend-panel {
+    --hair: #263b4d;
+    --active: #a2dafe;
+    --on: #062739;
+    --sel: #123650;
+    --aoi: #ffb165;
+    --ai: #4ed5c5;
+    --qty: #85bdff;
+    --mutebar: #456d9c;
+    --ref: #adc1d4;
+    --guide: #aed3ec;
+}
+#trend-section .trend-panel [hidden] {
+    display: none !important;
+}
+#trend-section .trend-panel button,
+#trend-section .trend-panel select {
+    appearance: none;
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+    margin: 0;
+    color: inherit;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+    min-width: 0;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+#trend-section .trend-panel button:disabled {
+    opacity: 0.33;
+    cursor: default;
+}
+#trend-section .trend-panel button:not(:disabled):hover {
+    background: var(--sel);
+    color: var(--accent);
+}
+#trend-section .trend-panel svg {
+    display: block;
+    max-width: 100%;
+    font: inherit;
+}
+#trend-section .trend-panel button svg,
+#trend-section .trend-line svg {
+    width: 17px;
+    height: 17px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+}
+#trend-section .trend-top,
+#trend-section .trend-controls,
+#trend-section .trend-foot,
+#trend-section .trend-fields,
+#trend-section .trend-nav,
+#trend-section .trend-step,
+#trend-section .trend-title-line,
+#trend-section .trend-sub,
+#trend-section .trend-scope,
+#trend-section .trend-sums {
+    display: flex;
+    align-items: center;
+}
+#trend-section .trend-top,
+#trend-section .trend-controls,
+#trend-section .trend-foot {
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+#trend-section .trend-top {
+    padding: 16px var(--px) 13px;
+}
+#trend-section .trend-title-line {
+    gap: 7px;
+    flex-wrap: wrap;
+}
+#trend-section .trend-title h2 {
+    font-family: inherit;
+    font-size: 21px;
+    line-height: 1.3;
+    font-weight: 700;
+    letter-spacing: 0.015em;
+    color: var(--txt);
+    margin: 0;
+}
+#trend-section .trend-status {
+    font-size: 11.5px;
+    color: var(--sub);
+    background: var(--wash);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-weight: 500;
+}
+#trend-section .trend-sub {
+    font-size: 12px;
+    gap: 7px;
+    color: var(--sub);
+    margin-top: 4px;
+}
+#trend-section .trend-sub b {
+    font-weight: 650;
+    color: var(--accent);
+}
+#trend-section .trend-modes,
+#trend-section .trend-shift {
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+    flex: none;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--wash);
+    border: 1px solid var(--line);
+}
+#trend-section .trend-modes button,
+#trend-section .trend-shift button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-height: 32px;
+    padding: 0 11px;
+    color: var(--sub);
+    font-size: 13px;
+}
+#trend-section .trend-panel .trend-modes button[aria-pressed="true"],
+#trend-section .trend-panel .trend-modes button[aria-pressed="true"]:hover {
+    background: var(--active);
+    color: var(--on);
+}
+#trend-section .trend-controls {
+    margin: 0 var(--px);
+    padding: 5px 0 12px;
+    border-bottom: 1px solid var(--line);
+}
+#trend-section .trend-ranges,
+#trend-section .trend-preset,
+#trend-section .trend-scale,
+#trend-section .trend-calendar,
+#trend-section .trend-apply,
+#trend-section .trend-date-info {
+    display: flex;
+    align-items: center;
+}
+#trend-section .trend-ranges {
+    margin: 0 var(--px);
+    padding: 11px 0 7px;
+    border-top: 1px solid var(--line);
+    justify-content: space-between;
+    gap: 7px;
+    flex-wrap: wrap;
+}
+#trend-section .trend-preset {
+    gap: 5px;
+}
+#trend-section .trend-preset button,
+#trend-section .trend-calendar button,
+#trend-section .trend-scale button {
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 32px;
+    font-size: 13px;
+    color: var(--sub);
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+}
+#trend-section .trend-preset button[aria-pressed="true"],
+#trend-section .trend-preset button[aria-expanded="true"] {
+    background: var(--sel);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 700;
+}
+#trend-section .trend-preset .trend-custom svg {
+    width: 15px;
+    height: 15px;
+    margin-right: 5px;
+}
+#trend-section .trend-scale {
+    font-size: 12px;
+    gap: 10px;
+    color: var(--sub);
+}
+#trend-section .trend-scale button {
+    padding: 0 9px;
+    color: var(--accent);
+    background: var(--wash);
+    font-size: 12.5px;
+}
+#trend-section .trend-calendar {
+    margin: 4px var(--px) 9px;
+    align-items: end;
+    gap: 9px 12px;
+    background: var(--wash);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px;
+    flex-wrap: wrap;
+}
+#trend-section .trend-calendar label {
+    display: grid;
+    gap: 4px;
+    color: var(--sub);
+    font-size: 12px;
+    font-weight: 600;
+    flex: 1 1 145px;
+    min-width: 0;
+}
+#trend-section .trend-calendar input {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--txt);
+    font: inherit;
+    font-weight: 500;
+    font-size: 14px;
+    width: 100%;
+    min-width: 0;
+    min-height: 36px;
+    padding: 5px 8px;
+}
+#trend-section .trend-calendar button {
+    min-height: 36px;
+    padding: 0 15px;
+    background: var(--paper);
+}
+#trend-section .trend-calendar button.trend-confirm {
+    background: var(--active);
+    color: var(--on);
+    border-color: var(--active);
+}
+#trend-section .trend-apply {
+    gap: 7px;
+    justify-content: flex-end;
+    margin-left: auto;
+}
+#trend-section .trend-date-info {
+    width: 100%;
+    justify-content: space-between;
+    gap: 4px;
+    color: var(--sub);
+    font-size: 12px;
+    flex-wrap: wrap;
+}
+#trend-section .trend-date-info b {
+    font-weight: 600;
+    color: var(--accent);
+}
+#trend-section .trend-invalid {
+    width: 100%;
+    color: var(--red);
+    font-weight: 600;
+    font-size: 13px;
+}
+#trend-section .trend-nav {
+    min-width: 0;
+}
+#trend-section .trend-now {
+    white-space: nowrap;
+}
+#trend-section .trend-fields,
+#trend-section .trend-nav {
+    gap: 12px;
+}
+#trend-section .trend-line {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+#trend-section .trend-line select,
+#trend-section .trend-count {
+    text-overflow: ellipsis;
+    padding: 0 31px 0 12px;
+    display: flex;
+    align-items: center;
+    height: 35px;
+    width: clamp(126px, 15vw, 220px);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    color: var(--txt);
+    font-size: 14px;
+    font-weight: 650;
+    background: var(--paper);
+}
+#trend-section .trend-line svg {
+    position: absolute;
+    right: 9px;
+    color: var(--sub);
+    pointer-events: none;
+}
+#trend-section .trend-count {
+    background: var(--sel);
+    color: var(--accent);
+    border: 0;
+    justify-content: center;
+    padding: 0;
+}
+#trend-section .trend-shift {
+    padding: 2px;
+    border-radius: 8px;
+}
+#trend-section .trend-shift button {
+    min-height: 29px;
+    padding: 0 10px;
+    font-size: 12.5px;
+}
+#trend-section .trend-panel .trend-shift button[aria-pressed="true"] {
+    color: var(--accent);
+    background: var(--paper);
+    box-shadow: 0 1px 3px rgba(24, 62, 88, 0.17);
+}
+#trend-section .trend-step {
+    gap: 4px;
+}
+#trend-section .trend-step button {
+    width: 30px;
+    height: 30px;
+    display: grid;
+    place-items: center;
+    border: 1px solid var(--line);
+    color: var(--accent);
+    border-radius: 8px;
+}
+#trend-section .trend-now {
+    min-width: 88px;
+    text-align: center;
+    color: var(--accent);
+    font-weight: 700;
+}
+#trend-section .trend-previous {
+    color: var(--sub);
+    font-size: 12px;
+    white-space: nowrap;
+}
+#trend-section .trend-panel .trend-period {
+    font-size: 12.5px;
+    padding: 7px 9px;
+    border: 1px solid var(--line);
+    color: var(--sub);
+    border-radius: 8px;
+}
+#trend-section .trend-panel .trend-period[aria-pressed="true"] {
+    color: var(--accent);
+    background: var(--sel);
+    border-color: var(--accent);
+}
+#trend-section .trend-overview {
+    padding: 0 var(--px) 12px;
+}
+#trend-section .trend-strip,
+#trend-section .trend-axis-line {
+    display: grid;
+    align-items: center;
+    grid-template-columns: var(--read) minmax(0, 1fr);
+}
+#trend-section .trend-strip + .trend-strip {
+    border-top: 1px solid var(--hair);
+}
+#trend-section .trend-strip {
+    padding: 10px 0;
+}
+#trend-section .trend-strip:last-child {
+    padding-bottom: 0;
+}
+#trend-section .trend-read {
+    position: relative;
+    min-width: 0;
+}
+#trend-section .trend-metric {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--txt);
+    line-height: 1.35;
+}
+#trend-section .trend-metric:before,
+#trend-section .trend-column:before {
+    content: "";
+    width: 4px;
+    height: 13px;
+    border-radius: 3px;
+    background: var(--ink);
+    display: block;
+    flex: none;
+}
+#trend-section .trend-metric button {
+    width: 26px;
+    height: 26px;
+    display: grid;
+    place-items: center;
+    color: var(--sub);
+}
+#trend-section .trend-metric button svg {
+    width: 14px;
+    height: 14px;
+}
+#trend-section .trend-value {
+    display: flex;
+    gap: 3px;
+    align-items: baseline;
+    margin: 2px 0;
+    white-space: nowrap;
+    font-size: 27px;
+    color: var(--txt);
+    font-weight: 680;
+    line-height: 1.12;
+    letter-spacing: -0.025em;
+}
+#trend-section .trend-value small {
+    font-size: 15px;
+    color: var(--sub);
+    font-weight: 600;
+    letter-spacing: 0;
+}
+#trend-section .trend-change {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.55;
+    color: var(--sub);
+    white-space: nowrap;
+}
+#trend-section .trend-change[data-changed="true"] {
+    color: var(--ink);
+}
+#trend-section .trend-ref {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: var(--sub);
+    white-space: nowrap;
+}
+#trend-section .trend-ref:before {
+    content: "";
+    width: 13px;
+    border-top: 2px dashed var(--ref);
+    flex: none;
+}
+#trend-section .trend-ref b {
+    font-weight: 650;
+}
+#trend-section .trend-chart {
+    height: var(--track);
+    min-width: 0;
+    touch-action: pan-y;
+}
+#trend-section .trend-overview[data-solo="true"] .trend-chart {
+    height: 224px;
+}
+#trend-section .trend-chart svg,
+#trend-section .trend-axis svg,
+#trend-section .trend-mini svg {
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+}
+#trend-section .trend-chart text,
+#trend-section .trend-axis text {
+    font-size: 11.5px;
+    fill: var(--sub);
+    font-weight: 500;
+}
+#trend-section .trend-chart .trend-note {
+    fill: var(--ink);
+    font-size: 12px;
+    font-weight: 650;
+}
+#trend-section .trend-chart .trend-gap {
+    fill: var(--sub);
+    font-size: 11px;
+    font-weight: 600;
+}
+#trend-section .trend-axis {
+    height: 44px;
+    min-width: 0;
+}
+#trend-section .trend-axis-label {
+    font-size: 11.5px;
+    color: var(--sub);
+    align-self: end;
+    padding-bottom: 4px;
+}
+#trend-section .trend-axis .trend-mark {
+    fill: var(--accent);
+    font-weight: 750;
+}
+#trend-section .trend-context {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 24px;
+    font-size: 12px;
+    padding: 12px 0 0;
+    color: var(--sub);
+    border-top: 1px solid var(--hair);
+    margin-top: 8px;
+}
+#trend-section .trend-context strong {
+    font-size: 13px;
+    color: var(--txt);
+    font-weight: 650;
+    margin-left: 5px;
+}
+#trend-section .trend-foot {
+    padding: 12px var(--px);
+    background: var(--wash);
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--sub);
+    gap: 7px;
+}
+#trend-section .trend-scope {
+    gap: 6px;
+}
+#trend-section .trend-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 100%;
+    background: var(--accent);
+    flex: none;
+}
+#trend-section .trend-foot strong {
+    font-weight: 650;
+    color: var(--txt);
+}
+#trend-section .trend-sums {
+    gap: 18px;
+    flex-wrap: wrap;
+}
+#trend-section .trend-sums strong {
+    margin-left: 5px;
+    font-size: 13px;
+}
+#trend-section .trend-matrix {
+    padding: 0 var(--px) 10px;
+}
+#trend-section .trend-matrix table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    font: inherit;
+    text-align: left;
+    color: inherit;
+}
+#trend-section .trend-matrix th,
+#trend-section .trend-matrix td {
+    padding: 10px 8px;
+    border: 0;
+    border-bottom: 1px solid var(--hair);
+    vertical-align: middle;
+}
+#trend-section .trend-matrix thead th {
+    font-size: 12px;
+    color: var(--sub);
+    font-weight: 600;
+}
+#trend-section .trend-matrix thead th:first-child {
+    width: 106px;
+}
+#trend-section .trend-matrix thead button.trend-column {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+    justify-content: flex-start;
+    color: var(--sub);
+    font-size: 12.5px;
+    font-weight: 600;
+    min-height: 30px;
+}
+#trend-section .trend-matrix .trend-column small {
+    color: var(--sub);
+    font-size: 13px;
+    font-weight: 600;
+}
+#trend-section .trend-matrix .trend-column .trend-short {
+    display: none;
+}
+#trend-section .trend-matrix thead th:not([aria-sort="none"]) .trend-column,
+#trend-section .trend-matrix thead th:not([aria-sort="none"]) small {
+    color: var(--accent);
+}
+#trend-section .trend-matrix .trend-average > * {
+    background: var(--sel);
+}
+#trend-section .trend-matrix tbody tr:last-child > * {
+    border-bottom: none;
+}
+#trend-section .trend-matrix tbody tr:hover > * {
+    background: var(--wash);
+}
+#trend-section .trend-matrix th button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    min-height: 42px;
+    gap: 3px;
+    font-size: 13px;
+    color: var(--accent);
+}
+#trend-section .trend-matrix th button svg {
+    width: 14px;
+    height: 14px;
+}
+#trend-section .trend-spark {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    justify-content: space-between;
+}
+#trend-section .trend-mini {
+    height: 40px;
+    flex: 1;
+    min-width: 0;
+    touch-action: pan-y;
+}
+#trend-section .trend-spark b {
+    font-size: 13px;
+    font-weight: 650;
+    min-width: 51px;
+    text-align: right;
+}
+#trend-section .trend-matrix caption {
+    caption-side: bottom;
+    text-align: left;
+    font-size: 11.5px;
+    color: var(--sub);
+    padding: 6px 0 2px;
+}
+#trend-section .trend-assist {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+@container (min-width:820px) {
+    #trend-section .trend-panel {
+        --read: 172px;
+        --px: 23px;
+    }
+    #trend-section .trend-modes button {
+        padding: 0 15px;
+        font-size: 14px;
+        min-height: 35px;
+    }
+    #trend-section .trend-ref,
+    #trend-section .trend-change,
+    #trend-section .trend-previous {
+        font-size: 13px;
+    }
+    #trend-section .trend-value {
+        font-size: 30px;
+    }
+    #trend-section .trend-metric {
+        font-size: 14px;
+    }
+    #trend-section .trend-sums {
+        gap: 26px;
+    }
+    #trend-section .trend-matrix th,
+    #trend-section .trend-matrix td {
+        padding: 11px 13px;
+    }
+    #trend-section .trend-matrix thead th:first-child {
+        width: 132px;
+    }
+    #trend-section .trend-spark b {
+        font-size: 14px;
+        min-width: 54px;
+    }
+}
+@container (max-width:660px) {
+    #trend-section .trend-preset button {
+        padding: 0 9px;
+    }
+    #trend-section .trend-preset .trend-custom span {
+        display: none;
+    }
+    #trend-section .trend-scale {
+        gap: 7px;
+    }
+    #trend-section .trend-panel .trend-now {
+        font-size: 13px;
+    }
+    #trend-section .trend-panel .trend-previous {
+        font-size: 11.5px;
+    }
+    #trend-section .trend-calendar label {
+        flex-basis: 135px;
+    }
+    #trend-section .trend-panel {
+        --px: 13px;
+        --read: 136px;
+    }
+    #trend-section .trend-top {
+        align-items: flex-start;
+    }
+    #trend-section .trend-modes button {
+        padding: 0 9px;
+    }
+    #trend-section .trend-modes button svg {
+        display: none;
+    }
+    #trend-section .trend-fields,
+    #trend-section .trend-nav {
+        gap: 7px;
+    }
+    #trend-section .trend-shift button {
+        padding: 0 8px;
+    }
+    #trend-section .trend-step {
+        gap: 2px;
+    }
+    #trend-section .trend-line select,
+    #trend-section .trend-count {
+        width: 112px;
+        padding-left: 8px;
+    }
+    #trend-section .trend-count {
+        padding: 0;
+    }
+    #trend-section .trend-spark {
+        flex-direction: column;
+        gap: 4px;
+    }
+    #trend-section .trend-mini {
+        width: 100%;
+        height: 34px;
+        flex: none;
+    }
+    #trend-section .trend-spark b {
+        text-align: center;
+    }
+    #trend-section .trend-matrix thead th:first-child {
+        width: 88px;
+    }
+    #trend-section .trend-matrix thead button.trend-column {
+        justify-content: center;
+        gap: 4px;
+    }
+    #trend-section .trend-matrix th,
+    #trend-section .trend-matrix td {
+        padding: 8px 5px;
+    }
+    #trend-section .trend-sums {
+        gap: 6px 12px;
+    }
+}
+@container (max-width:560px) {
+    #trend-section .trend-ranges {
+        padding: 9px 0 4px;
+    }
+    #trend-section .trend-preset,
+    #trend-section .trend-scale {
+        width: 100%;
+        justify-content: space-between;
+    }
+    #trend-section .trend-preset button {
+        flex: 1;
+        padding: 0 6px;
+        font-size: 12.5px;
+    }
+    #trend-section .trend-preset .trend-custom {
+        flex: 1.4;
+    }
+    #trend-section .trend-scale button {
+        padding: 0 8px;
+        min-height: 28px;
+    }
+    #trend-section .trend-calendar {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+    }
+    #trend-section .trend-calendar input {
+        padding: 4px;
+        font-size: 13px;
+    }
+    #trend-section .trend-apply,
+    #trend-section .trend-invalid,
+    #trend-section .trend-date-info {
+        grid-column: 1/-1;
+    }
+    #trend-section .trend-date-info {
+        grid-row: 2;
+        font-size: 11.5px;
+    }
+    #trend-section .trend-top {
+        padding: 12px var(--px) 10px;
+        gap: 9px;
+    }
+    #trend-section .trend-title {
+        display: flex;
+        justify-content: space-between;
+        width: 100%;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 4px;
+    }
+    #trend-section .trend-title h2 {
+        font-size: 18px;
+    }
+    #trend-section .trend-sub {
+        margin-top: 0;
+        font-size: 11px;
+        gap: 4px;
+    }
+    #trend-section .trend-modes {
+        width: 100%;
+    }
+    #trend-section .trend-modes button,
+    #trend-section .trend-shift button {
+        flex: 1;
+    }
+    #trend-section .trend-controls {
+        padding: 9px 0;
+        gap: 9px;
+    }
+    #trend-section .trend-fields,
+    #trend-section .trend-nav {
+        justify-content: space-between;
+        width: 100%;
+    }
+    #trend-section .trend-shift {
+        flex: 1;
+        max-width: 220px;
+    }
+    #trend-section .trend-strip,
+    #trend-section .trend-axis-line {
+        display: block;
+    }
+    #trend-section .trend-read {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        align-items: center;
+        gap: 1px 6px;
+    }
+    #trend-section .trend-metric {
+        font-size: 13px;
+    }
+    #trend-section .trend-value {
+        font-size: 22px;
+        justify-self: end;
+    }
+    #trend-section .trend-ref {
+        margin: 0;
+        grid-column: 1;
+        grid-row: 2;
+        font-size: 11px;
+    }
+    #trend-section .trend-change {
+        justify-self: end;
+        grid-column: 2;
+        grid-row: 2;
+        font-size: 11.5px;
+    }
+    #trend-section .trend-axis-label {
+        display: none;
+    }
+    #trend-section .trend-chart {
+        height: calc(var(--track) - 22px);
+        margin-top: 3px;
+    }
+    #trend-section .trend-strip {
+        padding: 8px 0;
+    }
+    #trend-section .trend-sums {
+        width: 100%;
+        justify-content: space-between;
+        font-size: 11.5px;
+        gap: 5px;
+    }
+    #trend-section .trend-sums strong {
+        font-size: 12px;
+        margin-left: 3px;
+    }
+    #trend-section .trend-matrix thead th:first-child {
+        width: 72px;
+    }
+    #trend-section .trend-matrix th button {
+        font-size: 12px;
+    }
+    #trend-section .trend-matrix th button svg {
+        display: none;
+    }
+    #trend-section .trend-matrix thead th {
+        font-size: 11px;
+    }
+    #trend-section .trend-matrix th,
+    #trend-section .trend-matrix td {
+        padding: 8px 3px;
+    }
+    #trend-section .trend-matrix thead button.trend-column {
+        font-size: 11.5px;
+        gap: 3px;
+    }
+    #trend-section .trend-matrix .trend-column .trend-short {
+        display: inline;
+    }
+    #trend-section .trend-matrix .trend-column .trend-long {
+        display: none;
+    }
+    #trend-section .trend-column:before {
+        height: 3px;
+        width: 11px;
+    }
+    #trend-section .trend-spark b {
+        font-size: 12px;
+    }
+}
+@container (max-width:390px) {
+    #trend-section .trend-preset {
+        gap: 4px;
+    }
+    #trend-section .trend-preset button {
+        padding: 0 3px;
+        font-size: 12px;
+    }
+    #trend-section .trend-calendar {
+        display: flex;
+        align-items: stretch;
+        padding: 10px;
+    }
+    #trend-section .trend-calendar label {
+        flex-basis: 100%;
+        display: grid;
+        grid-template-columns: 60px 1fr;
+        align-items: center;
+    }
+    #trend-section .trend-calendar input {
+        font-size: 14px;
+        padding: 4px 7px;
+    }
+    #trend-section .trend-date-info {
+        order: 2;
+    }
+    #trend-section .trend-apply {
+        order: 4;
+    }
+    #trend-section .trend-invalid {
+        order: 3;
+    }
+    #trend-section .trend-panel .trend-previous {
+        font-size: 11px;
+    }
+    #trend-section .trend-panel {
+        --px: 10px;
+    }
+    #trend-section .trend-title-line {
+        gap: 7px;
+    }
+    #trend-section .trend-modes button {
+        font-size: 12.5px;
+        padding: 0 4px;
+    }
+    #trend-section .trend-sub {
+        width: 100%;
+    }
+    #trend-section .trend-shift button {
+        padding: 0 5px;
+    }
+    #trend-section .trend-matrix thead th:first-child {
+        width: 58px;
+    }
+    #trend-section .trend-column:before {
+        display: none;
+    }
+    #trend-section .trend-sums span {
+        display: flex;
+        flex-direction: column;
+    }
+    #trend-section .trend-sums strong {
+        margin: 0;
+    }
+    #trend-section .trend-axis text {
+        font-size: 11px;
+    }
+}
+@media (pointer: coarse) {
+    #trend-section .trend-panel .trend-ranges button,
+    #trend-section .trend-panel .trend-calendar button,
+    #trend-section .trend-panel .trend-calendar input {
+        min-height: 44px;
+    }
+    #trend-section .trend-panel .trend-calendar input {
+        font-size: 16px;
+    }
+    #trend-section .trend-now {
+        min-width: 0;
+        margin: 0 3px;
+    }
+    #trend-section .trend-panel .trend-controls button,
+    #trend-section .trend-panel .trend-modes button,
+    #trend-section .trend-panel .trend-line select,
+    #trend-section .trend-panel .trend-count,
+    #trend-section .trend-panel .trend-matrix th button {
+        min-height: 44px;
+    }
+    #trend-section .trend-step button {
+        width: 44px;
+    }
+    #trend-section .trend-metric button {
+        position: relative;
+    }
+    #trend-section .trend-metric button:after {
+        content: "";
+        position: absolute;
+        inset: -9px;
+    }
+}
+#trend-section .trend-panel {
+    min-width: 0;
+}
+#trend-section .trend-panel :focus-visible {
+    outline: 3px solid var(--primary);
+    outline-offset: 2px;
+}
+#trend-section .trend-panel .trend-reload {
+    font-size: 12px;
+    color: var(--accent);
+    padding: 5px 7px;
+    border: 1px solid var(--line);
+}
+#trend-section .trend-info {
+    font-size: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 10px var(--px);
+    color: var(--sub);
+}
+#trend-section .trend-chart,
+#trend-section .trend-axis {
+    cursor: crosshair;
+}
+#trend-section .trend-mini {
+    cursor: pointer;
+}
+#trend-section .trend-scope {
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+}
+#trend-section .trend-status[data-incomplete="true"] {
+    color: var(--amber);
+}
+#trend-section .trend-status:empty {
+    display: none;
+}
+#trend-section .trend-matrix th button span {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
+}
+#trend-section .trend-matrix .trend-incomplete {
+    color: var(--amber);
+}
+#trend-issues {
+    display: flex;
+    flex-wrap: wrap;
+    list-style: none;
+    gap: 4px 14px;
+    padding: 9px var(--px);
+    margin: 0;
+    color: var(--amber);
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+}
+#trend-empty {
+    margin: 0;
+    padding: 44px var(--px);
+    text-align: center;
+    color: var(--sub);
+}
+@container (max-width:420px) {
+    #trend-section .trend-nav {
+        flex-wrap: wrap;
+    }
+    #trend-section .trend-line select {
+        width: 96px;
+    }
+    #trend-section .trend-count {
+        width: auto;
+        padding: 0 7px;
+    }
+    #trend-section .trend-sums span {
+        display: flex;
+        flex-direction: column;
+    }
+}
+@container (max-width:310px) {
+    #trend-section .trend-preset .trend-custom svg {
+        display: none;
+    }
+    #trend-section .trend-grain {
+        font-size: 11px;
+    }
+    #trend-section .trend-scale {
+        flex-wrap: wrap;
+    }
+    #trend-section .trend-matrix th button,
+    #trend-section .trend-matrix thead button.trend-column {
+        font-size: 11px;
+    }
+    #trend-section .trend-matrix th,
+    #trend-section .trend-matrix td {
+        padding: 7px 1px;
+    }
+    #trend-section .trend-matrix thead th:first-child {
+        width: 52px;
+    }
+}

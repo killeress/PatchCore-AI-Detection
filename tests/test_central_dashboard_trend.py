@@ -8,86 +8,45 @@ def _read(name):
     return (ROOT / "central_dashboard" / name).read_text(encoding="utf-8")
 
 
-def test_trend_section_and_controls_exist():
-    index_html = _read("index.html")
-    # 趨勢區塊位於歷史班報模式內
-    history_block = index_html.split('id="history-section"', 1)[1]
-    assert 'id="trend-section"' in history_block
-    assert 'id="trend-from"' in index_html
-    assert 'id="trend-to"' in index_html
-    # 班別過濾：白班 / 晚班 / 全部（無「依日期」粒度按鈕）
-    assert 'data-shift-filter="all"' in index_html
-    assert 'data-shift-filter="day"' in index_html
-    assert 'data-shift-filter="night"' in index_html
-    assert "data-granularity" not in index_html
-    # 指標切換：AOI 排片率 / AI 排片率 / 當班投入量
-    assert 'data-metric="aoi"' in index_html
-    assert 'data-metric="ai"' in index_html
-    assert 'data-metric="total"' in index_html
-    assert "當班投入量" in index_html
-    # 線體勾選、畫布、無資料提示、異常線體清單
-    assert 'id="trend-lines"' in index_html
-    assert 'id="trend-canvas"' in index_html
-    assert 'id="trend-empty"' in index_html
-    assert 'id="trend-issues"' in index_html
+def test_history_has_independent_trend_controls():
+    history = _read("index.html").split('id="history-section"', 1)[1]
+    assert history.index('id="history-date"') < history.index('id="trend-section"')
+    trend = history.split('id="trend-section"', 1)[1].split('id="milestones-section"', 1)[0]
+    for view in ("all", "line", "matrix"):
+        assert f'data-view="{view}"' in trend
+    for days in (7, 30, 90, 180):
+        assert f'data-days="{days}"' in trend
+    for shift in ("both", "day", "night"):
+        assert f'data-shift-filter="{shift}"' in trend
+    for name in ("from", "to", "line", "empty", "issues"):
+        assert f'id="trend-{name}"' in trend
+    assert "data-mode=" not in trend
+    assert "data-shift=" not in trend
 
 
-def test_trend_uses_chartjs_bundled_locally():
-    """Chart.js 與 /ric 同款，從本地路徑載入（不走 CDN）。"""
-    index_html = _read("index.html")
-    assert "chart.umd.min.js" in index_html
-    assert "cdn" not in index_html.split("chart.umd.min.js")[0][-200:].lower()
-    # 庫檔已複製進 central_dashboard 資料夾（備援模式可用）
-    assert (ROOT / "central_dashboard" / "chart.umd.min.js").is_file()
+def test_trend_assets_available_offline_and_in_deployment():
+    html = _read("index.html")
+    manifest = (ROOT / "scripts" / "build_deploy_zip.py").read_text(encoding="utf-8")
+    for name in ("chart.umd.min.js", "trend-data.js", "history-trend.js", "history-trend.css"):
+        assert f'"./{name}"' in html
+        assert (ROOT / "central_dashboard" / name).is_file()
+        assert f'"central_dashboard/{name}"' in manifest
+    assert html.index("./trend-data.js") < html.index("./history-trend.js") < html.index("./app.js")
 
 
-def test_chartjs_file_included_in_deploy_package():
-    build = (ROOT / "scripts" / "build_deploy_zip.py").read_text(encoding="utf-8")
-    assert "central_dashboard/chart.umd.min.js" in build
+def test_history_passes_actual_zone_lines_and_completed_shift_to_trend():
+    app = _read("app.js")
+    assert "trend.open(historyLinesForActiveZone(), activeProcessZone)" in app
+    assert "latest: latestCompletedShift(now)" in app
+    assert "trend?.close()" in app
+    assert "api/shift_report/series?from=" in _read("trend-data.js")
 
 
-def test_app_js_trend_behaviors():
-    app_js = _read("app.js")
-    # 線體端批次序列 API
-    assert "api/shift_report/series?from=" in app_js
-    # Chart.js 渲染
-    assert "new Chart(" in app_js
-    # 主要函式
-    assert "initializeTrend" in app_js
-    assert "refreshTrend" in app_js
-    assert "renderTrendChart" in app_js
-    # 班別過濾（白班/晚班/全部）；粒度固定依班別，不做每小時
-    assert "shiftFilter" in app_js
-    assert "granularity" not in app_js
-    # 歷史資料為靜態內容：關閉動畫
-    assert "animation: false" in app_js
-
-
-def test_trend_renders_on_first_ok_line_and_at_completion():
-    """首條成功線體回覆即出圖（不被離線線體的逾時拖住）；
-    離線／未更新線體不觸發重繪；全部完成後再最終渲染一次定稿。"""
-    app_js = _read("app.js")
-    refresh_body = app_js.split("async function refreshTrend", 1)[1]
-    refresh_body = refresh_body.split("function renderTrendIssues", 1)[0]
-    # 一次在單線成功回覆時（entry.status === "ok"），一次在 Promise.all 之後
-    assert refresh_body.count("renderTrendChart()") == 2
-    assert 'entry.status === "ok"' in refresh_body
-    assert "Promise.all" in refresh_body
-
-
-def test_trend_line_colors_generated_without_fixed_palette_limit():
-    """線體顏色不再受限於固定 10 色：用黃金角 HSL 依序產生，線數無上限。"""
-    app_js = _read("app.js")
-    assert "trendLineColor" in app_js
-    # 黃金角色相遞增（約 137.5°），保證相鄰線體顏色有明顯差異
-    assert "137.508" in app_js
-    assert "TREND_COLORS" not in app_js
-    # 異常線體沿用班報文案
-    assert "未更新，請更新線體程式" in app_js
-    assert "離線無法查詢" in app_js
-
-
-def test_trend_styles_exist():
-    styles = _read("styles.css")
-    assert ".trend-lines" in styles
-    assert ".trend-chart-wrap" in styles
+def test_chart_supports_all_three_metrics_and_small_screens():
+    renderer = _read("history-trend.js")
+    styles = _read("history-trend.css")
+    for phrase in ("AOI 排片率", "AI 排片率", "每線每班投入", "區間平均"):
+        assert phrase in renderer
+    for selector in (".trend-chart", ".trend-matrix", ".trend-axis", "@container"):
+        assert selector in styles
+    assert "window.openai" not in renderer

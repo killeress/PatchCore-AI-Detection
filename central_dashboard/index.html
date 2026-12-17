@@ -24,10 +24,13 @@
         })();
     </script>
     <link rel="stylesheet" href="./styles.css">
+    <link rel="stylesheet" href="./history-trend.css">
     <script defer src="./config.js"></script>
     <script defer src="./chart.umd.min.js"></script>
     <script defer src="./milestone-timeline.js"></script>
     <script defer src="./inference-errors.js"></script>
+    <script defer src="./trend-data.js"></script>
+    <script defer src="./history-trend.js"></script>
     <script defer src="./app.js"></script>
 </head>
 <body>
@@ -173,7 +176,7 @@
                         <button type="button" class="history-shift-tab" data-shift="night" aria-pressed="false">晚班</button>
                     </div>
                 </div>
-                <p class="history-note">受線體資料保留 30 天限制，僅可查詢最近 29 天；僅能查詢已結束的班別。</p>
+                <p class="history-note">單班查詢限最近 29 天內已結束的班別。下方歷史趨勢可獨立選擇最長 180 天。</p>
             </div>
 
             <p id="history-range" class="history-range"></p>
@@ -192,50 +195,139 @@
                 </table>
             </div>
 
-            <div id="trend-section" class="trend-section" aria-labelledby="trend-title">
-                <div class="section-heading">
-                    <div>
-                        <p class="eyebrow">TREND</p>
-                        <h2 id="trend-title">歷史趨勢</h2>
-                    </div>
-                </div>
-
-                <div class="history-query-bar trend-query-bar">
-                    <label class="history-field">
-                        <span class="history-field-label">起始日期</span>
-                        <input type="date" id="trend-from">
-                    </label>
-                    <label class="history-field">
-                        <span class="history-field-label">結束日期</span>
-                        <input type="date" id="trend-to">
-                    </label>
-                    <div class="history-field" role="group" aria-label="班別">
-                        <span class="history-field-label">班別</span>
-                        <div id="trend-shift-tabs" class="history-shift-tabs">
-                            <button type="button" class="history-shift-tab" data-shift-filter="all" aria-pressed="true">全部</button>
-                            <button type="button" class="history-shift-tab" data-shift-filter="day" aria-pressed="false">白班</button>
-                            <button type="button" class="history-shift-tab" data-shift-filter="night" aria-pressed="false">晚班</button>
+            <div id="trend-section">
+                <section class="trend-panel" aria-labelledby="trend-title">
+                    <header class="trend-top">
+                        <div class="trend-title">
+                            <div class="trend-title-line">
+                                <h2 id="trend-title">歷史趨勢</h2>
+                                <span class="trend-status" role="status"></span>
+                                <button type="button" class="trend-reload">重新查詢</button>
+                            </div>
+                            <div class="trend-sub">
+                                <b class="trend-zone"></b>
+                                <span>·</span>
+                                <span class="trend-dates"></span>
+                            </div>
+                        </div>
+                        <nav class="trend-modes" aria-label="檢視方式">
+                            <button type="button" data-view="all" aria-pressed="true">
+                                <svg viewBox="0 0 20 20" aria-hidden="true">
+                                    <path d="M3 15h14M4 11l4-5 4 3 4-6M4 7v0m4 4v0m4 1v0m4-4v0" />
+                                </svg>
+                                全線平均
+                            </button>
+                            <button type="button" data-view="line" aria-pressed="false">
+                                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 11h4l2.5-7 3 12 2.5-7 1.5 2H18" /></svg>
+                                單線趨勢
+                            </button>
+                            <button type="button" data-view="matrix" aria-pressed="false">
+                                <svg viewBox="0 0 20 20" aria-hidden="true">
+                                    <rect x="2.8" y="3" width="14.4" height="14" rx="2" />
+                                    <path d="M3 8h14M3 12.5h14M8 3v14" />
+                                </svg>
+                                多線比較
+                            </button>
+                        </nav>
+                    </header>
+                    <div class="trend-ranges">
+                        <div class="trend-preset" role="group" aria-label="查詢期間">
+                            <button type="button" data-days="7" aria-pressed="false">7 天</button>
+                            <button type="button" data-days="30" aria-pressed="false">30 天</button>
+                            <button type="button" data-days="90" aria-pressed="true">90 天</button>
+                            <button type="button" data-days="180" aria-pressed="false">180 天</button>
+                            <button
+                                class="trend-custom"
+                                type="button"
+                                aria-label="自訂日期"
+                                aria-pressed="false"
+                                aria-expanded="false"
+                                aria-controls="trend-custom-date"
+                            >
+                                <svg viewBox="0 0 20 20" aria-hidden="true">
+                                    <rect x="2.5" y="4" width="15" height="13.5" rx="2" />
+                                    <path d="M3 8h14M6 2v4m8-4v4" />
+                                </svg>
+                                自訂
+                                <span>日期</span>
+                            </button>
+                        </div>
+                        <div class="trend-scale">
+                            <span class="trend-grain"></span>
+                            <button class="trend-zoom" type="button" hidden>查看班次</button>
                         </div>
                     </div>
-                    <div class="history-field" role="group" aria-label="指標">
-                        <span class="history-field-label">指標</span>
-                        <div id="trend-metric-tabs" class="history-shift-tabs">
-                            <button type="button" class="history-shift-tab" data-metric="aoi" aria-pressed="true">AOI 排片率</button>
-                            <button type="button" class="history-shift-tab" data-metric="ai" aria-pressed="false">AI 排片率</button>
-                            <button type="button" class="history-shift-tab" data-metric="total" aria-pressed="false">當班投入量</button>
+                    <div id="trend-custom-date" class="trend-calendar" role="group" aria-label="自訂日期範圍" hidden>
+                        <label>
+                            起始日期
+                            <input type="date" id="trend-from" required />
+                        </label>
+                        <label>
+                            結束日期
+                            <input type="date" id="trend-to" required />
+                        </label>
+                        <div class="trend-apply">
+                            <button class="trend-cancel" type="button">取消</button>
+                            <button type="button" class="trend-confirm">套用</button>
+                        </div>
+                        <div class="trend-date-info">
+                            <span class="trend-limits"></span>
+                            <b class="trend-span"></b>
+                        </div>
+                        <div role="alert" class="trend-invalid" hidden></div>
+                    </div>
+                    <div class="trend-controls">
+                        <div class="trend-fields">
+                            <label class="trend-line" aria-label="選擇線體">
+                                <select id="trend-line" aria-label="選擇線體"></select>
+                                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
+                            </label>
+                            <span class="trend-count" hidden></span>
+                            <div id="trend-shift-tabs" class="trend-shift" role="group" aria-label="班別">
+                                <button type="button" data-shift-filter="both" aria-pressed="true">全部</button>
+                                <button type="button" data-shift-filter="day" aria-pressed="false">白班</button>
+                                <button type="button" data-shift-filter="night" aria-pressed="false">晚班</button>
+                            </div>
+                        </div>
+                        <div class="trend-nav">
+                            <div class="trend-step" role="group" aria-label="檢視班次">
+                                <button type="button" aria-label="上一班" data-delta="-1">
+                                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 5-5 5 5 5" /></svg>
+                                </button>
+                                <span class="trend-now"></span>
+                                <button type="button" aria-label="下一班" data-delta="1">
+                                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5" /></svg>
+                                </button>
+                            </div>
+                            <span class="trend-previous"></span>
+                            <button type="button" class="trend-period" aria-pressed="false" hidden>區間平均</button>
                         </div>
                     </div>
-                    <p class="history-note">僅統計已結束的班別；進行中的班別自動略過。</p>
-                </div>
-
-                <div id="trend-lines" class="trend-lines" aria-label="線體選擇"></div>
-
-                <div class="trend-chart-wrap">
-                    <canvas id="trend-canvas"></canvas>
-                    <p id="trend-empty" class="history-message" hidden>查無資料：所選區間與線體沒有任何已結束班別的紀錄。</p>
-                </div>
-
-                <ul id="trend-issues" class="trend-issues"></ul>
+                    <ul id="trend-issues" hidden></ul>
+                    <p id="trend-empty" role="status" hidden></p>
+                    <div class="trend-overview" hidden>
+                        <div class="trend-strips"></div>
+                        <div class="trend-axis-line">
+                            <div class="trend-axis-label"></div>
+                            <div class="trend-axis"></div>
+                        </div>
+                        <div class="trend-context" hidden></div>
+                    </div>
+                    <div class="trend-matrix" hidden></div>
+                    <footer class="trend-foot" hidden>
+                        <div class="trend-scope">
+                            <span class="trend-dot"></span>
+                            <strong></strong>
+                            <span class="trend-n"></span>
+                        </div>
+                        <div class="trend-sums"></div>
+                    </footer>
+                    <div class="trend-info">
+                        <span>排片率依總投入加權。無投入的班次不計排片率，投入量記為 0。</span>
+                        <span>僅計已結束的班別，缺失資料不列入平均。</span>
+                    </div>
+                    <div class="trend-assist" aria-live="polite" aria-atomic="true"></div>
+                </section>
             </div>
         </section>
 

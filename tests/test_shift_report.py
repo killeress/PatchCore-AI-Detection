@@ -291,6 +291,35 @@ def test_shift_series_rejects_invalid_params(tmp_path):
         db.get_shift_series("2026-01-01", "2026-04-01")  # 超過跨度上限
 
 
+@pytest.mark.parametrize("at, expected_date, shift", [
+    ("2026-01-20T07:29:59", "2026-01-19", "night"),
+    ("2026-01-20 07:30:00", "2026-01-20", "day"),
+    ("2026-01-20T19:30:00", "2026-01-20", "night"),
+])
+def test_shift_series_first_available_slot(tmp_path, at, expected_date, shift):
+    path = tmp_path / "line.db"
+    db = CAPIDatabase(path)
+    assert db.get_shift_series_start() is None
+    _insert_record(path, "FIRST", "OK", at)
+    assert db.get_shift_series_start() == {"date": expected_date, "shift": shift}
+    series = db.get_shift_series(expected_date, expected_date)
+    assert [(s["shift"], s["total"]) for s in series if s["total"]] == [(shift, 1)]
+
+
+def test_shift_series_excludes_partially_retained_night(tmp_path):
+    from capi_retention import RETENTION_PARAM, initial_retention_policy
+
+    path = tmp_path / "line.db"
+    db = CAPIDatabase(path)
+    cutoff = (datetime.now().date() - timedelta(days=30)).isoformat()
+    _insert_record(path, "PARTIAL", "NG", f"{cutoff} 02:00:00")
+    policy = dict(initial_retention_policy(), enabled=True, ok_retain_days=30, ng_retain_days=180)
+    db.update_config_param(RETENTION_PARAM, policy)
+    assert db.get_shift_series_start() == {"date": cutoff, "shift": "day"}
+    db.update_config_param(RETENTION_PARAM, dict(policy, enabled=False))
+    assert db.get_shift_series_start()["shift"] == "night"
+
+
 # ── /api/shift_report/series ─────────────────────────────────
 
 def test_shift_series_api_returns_list_with_cors(tmp_path):
@@ -309,9 +338,29 @@ def test_shift_series_api_returns_list_with_cors(tmp_path):
     assert headers.get("Access-Control-Allow-Origin") == "*"
     assert payload["from"] == "2026-01-20"
     assert payload["to"] == "2026-01-20"
+    assert payload["coverage_start"] == {"date": "2026-01-20", "shift": "day"}
     assert isinstance(payload["shifts"], list)
     day = next(s for s in payload["shifts"] if s["shift"] == "day")
     assert day["total"] == 1
+
+
+def test_shift_series_empty_coverage_and_optional_metadata_failure(tmp_path, monkeypatch):
+    db = CAPIDatabase(tmp_path / "empty.db")
+    responses = []
+    handler = _make_handler(db, responses)
+    query = {"from": ["2026-01-20"], "to": ["2026-01-20"]}
+    handler._handle_api_shift_report_series(query)
+    assert responses[-1][1]["coverage_start"] is None
+
+    def unavailable():
+        raise ValueError("invalid policy")
+
+    monkeypatch.setattr(db, "get_shift_series_start", unavailable)
+    handler._handle_api_shift_report_series(query)
+    status, payload, _ = responses[-1]
+    assert status == 200
+    assert "coverage_start" not in payload
+    assert payload["shifts"] == responses[0][1]["shifts"]
 
 
 def test_shift_series_api_rejects_invalid_params(tmp_path):

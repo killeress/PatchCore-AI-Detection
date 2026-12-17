@@ -6637,10 +6637,13 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 headers=cors_headers,
             )
             return
-        self._send_json(
-            {"from": from_date, "to": to_date, "shifts": series},
-            headers=cors_headers,
-        )
+        result = {"from": from_date, "to": to_date, "shifts": series}
+        try:
+            # 舊客戶端仍可使用原始 shifts。僅提供班別邊界，不回傳清理設定。
+            result["coverage_start"] = self.db.get_shift_series_start()
+        except Exception as exc:
+            logger.warning("Shift report coverage unavailable: %s", exc)
+        self._send_json(result, headers=cors_headers)
 
     def _get_update_status_payload(self) -> Dict[str, Any]:
         """Return the sanitized update state shared by local and central dashboards."""

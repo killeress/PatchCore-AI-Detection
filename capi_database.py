@@ -2660,6 +2660,31 @@ class CAPIDatabase:
 
     _SHIFT_SERIES_MAX_SPAN_DAYS = 62
 
+    def get_shift_series_start(self) -> Optional[Dict[str, str]]:
+        """最早可供趨勢比較的班別。排除上線前及 OK / NG 保留期不一致的區間。"""
+        from capi_retention import RETENTION_PARAM, resolve_retention_policy
+
+        conn = self._get_conn()
+        try:
+            first = conn.execute(
+                "SELECT datetime(MIN(created_at), '-450 minutes') FROM inference_records"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        if not first:
+            return None
+
+        start = datetime.strptime(first, "%Y-%m-%d %H:%M:%S")
+        saved = self.get_config_param(RETENTION_PARAM)
+        policy = resolve_retention_policy({}, saved["decoded_value"] if saved else None)
+        if policy["enabled"]:
+            days = min(policy["ok_retain_days"], policy["ng_retain_days"])
+            # 清理以午夜為界，跨過清理邊界的晚班不可當成完整的一班。
+            cutoff = datetime.now().date() - timedelta(days=days)
+            if start.date() < cutoff:
+                return {"date": cutoff.isoformat(), "shift": "day"}
+        return {"date": start.date().isoformat(), "shift": "day" if start.hour < 12 else "night"}
+
     def get_shift_series(self, from_date: str, to_date: str) -> List[Dict]:
         """區間內每日白班/晚班的統計序列（歷史趨勢用）。
 
@@ -2698,9 +2723,13 @@ class CAPIDatabase:
                      SUM(CASE WHEN machine_judgment != '' AND machine_judgment != 'OK' THEN 1 ELSE 0 END) as aoi_ng_count,
                      SUM(CASE WHEN ai_judgment LIKE 'ERR%' THEN 1 ELSE 0 END) as err_count
                    FROM inference_records
-                   WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?)
+                   WHERE created_at >= ? AND created_at < ?
+                     AND datetime(created_at) >= datetime(?) AND datetime(created_at) < datetime(?)
                    GROUP BY shift_date, shift""",
                 (
+                    # 先用 idx_records_created_at 限定日期，再精確過濾 07:30 的班界。
+                    range_start.date().isoformat(),
+                    (range_end.date() + timedelta(days=1)).isoformat(),
                     range_start.strftime("%Y-%m-%d %H:%M:%S"),
                     range_end.strftime("%Y-%m-%d %H:%M:%S"),
                 ),
