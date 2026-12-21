@@ -82,6 +82,12 @@ from capi_database import CAPIDatabase, track_client_model_switch
 from capi_retention import RETENTION_PARAM, resolve_retention_policy, next_cleanup_time
 from capi_auto_model_switch import bundle_label, select_target_bundle
 from capi_heatmap import HeatmapManager
+try:
+    from capi_nas_state import producer_capture
+except Exception:
+    from contextlib import nullcontext
+    def producer_capture(db, scope, **kwargs):
+        return nullcontext(None)
 from capi_web import (
     _attach_no_detect_regions_to_within_spec_detail,
     _attach_runtime_dust_masks_to_within_spec_detail,
@@ -3661,6 +3667,7 @@ class CAPIServer:
         inferencer: Optional[CAPIInferencer],
     ) -> Optional[Dict[str, Any]]:
         started = time.time()
+        nas_within_operation = None
         context = {
             "glass_id": parsed.get("glass_id", ""),
             "model_id": parsed.get("model_id", ""),
@@ -3689,16 +3696,21 @@ class CAPIServer:
             deferred_visual_jobs = [] if use_capi_aoi_fast_path(
                 getattr(inferencer, "config", None), getattr(station, "profile", ""),
             ) else None
-            eval_result = _evaluate_within_spec_suggestion_detail(
-                detail,
-                self._load_within_spec_rules_for_inference(inferencer),
-                parsed.get("model_id", ""),
-                visual_output_dir=visual_dir,
-                visual_url_prefix=visual_prefix,
-                rotate_180=bool(getattr(inferencer, "_rotate_detection_images_180", False)),
-                deferred_visual_jobs=deferred_visual_jobs,
-                station_adapter=station,
-            )
+            from contextlib import nullcontext
+            root = getattr(getattr(self, "heatmap_manager", None), "base_dir", None)
+            capture = (producer_capture(self.db, visual_dir, heatmap_root=root)
+                       if deferred_visual_jobs is None else nullcontext(None))
+            with capture as nas_within_operation:
+                eval_result = _evaluate_within_spec_suggestion_detail(
+                    detail,
+                    self._load_within_spec_rules_for_inference(inferencer),
+                    parsed.get("model_id", ""),
+                    visual_output_dir=visual_dir,
+                    visual_url_prefix=visual_prefix,
+                    rotate_180=bool(getattr(inferencer, "_rotate_detection_images_180", False)),
+                    deferred_visual_jobs=deferred_visual_jobs,
+                    station_adapter=station,
+                )
             suggestion = eval_result.get("suggestion")
             panel_totals = eval_result.get("panel_totals") or []
             panel_within = bool(panel_totals) and all(bool(item.get("within")) for item in panel_totals)
@@ -3743,8 +3755,11 @@ class CAPIServer:
                 "status": status,
                 "reason": reason,
                 "_visual_jobs": deferred_visual_jobs,
+                "_nas_operation": nas_within_operation,
             }
         except Exception as e:
+            if nas_within_operation:
+                self.db.abort_nas_scope(nas_within_operation)
             logger.warning(
                 "Within-spec inference check failed for glass=%s: %s",
                 parsed.get("glass_id", ""),
@@ -4004,12 +4019,16 @@ class CAPIServer:
                 )
 
                 if getattr(inferencer.config, "side_white_detection_enabled", False):
-                    output_dir = (Path(getattr(getattr(self, "heatmap_manager", None), "base_dir", "heatmaps"))
+                    side_base = Path(getattr(getattr(self, "heatmap_manager", None), "base_dir", "heatmaps"))
+                    output_dir = (side_base
                                   / datetime.now().strftime("%Y%m%d") / f"side_white_{uuid.uuid4().hex}")
-                    ai_judgment = apply_side_white_inference(
-                        parsed, results, ai_judgment, ng_details, aoi_report, inferencer.config,
-                        output_dir, self._snapshot_side_white_context(parsed, inferencer.config),
-                    )
+                    with producer_capture(self.db, output_dir) as nas_side_operation:
+                        ai_judgment = apply_side_white_inference(
+                            parsed, results, ai_judgment, ng_details, aoi_report, inferencer.config,
+                            output_dir, self._snapshot_side_white_context(parsed, inferencer.config),
+                        )
+                    if nas_side_operation:
+                        parsed["_nas_side_operation"] = nas_side_operation
 
                 # All score/judgment computation is complete. Keep the GPU lock
                 # until optional cache maintenance finishes; never reacquire it.
@@ -4053,13 +4072,23 @@ class CAPIServer:
         此方法在回覆客戶端後才執行，不影響回應速度。
         """
         save_start = time.time()
+        nas_heatmap_operation = None
+        nas_side_operation = parsed.pop("_nas_side_operation", None)
+        nas_within_operations = []
         try:
             record_inferencer = None
 
             if within_spec_info:
+                inline_operation = within_spec_info.pop("_nas_operation", None)
+                if inline_operation:
+                    nas_within_operations.append(inline_operation)
                 visual_jobs = within_spec_info.pop("_visual_jobs", None)
                 if visual_jobs:
-                    _flush_within_spec_visual_jobs(visual_jobs)
+                    root = getattr(getattr(self, "heatmap_manager", None), "base_dir", None)
+                    with producer_capture(self.db, root, heatmap_root=root) as nas_within_operation:
+                        _flush_within_spec_visual_jobs(visual_jobs)
+                    if nas_within_operation:
+                        nas_within_operations.append(nas_within_operation)
 
             # 儲存熱力圖
             heatmap_info = {}
@@ -4068,15 +4097,17 @@ class CAPIServer:
                     # 使用與推論時相同的 inferencer（per-machine dispatcher）
                     if record_inferencer is None:
                         record_inferencer = self._get_or_create_inferencer(parsed.get("model_id", ""))
-                    heatmap_info = self.heatmap_manager.save_panel_heatmaps(
-                        glass_id=parsed["glass_id"],
-                        results=results,
-                        inferencer=record_inferencer,
-                        save_overview=self.save_overview,
-                        save_tile_detail=self.save_tile_detail,
-                        omit_image=omit_image_raw,
-                    )
+                    with producer_capture(self.db, getattr(self.heatmap_manager, "base_dir", None)) as nas_heatmap_operation:
+                        heatmap_info = self.heatmap_manager.save_panel_heatmaps(
+                            glass_id=parsed["glass_id"],
+                            results=results,
+                            inferencer=record_inferencer,
+                            save_overview=self.save_overview,
+                            save_tile_detail=self.save_tile_detail,
+                            omit_image=omit_image_raw,
+                        )
                 except Exception as e:
+                    nas_heatmap_operation = None
                     logger.error(f"[{client_addr}] Async heatmap save error: {e}")
 
             # 轉換為 DB 格式
@@ -4163,7 +4194,9 @@ class CAPIServer:
                 image_preprocess_pipeline=preprocess_pipeline,
                 image_preprocess_pipelines=preprocess_pipelines,
                 image_preprocess_timing=preprocess_timing,
+                **({"nas_operations": [nas_heatmap_operation]} if nas_heatmap_operation else {}),
             )
+            nas_heatmap_operation = None
 
             all_mark_shadow_result_ids = sorted(
                 {
@@ -4214,13 +4247,19 @@ class CAPIServer:
                     processing_seconds=within_spec_info.get("processing_seconds", 0.0),
                     error_message=within_spec_info.get("error_message", ""),
                     source="inference",
+                    nas_generation=0,
+                    **({"nas_operations": nas_within_operations} if nas_within_operations else {}),
                 )
+                nas_within_operations = []
 
             if parsed.get("_side_white_payload") is not None:
                 self.db.save_side_white_result(
                     record_id, parsed["_side_white_payload"],
                     heatmap_dir=parsed.get("_side_white_output_dir", ""),
+                    nas_generation=0,
+                    **({"nas_operations": [nas_side_operation]} if nas_side_operation else {}),
                 )
+                nas_side_operation = None
             elif side_white_enabled:
                 from capi_side_white import prepare_aoi_context
                 side_context = prepare_aoi_context(
@@ -4229,14 +4268,21 @@ class CAPIServer:
                 )
                 if side_context is not None:
                     self._save_side_white_result(record_id, parsed, heatmap_info, side_white_rotate_180,
-                                                 side_white_params, side_context)
+                                                 side_white_params, side_context, nas_generation=0)
 
             dup_tag = " [DUPLICATE]" if is_duplicate else ""
             save_time = time.time() - save_start
             logger.info(f"[{client_addr}] Async save completed: heatmap+DB in {save_time:.2f}s{dup_tag}")
 
         except Exception as e:
+            if nas_heatmap_operation:
+                self.db.abort_nas_scope(nas_heatmap_operation)
             logger.error(f"[{client_addr}] Async save failed: {e}", exc_info=True)
+        finally:
+            if nas_side_operation:
+                self.db.abort_nas_scope(nas_side_operation)
+            for operation in nas_within_operations:
+                self.db.abort_nas_scope(operation)
 
 
     def _snapshot_side_white_context(self, parsed, config):
@@ -4256,7 +4302,7 @@ class CAPIServer:
         context["station_profile"] = getattr(self, "station_profile", "capi")
         return context
 
-    def _save_side_white_result(self, record_id, parsed, heatmap_info, rotate_180, params=None, context=None):
+    def _save_side_white_result(self, record_id, parsed, heatmap_info, rotate_180, params=None, context=None, *, nas_generation=None):
         """Run after the formal response; side results never enter ImageResult aggregation."""
         from capi_side_white import inspect_side_white_folder
 
@@ -4265,10 +4311,13 @@ class CAPIServer:
             / datetime.now().strftime("%Y%m%d"))
         output_dir = base_dir / f"side_white_{record_id}"
         folder = Path(resolve_unc_path(parsed["image_dir"], self.path_mapping))
-        payload = inspect_side_white_folder(folder, output_dir, rotate_180=rotate_180,
-                                            params=params, context=context)
+        with producer_capture(self.db, output_dir) as nas_operation:
+            payload = inspect_side_white_folder(folder, output_dir, rotate_180=rotate_180,
+                                                params=params, context=context)
         try:
-            self.db.save_side_white_result(record_id, payload, heatmap_dir=str(output_dir.resolve()) if payload.get("artifacts") else "")
+            self.db.save_side_white_result(record_id, payload, heatmap_dir=str(output_dir.resolve()) if payload.get("artifacts") else "", nas_generation=nas_generation,
+                                           **({"nas_operations": [nas_operation]} if nas_operation else {}))
+            nas_operation = None
             mapping = payload.get("mapping", {})
             logger.info("[SIDE_WHITE] record=%s status=%s candidates=%s TT=%sms mapping=%s geometry=%s "
                         "side=%s front=%s rotation=%s reason=%s formal_judgment=unchanged",
@@ -4277,6 +4326,8 @@ class CAPIServer:
                         payload.get("side_image"), payload.get("front_image"), rotate_180,
                         payload.get("reason") or mapping.get("reason", ""))
         except Exception as exc:
+            if nas_operation:
+                self.db.abort_nas_scope(nas_operation)
             logger.warning("[SIDE_WHITE] Result save failed for record=%s: %s", record_id, exc, exc_info=True)
 
     def _save_error_record(

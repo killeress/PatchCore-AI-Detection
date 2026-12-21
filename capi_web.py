@@ -83,6 +83,22 @@ from capi_station_adapter import create_station_adapter, resolve_station_profile
 
 logger = logging.getLogger("capi.web")
 
+try:
+    from capi_nas_state import file_write_intent
+except Exception:
+    from contextlib import nullcontext
+    def file_write_intent(path):
+        return nullcontext(None)
+
+
+def _within_spec_write_image(path, image):
+    import cv2
+    with file_write_intent(path) as intent:
+        ok = cv2.imwrite(str(path), image)
+        if intent is not None:
+            intent["succeeded"] = bool(ok)
+    return ok
+
 _DEBUG_IMAGE_EXTENSIONS = {
     ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp",
 }
@@ -3310,19 +3326,19 @@ def _save_within_spec_dot_visuals(
     dust_mask_color, dust_overlay = scope_visual(dust_mask_color), scope_visual(dust_overlay)
     no_detect_mask_color = scope_visual(no_detect_mask_color)
     no_detect_overlay = scope_visual(no_detect_overlay)
-    cv2.imwrite(str(output_dir / files["crop_url"]), scope_visual(tile_crop))
-    cv2.imwrite(str(output_dir / files["preprocessed_url"]), scope_visual(processed_crop))
-    cv2.imwrite(str(output_dir / files["overlay_url"]), detected["overlay"])
-    cv2.imwrite(str(output_dir / files["mask_url"]), detected["mask_color"])
-    cv2.imwrite(str(output_dir / files["diff_url"]), detected["diff_color"])
+    _within_spec_write_image(output_dir / files["crop_url"], scope_visual(tile_crop))
+    _within_spec_write_image(output_dir / files["preprocessed_url"], scope_visual(processed_crop))
+    _within_spec_write_image(output_dir / files["overlay_url"], detected["overlay"])
+    _within_spec_write_image(output_dir / files["mask_url"], detected["mask_color"])
+    _within_spec_write_image(output_dir / files["diff_url"], detected["diff_color"])
     if dust_mask_color is not None:
-        cv2.imwrite(str(output_dir / files["dust_mask_url"]), dust_mask_color)
+        _within_spec_write_image(output_dir / files["dust_mask_url"], dust_mask_color)
     if dust_overlay is not None:
-        cv2.imwrite(str(output_dir / files["dust_overlay_url"]), dust_overlay)
+        _within_spec_write_image(output_dir / files["dust_overlay_url"], dust_overlay)
     if no_detect_mask_color is not None:
-        cv2.imwrite(str(output_dir / files["no_detect_mask_url"]), no_detect_mask_color)
+        _within_spec_write_image(output_dir / files["no_detect_mask_url"], no_detect_mask_color)
     if no_detect_overlay is not None:
-        cv2.imwrite(str(output_dir / files["no_detect_overlay_url"]), no_detect_overlay)
+        _within_spec_write_image(output_dir / files["no_detect_overlay_url"], no_detect_overlay)
 
     unmeasured_reason = _within_spec_unmeasured_reason(unmeasured_aoi) if unmeasured_aoi else ""
     if chosen.get("incomplete_black_dots"):
@@ -4211,6 +4227,11 @@ _TRAIN_UNIT_STATUS_MAP = {
 }
 
 
+def _is_reserved_nas_setting(name):
+    value = name.casefold() if isinstance(name, str) else ""
+    return value == "nas" or value.startswith(("nas_", "nas."))
+
+
 class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
     """CAPI Web 請求處理器"""
 
@@ -4603,6 +4624,15 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         try:
+            if path == "/api/settings/nas" or path.startswith("/api/settings/nas/"):
+                try:
+                    from capi_nas_web import dispatch
+                except ModuleNotFoundError as exc:
+                    if exc.name != "capi_nas_web":
+                        raise
+                else:
+                    if dispatch(self, "GET", path):
+                        return
             if path == "/" or path == "":
                 self._handle_index(query, path)
             elif path == "/dashboard":
@@ -4915,6 +4945,15 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         path = parsed.path
 
         try:
+            if path == "/api/settings/nas" or path.startswith("/api/settings/nas/"):
+                try:
+                    from capi_nas_web import dispatch
+                except ModuleNotFoundError as exc:
+                    if exc.name != "capi_nas_web":
+                        raise
+                else:
+                    if dispatch(self, "POST", path):
+                        return
             if path == "/api/scratch/samples":
                 self._handle_scratch_sample_receive()
             elif path == "/api/scratch/model":
@@ -8244,6 +8283,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         import time as _time
 
         started = _time.time()
+        nas_operation = None
         try:
             content_length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(content_length)
@@ -8262,7 +8302,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             if inference_record_id <= 0:
                 self._send_json({"success": False, "error": "這筆 log 沒有對應推論紀錄"})
                 return
-            detail = self.db.get_record_detail(inference_record_id) if self.db else None
+            detail = self.db.get_record_detail(inference_record_id, nas_tracking=True) if self.db else None
             if not detail:
                 self._send_json({"success": False, "error": f"找不到推論紀錄: {inference_record_id}"})
                 return
@@ -8277,15 +8317,18 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     inference_record_id,
                 )
 
-            eval_result = _evaluate_within_spec_suggestion_detail(
-                detail,
-                self._load_within_spec_rules_for_review(),
-                machine_id=str(detail.get("model_id") or detail.get("machine_no") or ""),
-                visual_output_dir=visual_dir,
-                visual_url_prefix=visual_prefix,
-                rotate_180=self._inference_rotate_180_enabled(),
-                legacy_panel_boundary=self._debug_panel_boundary,
-            )
+            from capi_server import producer_capture
+            root = self.heatmap_base_dir
+            with producer_capture(self.db, visual_dir, heatmap_root=root) as nas_operation:
+                eval_result = _evaluate_within_spec_suggestion_detail(
+                    detail,
+                    self._load_within_spec_rules_for_review(),
+                    machine_id=str(detail.get("model_id") or detail.get("machine_no") or ""),
+                    visual_output_dir=visual_dir,
+                    visual_url_prefix=visual_prefix,
+                    rotate_180=self._inference_rotate_180_enabled(),
+                    legacy_panel_boundary=self._debug_panel_boundary,
+                )
 
             source = "inference" if log.get("source") == "inference" else "review"
             suggestion = eval_result.get("suggestion")
@@ -8340,7 +8383,10 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 processing_seconds=_time.time() - started,
                 error_message=error_message,
                 source=source,
+                nas_generation=detail.get("_nas_generation"),
+                **({"nas_operations": [nas_operation]} if nas_operation else {}),
             )
+            nas_operation = None
             self._send_json({
                 "success": True,
                 "log": saved,
@@ -8352,6 +8398,12 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         except Exception as e:
             logger.error("Within-spec log regenerate error: %s", e, exc_info=True)
             self._send_json({"success": False, "error": str(e)})
+        finally:
+            if nas_operation:
+                try:
+                    self.db.abort_nas_scope(nas_operation)
+                except Exception:
+                    logger.exception("Unable to abort NAS producer tracking")
 
     def _handle_within_spec_suggestion_api(self, query: dict):
         """API: preview one non-mutating within-spec suggestion without saving a log."""
@@ -8393,6 +8445,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         import time as _time
 
         started = _time.time()
+        nas_operation = None
         try:
             content_length = int(self.headers.get('Content-Length', 0))
             body = self.rfile.read(content_length)
@@ -8414,15 +8467,18 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 return
 
             visual_dir, visual_prefix = self._within_spec_visual_output(detail, client_record_id, inference_record_id)
-            eval_result = _evaluate_within_spec_suggestion_detail(
-                detail,
-                self._load_within_spec_rules_for_review(),
-                machine_id=mach_id,
-                visual_output_dir=visual_dir,
-                visual_url_prefix=visual_prefix,
-                rotate_180=self._inference_rotate_180_enabled(),
-                legacy_panel_boundary=self._debug_panel_boundary,
-            )
+            from capi_server import producer_capture
+            root = self.heatmap_base_dir
+            with producer_capture(self.db, visual_dir, heatmap_root=root) as nas_operation:
+                eval_result = _evaluate_within_spec_suggestion_detail(
+                    detail,
+                    self._load_within_spec_rules_for_review(),
+                    machine_id=mach_id,
+                    visual_output_dir=visual_dir,
+                    visual_url_prefix=visual_prefix,
+                    rotate_180=self._inference_rotate_180_enabled(),
+                    legacy_panel_boundary=self._debug_panel_boundary,
+                )
             elapsed = _time.time() - started
             log = self.db.save_within_spec_review_log(
                 client_record_id=client_record_id,
@@ -8431,7 +8487,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 detail=eval_result,
                 processing_seconds=elapsed,
                 error_message="",
+                **({"nas_operations": [nas_operation]} if nas_operation else {}),
             )
+            nas_operation = None
             if elapsed > 5:
                 logger.warning("Within-spec suggestion run client=%s inference=%s took %.2fs", client_record_id, inference_record_id, elapsed)
             self._send_json({
@@ -8445,6 +8503,12 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
         except Exception as e:
             logger.error("Within-spec suggestion run error: %s", e, exc_info=True)
             self._send_json({"success": False, "error": str(e)})
+        finally:
+            if nas_operation:
+                try:
+                    self.db.abort_nas_scope(nas_operation)
+                except Exception:
+                    logger.exception("Unable to abort NAS producer tracking")
 
     def _handle_within_spec_suggestion_log_api(self, query: dict):
         """API: fetch saved within-spec suggestion logs for one client record."""
@@ -14818,7 +14882,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 resolution_map = getattr(self.inferencer.config, 'model_resolution_map', {})
                 is_new_arch = bool(getattr(self.inferencer.config, 'is_new_architecture', False))
             self._send_json({
-                "params": params,
+                "params": [p for p in params if not _is_reserved_nas_setting(p.get("param_name"))],
                 "model_resolution_map": resolution_map,
                 "is_new_architecture": is_new_arch,
                 "user": self._current_settings_user(),
@@ -14837,6 +14901,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             new_value = data.get("new_value")
             reason = data.get("reason", "")
 
+            if _is_reserved_nas_setting(param_name):
+                self._send_json({"error": "NAS 設定不能透過通用設定修改"}, status=403)
+                return
             if not param_name:
                 self._send_json({"error": "缺少 param_name"})
                 return
@@ -15020,6 +15087,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             param_name = query.get("param_name", [""])[0]
             limit = int(query.get("limit", [50])[0])
             history = self.db.get_config_change_history(param_name, limit) if self.db else []
+            history = [item for item in history if not _is_reserved_nas_setting(item.get("param_name"))]
             self._send_json({"history": history})
         except Exception as e:
             self._send_json({"error": str(e)})
@@ -15271,6 +15339,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             _serialize_aoi_machine_coords, parse_request, resolve_front_judgment,
             _white_frame_aoi_kwargs,
             build_qjpg_response, AOI_PASSTHROUGH_CODES, apply_side_white_inference,
+            producer_capture,
         )
         from capi_station_adapter import create_station_adapter
         from capi_white_frame import inspect_white_frame_image
@@ -15285,6 +15354,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                         task["message"] = str(msg)
 
         inference_scope = ExitStack()
+        nas_heatmap_operation = None
+        nas_side_operation = None
+        nas_within_operations = []
         try:
             panel_dir = Path(detail["image_dir"])
             model_id = detail.get("model_id", "")
@@ -15502,15 +15574,19 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                         detail.get("glass_id", ""),
                         record_id,
                     )
-                    eval_result = _evaluate_within_spec_suggestion_detail(
-                        eval_detail,
-                        CAPIConfig._normalize_within_spec_judgment_rules(rules),
-                        model_id,
-                        visual_output_dir=visual_dir,
-                        visual_url_prefix=visual_prefix,
-                        rotate_180=bool(getattr(inferencer, "_rotate_detection_images_180", False)),
-                        station_adapter=getattr(inferencer, "station_adapter", None),
-                    )
+                    root = getattr(getattr(cls, "heatmap_manager", None), "base_dir", None)
+                    with producer_capture(cls.db, visual_dir, heatmap_root=root) as operation:
+                        eval_result = _evaluate_within_spec_suggestion_detail(
+                            eval_detail,
+                            CAPIConfig._normalize_within_spec_judgment_rules(rules),
+                            model_id,
+                            visual_output_dir=visual_dir,
+                            visual_url_prefix=visual_prefix,
+                            rotate_180=bool(getattr(inferencer, "_rotate_detection_images_180", False)),
+                            station_adapter=getattr(inferencer, "station_adapter", None),
+                        )
+                    if operation:
+                        nas_within_operations.append(operation)
                     suggestion = eval_result.get("suggestion")
                     panel_totals = eval_result.get("panel_totals") or []
                     panel_within = bool(panel_totals) and all(bool(item.get("within")) for item in panel_totals)
@@ -15563,24 +15639,32 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
 
             inference_scope.close()
             if within_spec_info:
+                inline_operation = within_spec_info.pop("_nas_operation", None)
+                if inline_operation:
+                    nas_within_operations.append(inline_operation)
                 visual_jobs = within_spec_info.pop("_visual_jobs", None)
                 if visual_jobs:
                     _update_status("正在儲存規格內檢查圖...")
-                    _flush_within_spec_visual_jobs(visual_jobs)
+                    root = getattr(getattr(cls, "heatmap_manager", None), "base_dir", None)
+                    with producer_capture(cls.db, root, heatmap_root=root) as operation:
+                        _flush_within_spec_visual_jobs(visual_jobs)
+                    if operation:
+                        nas_within_operations.append(operation)
 
             _update_status("正在儲存 heatmap...")
             heatmap_info = {}
             if cls.heatmap_manager:
                 # Heatmap folders can be shared by other records with the same glass ID.
                 # Retain their images, and use the files returned by this run for the DB.
-                heatmap_info = cls.heatmap_manager.save_panel_heatmaps(
-                    glass_id=detail["glass_id"],
-                    results=results,
-                    inferencer=inferencer,
-                    save_overview=True,
-                    save_tile_detail=True,
-                    omit_image=omit_image_raw,
-                )
+                with producer_capture(cls.db, getattr(cls.heatmap_manager, "base_dir", None)) as nas_heatmap_operation:
+                    heatmap_info = cls.heatmap_manager.save_panel_heatmaps(
+                        glass_id=detail["glass_id"],
+                        results=results,
+                        inferencer=inferencer,
+                        save_overview=True,
+                        save_tile_detail=True,
+                        omit_image=omit_image_raw,
+                    )
 
             _update_status("正在更新資料庫...")
             image_results_data = results_to_db_data(results, heatmap_info) if results else []
@@ -15604,11 +15688,13 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 side_started = _time.perf_counter()
                 base_dir = heatmap_info.get("dir") or (
                     str(getattr(getattr(cls, "heatmap_manager", None), "base_dir", "") or cls.heatmap_base_dir or "heatmaps"))
-                ai_judgment = apply_side_white_inference(
-                    side_parsed, results, ai_judgment, ng_details, aoi_report, inferencer.config,
-                    Path(base_dir) / f"side_white_{record_id}", side_white_context,
-                    coords=aoi_machine_coords if aoi_report else detail.get("aoi_machine_coords"),
-                )
+                side_dir = Path(base_dir) / f"side_white_{record_id}"
+                with producer_capture(cls.db, side_dir) as nas_side_operation:
+                    ai_judgment = apply_side_white_inference(
+                        side_parsed, results, ai_judgment, ng_details, aoi_report, inferencer.config,
+                        side_dir, side_white_context,
+                        coords=aoi_machine_coords if aoi_report else detail.get("aoi_machine_coords"),
+                    )
                 processing_seconds += _time.perf_counter() - side_started
                 side_payload = side_parsed.get("_side_white_payload")
                 if side_payload and side_payload["status"] in {"ERROR", "NO_IMAGE"}:
@@ -15647,7 +15733,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 getattr(r, "preprocess_steps", []) for r in results
             )
 
-            cls.db.update_record_for_rerun(
+            nas_generation = cls.db.update_record_for_rerun(
                 record_id=record_id,
                 ai_judgment=ai_judgment,
                 total_images=total_images,
@@ -15673,7 +15759,9 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     {},
                 ),
                 image_preprocess_timing=preprocess_timing,
+                **({"nas_operations": [nas_heatmap_operation]} if nas_heatmap_operation else {}),
             )
+            nas_heatmap_operation = None
 
             if within_spec_info:
                 cls.db.save_within_spec_review_log(
@@ -15684,13 +15772,19 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                     processing_seconds=within_spec_info.get("processing_seconds", 0.0),
                     error_message=within_spec_info.get("error_message", ""),
                     source="inference",
+                    nas_generation=nas_generation,
+                    **({"nas_operations": nas_within_operations} if nas_within_operations else {}),
                 )
+                nas_within_operations = []
 
             if side_parsed.get("_side_white_payload") is not None:
                 cls.db.save_side_white_result(
                     record_id, side_parsed["_side_white_payload"],
                     heatmap_dir=side_parsed.get("_side_white_output_dir", ""),
+                    nas_generation=nas_generation,
+                    **({"nas_operations": [nas_side_operation]} if nas_side_operation else {}),
                 )
+                nas_side_operation = None
 
             with cls._rerun_lock:
                 cls._rerun_tasks[record_id] = {"status": "done", "message": completion_message}
@@ -15703,6 +15797,12 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 cls._rerun_tasks[record_id] = {"status": "error", "message": f"推論失敗: {e}"}
         finally:
             inference_scope.close()
+            for operation in [nas_heatmap_operation, nas_side_operation, *nas_within_operations]:
+                if operation:
+                    try:
+                        cls.db.abort_nas_scope(operation)
+                    except Exception:
+                        logger.exception("Unable to abort NAS producer tracking")
 
     # ==== Dataset Export Endpoints ====
 
@@ -22883,4 +22983,3 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         server.shutdown()
         print("\nStopped.")
-

@@ -50,8 +50,17 @@ CODEONLY_ASSISTANT_FILES = (
     "ai_assistant/README.md",
 )
 
+NAS_DEPLOY_FILES = (
+    "capi_nas_state.py", "capi_nas_discovery.py", "capi_nas_config.py",
+    "capi_nas_smb.py", "capi_nas_worker.py", "capi_nas_web.py",
+    "templates/_nas_settings.html", "install_nas_schedule.sh", "start_server.py",
+    "capi_database.py", "capi_server.py", "capi_heatmap.py", "capi_side_white.py",
+    "capi_web.py", "templates/settings.html",
+)
+
 CODE_FILES = [
     *STATION_ASSISTANT_FILES,
+    *NAS_DEPLOY_FILES,
     "capi_version.py",
     "capi_auto_model_switch.py",
     "capi_config.py",
@@ -527,12 +536,20 @@ def _git_managed_asset_files() -> list[str]:
         "templates",
         "static",
     ])
-    return sorted(rel for rel in files if (PROJECT_ROOT / rel).is_file())
+    return sorted(rel for rel in files if not _is_nas_private(rel) and (PROJECT_ROOT / rel).is_file())
+
+
+def _is_nas_private(rel: str) -> bool:
+    parts = rel.replace("\\", "/").lower().split("/")
+    return (".capi-nas-state" in parts or parts[-1] == "nas.json"
+            or parts[-1].startswith((".nas-auth", "nas-auth")))
 
 
 def _is_patch_deploy_file(rel: str) -> bool:
     rel = rel.replace("\\", "/")
-    if rel in PATCH_DEPLOY_ROOT_FILES:
+    if _is_nas_private(rel):
+        return False
+    if rel in PATCH_DEPLOY_ROOT_FILES or rel in NAS_DEPLOY_FILES:
         return True
     if rel.endswith(".py") and "/" not in rel:
         return True
@@ -622,7 +639,11 @@ def _patch_files(changed_files: list[str] | None = None) -> tuple[list[str], lis
             raise FileNotFoundError(f"required station evidence files missing: {', '.join(missing)}")
         changed_files = [*changed_files, *STATION_ASSISTANT_FILES]
 
-    for rel in [*changed_files, *PATCH_UTILITY_FILES]:
+    missing_nas = [rel for rel in NAS_DEPLOY_FILES if not (PROJECT_ROOT / rel).is_file()]
+    if missing_nas:
+        raise FileNotFoundError(f"required NAS deployment files missing: {', '.join(missing_nas)}")
+
+    for rel in [*changed_files, *PATCH_UTILITY_FILES, *NAS_DEPLOY_FILES]:
         if rel in seen:
             continue
         seen.add(rel)
@@ -641,6 +662,8 @@ def _patch_files(changed_files: list[str] | None = None) -> tuple[list[str], lis
 
 
 def _add_file(zf: zipfile.ZipFile, src: Path, arcname: str, entries: list[dict]) -> None:
+    if _is_nas_private(arcname) or _is_nas_private(str(src.resolve())):
+        raise ValueError("NAS private state cannot be included in an archive")
     zf.write(src, arcname=arcname)
     h = hashlib.sha256()
     size_bytes = 0

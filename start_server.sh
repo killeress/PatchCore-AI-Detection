@@ -302,13 +302,13 @@ start_server() {
         echo "ERROR: configured Python not executable: $PYTHON"
         exit 1
     fi
-    echo "  Python      : $PYTHON ($($PYTHON --version 2>&1))"
+    echo "  Python      : $PYTHON ($("$PYTHON" --version 2>&1))"
 
     echo ""
     echo "Checking dependencies..."
-    $PYTHON -c "import yaml" 2>/dev/null || { echo "ERROR: PyYAML not installed. Run: pip install pyyaml"; exit 1; }
-    $PYTHON -c "import cv2" 2>/dev/null || { echo "ERROR: OpenCV not installed. Run: pip install opencv-python"; exit 1; }
-    $PYTHON -c "import numpy" 2>/dev/null || { echo "ERROR: NumPy not installed. Run: pip install numpy"; exit 1; }
+    "$PYTHON" -c "import yaml" 2>/dev/null || { echo "ERROR: PyYAML not installed. Run: pip install pyyaml"; exit 1; }
+    "$PYTHON" -c "import cv2" 2>/dev/null || { echo "ERROR: OpenCV not installed. Run: pip install opencv-python"; exit 1; }
+    "$PYTHON" -c "import numpy" 2>/dev/null || { echo "ERROR: NumPy not installed. Run: pip install numpy"; exit 1; }
     echo "Dependencies OK"
 
     echo "Checking configured ports..."
@@ -380,6 +380,14 @@ start_server() {
     fi
 
     echo "  Server successfully started with PID: $NEW_PID"
+    local nas_python nas_config
+    if nas_python=$("$PYTHON" -c 'import os,shutil,sys; print(os.path.abspath(shutil.which(sys.argv[1]) or sys.argv[1]))' "$PYTHON") &&
+       nas_config=$("$PYTHON" -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$CONFIG_FILE") &&
+       bash "$SCRIPT_DIR/install_nas_schedule.sh" --app-root "$SCRIPT_DIR" --python "$nas_python" --config "$nas_config" --ensure; then
+        echo "  NAS schedule registered for current user."
+    else
+        echo "WARNING: NAS schedule registration failed; server continues without confirmed scheduling." >&2
+    fi
     echo "  Log file    : $SERVER_LOG_DAILY"
     echo "  Latest link : $SERVER_LOG_LATEST"
     echo "============================================================"

@@ -39,12 +39,31 @@ if [ -f "$BACKUP_DIR/ai_assistant_runtime/update_installed.sh" ]; then
     fi
 fi
 
+nas_removal_safe=1
+if [ -f "$BACKUP_DIR/created_files.txt" ] &&
+   grep -Fxq 'capi_nas_worker.py' "$BACKUP_DIR/created_files.txt" &&
+   [ ! -f "$BACKUP_DIR/files/capi_nas_worker.py" ]; then
+    nas_python="${CAPI_PYTHON_BIN:-}"
+    if [ -z "$nas_python" ]; then
+        nas_python="$(command -v python3 || command -v python || true)"
+    fi
+    if [ -z "$nas_python" ] || ! "$nas_python" "$APP_ROOT/start_server.py" --nas-rollback-internal "$APP_ROOT"; then
+        nas_removal_safe=0
+        echo "WARNING: NAS worker may still be running; retaining NAS files and private state." >&2
+    fi
+fi
+
 echo "[1/3] Removing files created by the patch..."
 if [ -f "$BACKUP_DIR/created_files.txt" ]; then
     while IFS= read -r entry; do
         [ -z "$entry" ] && continue
         case "$entry" in
             /*|../*|*"/../"*|*".."*) echo "ERROR: unsafe path in backup: $entry"; exit 1 ;;
+        esac
+        case "$entry" in
+            .capi-nas-state/*|*/.capi-nas-state/*) continue ;;
+            capi_nas_*.py|install_nas_schedule.sh|templates/_nas_settings.html)
+                [ "$nas_removal_safe" = 1 ] || continue ;;
         esac
         [ -f "$entry" ] && rm -f "$entry"
     done < "$BACKUP_DIR/created_files.txt"

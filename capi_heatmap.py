@@ -20,6 +20,12 @@ from capi_dust_review import build_aoi_roi_core_mask
 from typing import List, Dict, Optional, Tuple, Any
 import time
 from functools import lru_cache
+try:
+    from capi_nas_state import file_write_intent
+except Exception:
+    from contextlib import nullcontext
+    def file_write_intent(path):
+        return nullcontext(None)
 
 
 def heatmap_to_uint8(anomaly_map: np.ndarray) -> np.ndarray:
@@ -1138,10 +1144,13 @@ class HeatmapManager:
         return cls(heatmap_config.get("base_dir", "/data/capi_ai/heatmaps"), record_format)
 
     def _write_image(self, filepath: Path, image: np.ndarray) -> str:
-        if self.save_format in ("jpg", "jpeg"):
-            ok = cv2.imwrite(str(filepath), image, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        else:
-            ok = cv2.imwrite(str(filepath), image)
+        with file_write_intent(filepath) as intent:
+            if self.save_format in ("jpg", "jpeg"):
+                ok = cv2.imwrite(str(filepath), image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            else:
+                ok = cv2.imwrite(str(filepath), image)
+            if intent is not None:
+                intent["succeeded"] = bool(ok)
         if not ok:
             raise OSError(f"無法寫入推論圖片 {filepath}")
         return str(filepath)

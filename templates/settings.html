@@ -961,6 +961,20 @@
         }
     }
 
+    @media (max-width: 640px) {
+        header .container { flex-direction: column; align-items: stretch; gap: 12px; }
+        header h1 { font-size: 1.15rem; flex-wrap: wrap; }
+        header nav { display: flex; gap: 12px; max-width: 100%; overflow-x: auto; padding-bottom: 4px; }
+        header nav a { flex: 0 0 auto; margin-left: 0; font-size: 0.84rem; }
+        .settings-user-bar { flex-wrap: wrap; }
+        .settings-user-bar > div { min-width: 0; overflow-wrap: anywhere; }
+        .settings-logout-btn { flex: 0 0 auto; white-space: nowrap; }
+        .reload-bar { flex-direction: column; align-items: stretch; gap: 12px; }
+        .reload-bar .info { align-items: flex-start; }
+        .reload-bar .info svg { flex: 0 0 20px; }
+        .btn-reload { justify-content: center; width: 100%; white-space: nowrap; }
+    }
+
     .image-abnormal-pane.active {
         display: block;
     }
@@ -1949,6 +1963,12 @@
     <!-- Will be populated by JS -->
     <div style="text-align:center; color:var(--text-muted); padding:40px; width: 100%;">載入中...</div>
 </div>
+
+{% if settings_user and (settings_user.is_admin is sameas true or settings_user.is_admin is sameas 1) %}
+<div id="pane-nas" class="settings-tab-pane-block">
+    {% include "_nas_settings.html" %}
+</div>
+{% endif %}
 
 <!-- Change History -->
 <div id="pane-history" class="settings-tab-pane-block">
@@ -3774,6 +3794,7 @@
         // 因此 fusion 下「標示但不鎖定」，讓使用者自行決定是否啟用四邊灰塵過濾。
         const cvDustFilterInfoByFusion = aoiCoordEnabled && inspectorVal === 'fusion';
         const cvDustFilterInfoReason = 'fusion 下此開關對 fusion 產出的 aoi_edge defect 不生效（已由 fusion 內部統一處理）；四邊 (left/right/top/bottom) 檢測仍受此開關影響';
+        const nasPane = document.getElementById('pane-nas');
         const visibleTabs = [
             inferenceImageParams.length > 0 || patchcoreParams.length > 0 ? 'patchcore' : null,
             scratchParams.length > 0 ? 'scratch-classifier' : null,
@@ -3787,6 +3808,7 @@
             'data-retention',
             SETTINGS_USER && SETTINGS_USER.can_manage_accounts ? 'mark-shadow' : null,
             SETTINGS_USER && SETTINGS_USER.can_manage_accounts ? 'side-white' : null,
+            nasPane ? 'nas' : null,
             SETTINGS_USER && SETTINGS_USER.can_manage_accounts ? 'accounts' : null,
             'history',
         ].filter(Boolean);
@@ -3809,6 +3831,7 @@
             ${SETTINGS_USER && SETTINGS_USER.can_manage_accounts ? `<button class="settings-tab-btn ${currentTab === 'mark-shadow' ? 'active' : ''}" data-target="mark-shadow" onclick="switchTab('mark-shadow')">🔬 Mark PPOCR檢查</button>` : ''}
             ${SETTINGS_USER && SETTINGS_USER.can_manage_accounts ? `<button class="settings-tab-btn ${currentTab === 'side-white' ? 'active' : ''}" data-target="side-white" onclick="switchTab('side-white')">側拍檢測設定</button>` : ''}
             ${SETTINGS_USER && SETTINGS_USER.can_manage_accounts ? `<a class="settings-tab-btn" href="/white-frame" style="text-decoration:none;">🖼️ 白框總表</a>` : ''}
+            ${nasPane ? `<button class="settings-tab-btn ${currentTab === 'nas' ? 'active' : ''}" data-target="nas" aria-controls="pane-nas" onclick="switchTab('nas')">☁️ NAS 圖片上傳設定</button>` : ''}
             ${SETTINGS_USER && SETTINGS_USER.can_manage_accounts ? `<button class="settings-tab-btn ${currentTab === 'accounts' ? 'active' : ''}" data-target="accounts" onclick="switchTab('accounts')">👤 帳號管理</button>` : ''}
             <button class="settings-tab-btn ${currentTab === 'history' ? 'active' : ''}" data-target="history" onclick="switchTab('history')">📋 修改紀錄</button>
         `;
@@ -4220,6 +4243,26 @@
             ${renderSideWhitePane()}
             ${renderRetentionPane()}
         `;
+
+        if (nasPane) {
+            nasPane.classList.toggle('active', currentTab === 'nas');
+            if (currentTab === 'nas') {
+                const nasTab = tabsContainer.querySelector('[data-target="nas"]');
+                if (nasTab) {
+                    const tabBounds = nasTab.getBoundingClientRect();
+                    const containerBounds = tabsContainer.getBoundingClientRect();
+                    const accountsTab = tabsContainer.querySelector('[data-target="accounts"]');
+                    const accountBounds = accountsTab && accountsTab.getBoundingClientRect();
+                    const rightEdge = accountBounds && accountBounds.right - tabBounds.left <= containerBounds.width
+                        ? accountBounds.right : tabBounds.right;
+                    if (rightEdge > containerBounds.right) {
+                        tabsContainer.scrollLeft += rightEdge - containerBounds.right;
+                    } else if (tabBounds.left < containerBounds.left) {
+                        tabsContainer.scrollLeft -= containerBounds.left - tabBounds.left;
+                    }
+                }
+            }
+        }
 
         // 延遲初始化可視化工具
         setTimeout(() => {

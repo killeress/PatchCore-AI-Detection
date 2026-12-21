@@ -19,6 +19,7 @@ import logging
 import hashlib
 import hmac
 import math
+import uuid
 from contextlib import closing
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -36,6 +37,88 @@ _FACTORY_DAY_START_TIME = "07:30:00"
 _MES_COMPARISON_FULL_SCAN_DAYS = 30
 _POOL_SERIES_SQL = f"substr(trim(machine_id), 1, {SERIES_PREFIX_LENGTH}) COLLATE NOCASE"
 logger = logging.getLogger(__name__)
+
+
+def _record_nas_overview_events(conn, record_id, nas_generation):
+    """Record optional metadata without losing the enclosing business write."""
+    events = []
+    try:
+        from capi_nas_state import record_event
+        conn.execute("SAVEPOINT nas_overview_events")
+        for row in conn.execute(
+            "SELECT id FROM image_results WHERE record_id=? AND COALESCE(heatmap_path, '')<>''",
+            (record_id,),
+        ).fetchall():
+            events.append(record_event(conn, record_id, nas_generation, "overview", row[0]))
+        for kind, table in (("tile", "tile_results"), ("edge", "edge_defect_results")):
+            for row in conn.execute(
+                f"SELECT child.id FROM {table} child JOIN image_results img "
+                "ON img.id=child.image_result_id WHERE img.record_id=? "
+                "AND COALESCE(child.heatmap_path, '')<>''", (record_id,),
+            ).fetchall():
+                events.append(record_event(conn, record_id, nas_generation, kind, row[0]))
+        conn.execute("RELEASE SAVEPOINT nas_overview_events")
+        return events
+    except Exception:
+        logger.exception("NAS overview event tracking failed for record %s", record_id)
+        try:
+            conn.execute("ROLLBACK TO SAVEPOINT nas_overview_events")
+            conn.execute("RELEASE SAVEPOINT nas_overview_events")
+            conn.execute("UPDATE nas_metadata SET tracking_failed=1 WHERE singleton=1")
+        except Exception:
+            logger.exception("Unable to persist NAS tracking failure")
+        return []
+
+
+def _finish_nas_operations(conn, operations, event_ids):
+    if not operations:
+        if event_ids:
+            try:
+                conn.execute("UPDATE nas_metadata SET tracking_failed=1 WHERE singleton=1")
+            except Exception:
+                logger.exception("Unable to persist untracked NAS producer failure")
+        return
+    try:
+        from capi_nas_state import finish_producer
+        conn.execute("SAVEPOINT nas_finish_operations")
+        try:
+            for operation in operations:
+                finish_producer(conn, operation["scope"], operation["op_id"], operation["intents"],
+                                event_ids, heatmap_root=operation.get("heatmap_root"))
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT nas_finish_operations")
+            raise
+        finally:
+            conn.execute("RELEASE SAVEPOINT nas_finish_operations")
+    except Exception:
+        logger.exception("NAS producer operation tracking failed")
+        try:
+            conn.execute("UPDATE nas_metadata SET tracking_failed=1 WHERE singleton=1")
+        except Exception:
+            logger.exception("Unable to persist NAS tracking failure")
+
+
+def _record_nas_child_event(conn, record_id, nas_generation, kind, source_id):
+    try:
+        from capi_nas_state import record_event
+        if nas_generation is None:
+            raise ValueError("NAS event generation is unknown")
+        conn.execute("SAVEPOINT nas_child_event")
+        try:
+            event_id = record_event(conn, record_id, nas_generation, kind, source_id)
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT nas_child_event")
+            raise
+        finally:
+            conn.execute("RELEASE SAVEPOINT nas_child_event")
+        return event_id
+    except Exception:
+        logger.exception("NAS %s event tracking failed for record %s", kind, record_id)
+        try:
+            conn.execute("UPDATE nas_metadata SET tracking_failed=1 WHERE singleton=1")
+        except Exception:
+            logger.exception("Unable to persist NAS tracking failure")
+        return None
 
 _DEFAULT_CENTRAL_DASHBOARD_CONFIG = {
     "title": "寧波廠區 CAPI AI 中控看板",
@@ -189,6 +272,12 @@ class CAPIDatabase:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        try:
+            from capi_nas_state import OwnerLocks
+            self._nas_owner_locks = OwnerLocks(self.db_path)
+        except Exception:
+            self._nas_owner_locks = False
+            logger.exception('NAS producer owner locks unavailable')
         self._init_db()
 
     def _get_conn(self, timeout: float = 30) -> sqlite3.Connection:
@@ -198,6 +287,69 @@ class CAPIDatabase:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    def _mark_nas_tracking_failed(self):
+        try:
+            conn = self._get_conn(timeout=0.1)
+            try:
+                conn.execute("UPDATE nas_metadata SET tracking_failed=1 WHERE singleton=1")
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            logger.exception("Unable to persist NAS tracking failure")
+
+    def begin_nas_scope(self, scope, *, heatmap_root=None):
+        """Start a short producer marker; never wait for network or abort business."""
+        try:
+            from capi_nas_state import begin_scope
+            scope = str(Path(scope).resolve())
+            op_id = uuid.uuid4().hex
+            locks = getattr(self, '_nas_owner_locks', None)
+            if locks is False:
+                raise RuntimeError('NAS producer owner locks unavailable')
+            guard = locks.owner() if locks is not None else None
+            conn = self._get_conn(timeout=0.1)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                begin_scope(conn, scope, op_id, owner_token=guard.token if guard is not None else None,
+                            owner_identity=guard.identity if guard is not None else None)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+            return {"scope": scope, "op_id": op_id, "heatmap_root": heatmap_root}
+        except Exception:
+            logger.exception("Unable to begin NAS producer scope")
+            self._mark_nas_tracking_failed()
+            return None
+
+    def abort_nas_scope(self, operation):
+        if not operation:
+            return
+        try:
+            from capi_nas_state import abort_scope, finish_producer
+            conn = self._get_conn(timeout=0.1)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if operation.get("intents") is None:
+                    abort_scope(conn, operation["scope"], operation["op_id"])
+                else:
+                    # The writer returned through its guard, so exact writes are
+                    # known. With no committed events, invalidate these paths only.
+                    finish_producer(conn, operation["scope"], operation["op_id"],
+                                    operation["intents"], ())
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        except Exception:
+            logger.exception("Unable to abort NAS producer scope")
+            self._mark_nas_tracking_failed()
 
     def _init_db(self):
         """建立資料表"""
@@ -1285,6 +1437,25 @@ class CAPIDatabase:
 
             self._init_inference_statistics_history(conn)
             conn.commit()
+            # Keep the upgrade watermark and all NAS tables in a single serialized
+            # transaction, independent of the legacy executescript migrations.
+            guards = []
+            committed = False
+            try:
+                from capi_nas_state import initialize, recover_abandoned, release_owner_guards
+                conn.execute("BEGIN IMMEDIATE")
+                initialize(conn)
+                locks = getattr(self, '_nas_owner_locks', None)
+                if locks:
+                    guards = recover_abandoned(conn, locks)
+                conn.commit()
+                committed = True
+            except Exception:
+                conn.rollback()
+                logger.exception("NAS metadata initialization failed; NAS tracking unavailable")
+            finally:
+                if guards:
+                    release_owner_guards(conn, guards, committed=committed)
         finally:
             conn.close()
 
@@ -1392,6 +1563,7 @@ class CAPIDatabase:
         image_preprocess_pipeline: Optional[list] = None,
         image_preprocess_timing: Optional[dict] = None,
         image_preprocess_pipelines: Optional[Dict[str, list]] = None,
+        nas_operations: Optional[List[Dict]] = None,
     ) -> int:
         """
         儲存一筆完整推論記錄
@@ -1591,6 +1763,8 @@ class CAPIDatabase:
                                  edge_data.get("dust_detail_text", ""))
                             )
 
+                nas_event_ids = _record_nas_overview_events(conn, record_id, 0)
+                _finish_nas_operations(conn, nas_operations, nas_event_ids)
                 conn.commit()
                 return record_id
             except Exception as e:
@@ -1618,7 +1792,8 @@ class CAPIDatabase:
         image_preprocess_pipeline: Optional[list] = None,
         image_preprocess_timing: Optional[dict] = None,
         image_preprocess_pipelines: Optional[Dict[str, list]] = None,
-    ) -> None:
+        nas_operations: Optional[List[Dict]] = None,
+    ) -> Optional[int]:
         """
         重新推論後覆蓋更新紀錄 (同一 record_id)
 
@@ -1811,7 +1986,28 @@ class CAPIDatabase:
                                  edge_data.get("dust_detail_text", ""))
                             )
 
+                nas_generation = None
+                try:
+                    from capi_nas_state import bump_rerun
+                    conn.execute("SAVEPOINT nas_rerun")
+                    try:
+                        nas_generation = bump_rerun(conn, record_id)
+                    except Exception:
+                        conn.execute("ROLLBACK TO SAVEPOINT nas_rerun")
+                        raise
+                    finally:
+                        conn.execute("RELEASE SAVEPOINT nas_rerun")
+                except Exception:
+                    logger.exception("NAS rerun tracking failed for record %s", record_id)
+                    try:
+                        conn.execute("UPDATE nas_metadata SET tracking_failed=1 WHERE singleton=1")
+                    except Exception:
+                        logger.exception("Unable to persist NAS tracking failure")
+                if nas_generation is not None:
+                    nas_event_ids = _record_nas_overview_events(conn, record_id, nas_generation)
+                    _finish_nas_operations(conn, nas_operations, nas_event_ids)
                 conn.commit()
+                return nas_generation
             except Exception as e:
                 conn.rollback()
                 raise e
@@ -2139,7 +2335,7 @@ class CAPIDatabase:
         result["payload"] = json.loads(result["payload"])
         return result
 
-    def save_side_white_result(self, record_id: int, payload: Dict, *, heatmap_dir: str = "") -> int:
+    def save_side_white_result(self, record_id: int, payload: Dict, *, heatmap_dir: str = "", nas_generation: Optional[int] = None, nas_operations: Optional[List[Dict]] = None) -> int:
         """Store side evidence and its log summary without changing formal judgments."""
         with self._lock:
             conn = self._get_conn()
@@ -2171,6 +2367,10 @@ class CAPIDatabase:
                                 SET inference_log = CASE WHEN COALESCE(inference_log, '') = '' THEN ?
                                     ELSE inference_log || char(10) || ? END WHERE id = ?""",
                              (note, note, record_id))
+                nas_event_id = None
+                if payload.get("artifacts"):
+                    nas_event_id = _record_nas_child_event(conn, record_id, nas_generation, "side", cursor.lastrowid)
+                _finish_nas_operations(conn, nas_operations, [nas_event_id] if nas_event_id else [])
                 conn.commit()
                 return cursor.lastrowid
             finally:
@@ -2450,10 +2650,12 @@ class CAPIDatabase:
             finally:
                 conn.close()
 
-    def get_record_detail(self, record_id: int) -> Optional[Dict]:
+    def get_record_detail(self, record_id: int, *, nas_tracking: bool = False) -> Optional[Dict]:
         """取得完整推論記錄 (含圖片和 tile 結果)"""
         conn = self._get_conn()
         try:
+            if nas_tracking:
+                conn.execute("BEGIN")
             record = conn.execute(
                 "SELECT * FROM inference_records WHERE id = ?",
                 (record_id,)
@@ -2462,6 +2664,13 @@ class CAPIDatabase:
                 return None
 
             result = dict(record)
+            if nas_tracking:
+                try:
+                    from capi_nas_state import generation
+                    result["_nas_generation"] = generation(conn, record_id)
+                except Exception:
+                    logger.exception("Unable to read NAS generation for record %s", record_id)
+                    result["_nas_generation"] = None
             side_white = conn.execute(
                 "SELECT * FROM side_white_results WHERE record_id = ?", (record_id,)
             ).fetchone()
@@ -2557,6 +2766,8 @@ class CAPIDatabase:
             decorate_edge_ng_evidence(result)
             return result
         finally:
+            if nas_tracking and conn.in_transaction:
+                conn.rollback()
             conn.close()
 
     def get_statistics(self, days: int = 7) -> Dict:
@@ -4093,6 +4304,8 @@ class CAPIDatabase:
         processing_seconds: float,
         error_message: str = "",
         source: str = "review",
+        nas_generation: Optional[int] = None,
+        nas_operations: Optional[List[Dict]] = None,
     ) -> Dict[str, Any]:
         """保存一筆規格內建議計算紀錄，保留歷史供反查。"""
         suggested = bool(suggestion and suggestion.get("suggested"))
@@ -4136,6 +4349,10 @@ class CAPIDatabase:
                         float(processing_seconds or 0.0),
                     )
                 )
+                nas_event_id = None
+                if log_source == "inference" and (detail or {}).get("visuals"):
+                    nas_event_id = _record_nas_child_event(conn, inference_record_id, nas_generation, "within", cursor.lastrowid)
+                _finish_nas_operations(conn, nas_operations, [nas_event_id] if nas_event_id else [])
                 conn.commit()
                 return self.get_within_spec_review_log(int(cursor.lastrowid)) or {}
             except Exception as e:

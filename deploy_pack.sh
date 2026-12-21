@@ -44,6 +44,18 @@ if [[ ! -f "$CREDENTIALS_FILE" || ! -s "$CREDENTIALS_FILE" ]]; then
     exit 1
 fi
 
+NAS_FILES=(capi_nas_state.py capi_nas_discovery.py capi_nas_config.py
+    capi_nas_smb.py capi_nas_worker.py capi_nas_web.py
+    capi_database.py capi_server.py capi_heatmap.py capi_side_white.py capi_web.py
+    install_nas_schedule.sh start_server.sh start_server.py
+    templates/_nas_settings.html templates/settings.html)
+for f in "${NAS_FILES[@]}"; do
+    if [ ! -f "$f" ]; then
+        echo "❌ 無法打包，缺少 NAS 部署檔案: $f" >&2
+        exit 1
+    fi
+done
+
 echo "📦 自 $(git log -1 --format='%h %s' $TAG) 以來的變更:"
 echo "$CHANGED" | while read f; do echo "  - $f"; done
 echo ""
@@ -58,7 +70,17 @@ if [ "$HIERARCHICAL" = true ]; then
 else
     ZIP_OPTIONS+=(-j)
 fi
-printf '%s\n' "$CHANGED" "$CREDENTIALS_FILE" | zip "${ZIP_OPTIONS[@]}" "$OUTDIR/$ZIPNAME" -@
+# Never package NAS private runtime state, even if a path appears in Git.
+# Add the template separately so flat mode does not destroy its required path.
+{
+    printf '%s\n' "$CHANGED" "$CREDENTIALS_FILE" "${NAS_FILES[@]}"
+} | while IFS= read -r f; do
+    case "/$f" in
+        */.capi-nas-state/*|*/nas.json|*/.nas-auth*|*/nas-auth*|/templates/_nas_settings.html|/templates/settings.html) continue ;;
+    esac
+    printf '%s\n' "$f"
+done | awk '!seen[$0]++' | zip "${ZIP_OPTIONS[@]}" "$OUTDIR/$ZIPNAME" -@
+zip -MM "$OUTDIR/$ZIPNAME" templates/_nas_settings.html templates/settings.html
 
 echo ""
 echo "✅ 已打包 → $OUTDIR/$ZIPNAME"

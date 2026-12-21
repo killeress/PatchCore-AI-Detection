@@ -30,6 +30,7 @@ var/
 # Databases
 *.db
 *.sqlite3
+.capi-nas-state/
 
 # Logs and Temporary files
 *.log

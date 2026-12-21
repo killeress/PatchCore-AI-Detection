@@ -1,0 +1,241 @@
+<style>
+    #nas-settings { margin-bottom: 24px; border-left: 3px solid #38bdf8; }
+    #nas-settings .settings-section-header { background: rgba(56, 189, 248, 0.08); border-bottom-color: rgba(56, 189, 248, 0.2); }
+    #nas-settings .settings-section-header .icon { flex: 0 0 32px; background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+    #nas-settings .nas-heading { flex: 1; min-width: 0; }
+    #nas-settings .nas-heading h2 { margin: 0; color: #bae6fd; font: inherit; overflow-wrap: anywhere; }
+    #nas-settings .nas-heading p { margin: 3px 0 0; color: var(--text-muted); font-size: 0.76rem; font-weight: 400; }
+    #nas-settings .nas-badge { flex: 0 0 auto; padding: 3px 8px; border-radius: 4px; background: rgba(59, 130, 246, 0.16); color: #93c5fd; font-size: 0.75rem; }
+    #nas-settings .nas-form { padding: 20px; }
+    #nas-settings .nas-intro { margin: 0 0 18px; color: var(--text-muted); font-size: 0.85rem; }
+    #nas-settings .nas-enable { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 12px; margin-bottom: 18px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.35); }
+    #nas-settings .nas-enable .switch { flex: 0 0 auto; }
+    #nas-settings .nas-enable-title { font-size: 0.88rem; font-weight: 600; }
+    #nas-settings .nas-enable p { margin: 6px 0 0; color: var(--text-muted); font-size: 0.78rem; line-height: 1.55; }
+    #nas-settings .nas-enable-description { grid-column: 1 / -1; }
+    #nas-settings .nas-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
+    #nas-settings .nas-group { min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.35); }
+    #nas-settings .nas-group h3 { margin: 0 0 14px; font-size: 0.9rem; }
+    #nas-settings .nas-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 14px; }
+    #nas-settings .nas-field { display: grid; gap: 6px; min-width: 0; font-size: 0.84rem; }
+    #nas-settings .nas-field .account-input { box-sizing: border-box; min-width: 0; }
+    #nas-settings .nas-help { color: var(--text-muted); font-size: 0.78rem; overflow-wrap: anywhere; }
+    #nas-settings fieldset { min-width: 0; margin: 16px 0; padding: 0; border: 0; }
+    #nas-settings legend { padding: 0; font-size: 0.84rem; font-weight: 600; }
+    #nas-settings .nas-types-intro { margin: 6px 0 12px; color: var(--text-muted); font-size: 0.78rem; line-height: 1.55; }
+    #nas-settings .nas-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+    #nas-settings .nas-type { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.42); }
+    #nas-settings .nas-type-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+    #nas-settings .nas-check { display: inline-flex; align-items: center; gap: 7px; min-height: 28px; font-size: 0.84rem; font-weight: 600; cursor: pointer; }
+    #nas-settings .nas-check input { flex: 0 0 auto; width: 16px; height: 16px; accent-color: #3b82f6; }
+    #nas-settings .nas-type-description { margin: 7px 0 0; color: var(--text-muted); font-size: 0.76rem; line-height: 1.55; overflow-wrap: anywhere; }
+    #nas-settings .nas-type-fields { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; }
+    #nas-settings .nas-type-field { max-width: 100%; padding: 2px 6px; border: 1px solid rgba(59, 130, 246, 0.22); border-radius: 4px; background: rgba(59, 130, 246, 0.08); color: #bfdbfe; font-size: 0.7rem; font-family: 'Fira Code', monospace; overflow-wrap: anywhere; }
+    #nas-settings .nas-history { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+    #nas-settings .nas-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+    #nas-settings .nas-status { margin-top: 18px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.35); }
+    #nas-settings .nas-status h3 { margin: 0 0 8px; font-size: 0.9rem; }
+    #nas-settings .nas-status div { font-size: 0.84rem; line-height: 1.6; overflow-wrap: anywhere; }
+    #nas-settings .nas-status #nas-result { color: #93c5fd; }
+    #nas-settings .nas-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin: 10px 0 0; }
+    #nas-settings .nas-metric { min-width: 0; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: rgba(15, 23, 42, 0.48); }
+    #nas-settings .nas-metric dt { color: var(--text-muted); font-size: 0.74rem; }
+    #nas-settings .nas-metric dd { margin: 4px 0 0; color: var(--text); font-family: 'Fira Code', monospace; overflow-wrap: anywhere; }
+    #nas-settings .nas-status-errors { margin-top: 10px; color: var(--text-muted); }
+    #nas-settings :focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
+    @media (max-width: 900px) {
+        #nas-settings .nas-grid { grid-template-columns: minmax(0, 1fr); }
+        #nas-settings .nas-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 560px) {
+        #nas-settings .nas-choices { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 480px) {
+        #nas-settings .nas-form { padding: 16px; }
+        #nas-settings .nas-fields { grid-template-columns: minmax(0, 1fr); }
+        #nas-settings .nas-enable { grid-template-columns: auto minmax(0, 1fr); }
+        #nas-settings .nas-actions .account-btn { flex: 1 1 100%; }
+        #nas-settings .nas-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        #nas-settings .nas-metric:first-child { grid-column: 1 / -1; }
+    }
+</style>
+<section class="settings-section" id="nas-settings" aria-labelledby="nas-title">
+    <div class="settings-section-header">
+        <div class="icon" aria-hidden="true">☁️</div>
+        <div class="nas-heading">
+            <h2 id="nas-title">NAS 圖片上傳設定</h2>
+            <p>連線、圖片類型與批次狀態</p>
+        </div>
+        <span class="nas-badge">僅管理員</span>
+    </div>
+    <form id="nas-form" class="nas-form">
+        <p class="nas-intro">設定於下一批生效，不需重新載入推論服務。</p>
+        <div class="nas-enable">
+            <label class="switch" title="啟用或暫停 NAS 上傳"><input name="enabled" type="checkbox" checked aria-label="啟用 NAS 上傳" aria-describedby="nas-enabled-description"><span class="slider"></span></label>
+            <span class="nas-enable-title">啟用 NAS 上傳</span>
+            <p class="nas-enable-description" id="nas-enabled-description">關閉後僅暫停上傳；系統會繼續追蹤記錄並保留上傳隊列，關閉期間不會連線 SMB，重新啟用後繼續待傳。仍可使用「測試已儲存設定」執行連線測試。</p>
+        </div>
+        <div class="nas-grid">
+            <section class="nas-group">
+                <h3>連線設定</h3>
+                <div class="nas-fields">
+                    <label class="nas-field">伺服器地址 <input class="account-input" name="server" required></label>
+                    <label class="nas-field">Share <input class="account-input" name="share" required></label>
+                    <label class="nas-field">基礎路徑 <input class="account-input" name="base_path" required></label>
+                    <label class="nas-field">網域 <input class="account-input" name="domain"></label>
+                    <label class="nas-field">使用者名稱 <input class="account-input" name="username"></label>
+                    <div class="nas-field">
+                        <label class="nas-field">密碼 <input class="account-input" name="password" type="password" autocomplete="new-password" value="" aria-describedby="nas-password-state"></label>
+                        <span class="nas-help" id="nas-password-state"></span>
+                    </div>
+                </div>
+            </section>
+            <section class="nas-group">
+                <h3>上傳設定</h3>
+                <label class="nas-field">週期（分鐘） <input class="account-input" name="interval_minutes" type="number" min="1" value="30" required></label>
+                <fieldset>
+                    <legend>圖片類型</legend>
+                    <p class="nas-types-intro">依資料庫記錄的實際圖片路徑批次上傳，不以 AI/AOI 判定結果過濾；未產生的圖片不會被判為失敗。</p>
+                    <div class="nas-choices">
+                        <article class="nas-type" data-nas-kind="overview">
+                            <div class="nas-type-header"><label class="nas-check"><input name="overview" type="checkbox" checked aria-describedby="nas-type-overview-description">整片異常總覽圖</label></div>
+                            <p class="nas-type-description" id="nas-type-overview-description">顯示整片異常位置與推論熱區。程式僅在該影像已有異常 Tile 或邊緣缺陷時產生總覽圖，沒有產圖便不會建立待傳項目。</p>
+                            <div class="nas-type-fields"><span class="nas-type-field">來源：image_results.heatmap_path</span><span class="nas-type-field">條件：已有異常 Tile 或邊緣缺陷</span></div>
+                        </article>
+                        <article class="nas-type" data-nas-kind="tile">
+                            <div class="nas-type-header"><label class="nas-check"><input name="tile" type="checkbox" checked aria-describedby="nas-type-tile-description">異常 Tile 熱力細節圖</label></div>
+                            <p class="nas-type-description" id="nas-type-tile-description">顯示每個異常 Tile 的原圖、異常熱力圖、分數與判定資訊；只處理程式已產生 anomaly map 的 Tile。</p>
+                            <div class="nas-type-fields"><span class="nas-type-field">來源：tile_results.heatmap_path</span><span class="nas-type-field">條件：Tile 有 anomaly map</span></div>
+                        </article>
+                        <article class="nas-type" data-nas-kind="side">
+                            <div class="nas-type-header"><label class="nas-check"><input name="side" type="checkbox" checked aria-describedby="nas-type-side-description">側拍白點檢查圖</label></div>
+                            <p class="nas-type-description" id="nas-type-side-description">側拍結果 payload.artifacts 中實際產出的白點檢查 JPG/JPEG；若側拍晚於主記錄完成，後續批次仍會發現。</p>
+                            <div class="nas-type-fields"><span class="nas-type-field">來源：side_white_results.artifacts</span><span class="nas-type-field">格式：JPG / JPEG</span></div>
+                        </article>
+                        <article class="nas-type" data-nas-kind="within">
+                            <div class="nas-type-header"><label class="nas-check"><input name="within" type="checkbox" checked aria-describedby="nas-type-within-description">規格內自動檢核圖</label></div>
+                            <p class="nas-type-description" id="nas-type-within-description">處理自動規格內檢核產生的 crop、mask、overlay 等附圖；只接受 source='inference'，不包含人工 review 來源。</p>
+                            <div class="nas-type-fields"><span class="nas-type-field">條件：source='inference'</span><span class="nas-type-field">來源：detail_json.visuals[*].urls</span><span class="nas-type-field">PNG 可依 NAS 回應轉 JPG</span></div>
+                        </article>
+                        <article class="nas-type" data-nas-kind="edge">
+                            <div class="nas-type-header"><label class="nas-check"><input name="edge" type="checkbox" aria-describedby="nas-type-edge-description">邊緣缺陷檢出圖</label></div>
+                            <p class="nas-type-description" id="nas-type-edge-description">顯示邊緣 CV 檢出的缺陷與遮罩結果；只有資料庫已記錄該類 heatmap_path 的圖片才會上傳。</p>
+                            <div class="nas-type-fields"><span class="nas-type-field">來源：edge_defect_results.heatmap_path</span><span class="nas-type-field">依來源副檔名</span></div>
+                        </article>
+                    </div>
+                </fieldset>
+                <div class="nas-history"><label class="nas-check"><input name="history" type="checkbox">歷史補傳</label>
+                    <p class="nas-help">勾選後依時間順序補傳首次可取得的歷史圖片；取消勾選可暫停。成功圖片不會重傳。</p></div>
+            </section>
+        </div>
+        <div class="nas-actions"><button class="account-btn primary" type="submit">儲存 NAS 設定</button>
+            <button class="account-btn" type="button" id="nas-test">測試已儲存設定</button></div>
+        <section class="nas-status">
+            <h3>上傳狀態</h3>
+            <div id="nas-result" role="status">載入中…</div>
+            <div id="nas-status" role="status" aria-live="polite">上傳狀態尚未就緒</div>
+        </section>
+    </form>
+</section>
+<script>
+(() => {
+    const form = document.getElementById('nas-form');
+    const result = document.getElementById('nas-result');
+    const status = document.getElementById('nas-status');
+    const fields = form.elements;
+    const types = ['overview', 'tile', 'side', 'within', 'edge'];
+    let token = '';
+    let dirty = false;
+    let saving = false;
+    const snapshot = () => ({
+        enabled: fields.enabled.checked,
+        ...Object.fromEntries(['server', 'share', 'base_path', 'domain', 'username', 'password'].map(key => [key, fields[key].value])),
+        interval_minutes: Number(fields.interval_minutes.value),
+        enabled_types: Object.fromEntries(types.map(key => [key, fields[key].checked])),
+        history: fields.history.checked,
+    });
+    form.addEventListener('input', () => { dirty = true; });
+    form.addEventListener('change', () => { dirty = true; });
+    const message = (text) => { result.textContent = text; };
+    async function request(url, options = {}) {
+        const response = await fetch(url, {credentials: 'same-origin', cache: 'no-store', ...options});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'NAS 操作失敗');
+        return data;
+    }
+    function apply(config) {
+        fields.enabled.checked = config.enabled !== false;
+        for (const key of ['server', 'share', 'base_path', 'domain', 'username', 'interval_minutes']) fields[key].value = config[key] ?? '';
+        fields.password.value = '';
+        document.getElementById('nas-password-state').textContent = config.password_configured ? '已設定；留空保持不變' : '未設定';
+        for (const key of types) fields[key].checked = !!(config.enabled_types || {})[key];
+        fields.history.checked = !!config.history;
+    }
+    function renderStatus(s) {
+        const failed = Number.isInteger(s.retry) && Number.isInteger(s.missing) ? s.retry + s.missing : '—';
+        const errors = (s.errors || []).join('、');
+        status.textContent = '';
+        if (!s.ready) {
+            status.textContent = `${s.message || '上傳狀態尚未就緒'}${errors ? ' / 錯誤：' + errors : ''}`;
+            return;
+        }
+        const metrics = document.createElement('dl');
+        metrics.className = 'nas-metrics';
+        const items = [
+            ['最近批次', s.last_run || '—'], ['待傳', s.pending ?? '—'], ['成功', s.success ?? '—'],
+            ['重試', s.retry ?? '—'], ['缺檔', s.missing ?? '—'], ['失敗', failed],
+        ];
+        for (const [label, value] of items) {
+            const item = document.createElement('div');
+            item.className = 'nas-metric';
+            const term = document.createElement('dt');
+            const detail = document.createElement('dd');
+            term.textContent = label;
+            detail.textContent = String(value);
+            item.appendChild(term);
+            item.appendChild(detail);
+            metrics.appendChild(item);
+        }
+        status.appendChild(metrics);
+        const errorLine = document.createElement('div');
+        errorLine.className = 'nas-status-errors';
+        errorLine.textContent = `錯誤：${errors || '無'}`;
+        status.appendChild(errorLine);
+    }
+    async function load() {
+        try {
+            const data = await request('/api/settings/nas');
+            token = data.csrf_token;
+            if (!dirty && !saving) apply(data.config);
+            renderStatus(data.status || {});
+            message('設定已載入');
+        } catch (error) { message(error.message); }
+    }
+    async function post(url, body) {
+        return request(url, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': token}, body: JSON.stringify(body)});
+    }
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const submitted = snapshot();
+        const submittedPassword = submitted.password;
+        saving = true;
+        try {
+            const data = await post('/api/settings/nas', submitted);
+            if (JSON.stringify(snapshot()) === JSON.stringify(submitted)) {
+                apply(data.config);
+                dirty = false;
+            } else if (submittedPassword && fields.password.value === submittedPassword) {
+                fields.password.value = '';
+                document.getElementById('nas-password-state').textContent = data.config.password_configured ? '已設定；留空保持不變' : '未設定';
+            }
+            message('設定已儲存，下一批生效');
+        } catch (error) { message(error.message); }
+        finally { saving = false; }
+    });
+    document.getElementById('nas-test').addEventListener('click', async () => {
+        try { message('正在測試已儲存設定…'); await post('/api/settings/nas/test', {}); message('連線測試成功'); }
+        catch (error) { message(error.message); }
+    });
+    load();
+})();
+</script>

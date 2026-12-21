@@ -11,7 +11,10 @@ CRLF 行尾，導致 `/bin/bash^M: bad interpreter`。Python 對 CRLF 完全免�
     python start_server.py -c xxx.yaml     # 配合任一動作指定 config
 """
 import argparse
+import hashlib
 import os
+import posixpath
+import shlex
 import shutil
 import signal
 import socket
@@ -28,6 +31,93 @@ LOG_DIR = Path("/data/capi_ai/logs")
 HEATMAP_DIR = Path("/data/capi_ai/heatmaps")
 DEFAULT_CONFIG = "server_config.yaml"
 SERVER_SCRIPT = "capi_server.py"
+
+
+def _cron_username():
+    import pwd
+    return pwd.getpwuid(os.geteuid()).pw_name
+
+
+def _manage_nas_schedule(app_root, python_exe, config_file, ensure):
+    """Update only this app's marker in the invoking user's crontab."""
+    for value in (app_root, python_exe, config_file):
+        if not posixpath.isabs(value) or any(c in value for c in "\r\n\x00\\"):
+            raise ValueError("NAS schedule requires safe absolute paths")
+    app_root = posixpath.normpath(app_root)
+    marker = "# CAPI_NAS_" + hashlib.sha256(app_root.encode()).hexdigest()
+    env = dict(os.environ, LC_ALL="C")
+    listing = subprocess.run(["crontab", "-l"], text=True, capture_output=True, env=env, timeout=3)
+    if listing.returncode:
+        if (listing.returncode != 1 or not listing.stderr.startswith("no crontab for ")
+                or listing.stderr.strip() != f"no crontab for {_cron_username()}"):
+            raise RuntimeError("could not read current user's crontab")
+        old = ""
+    else:
+        old = listing.stdout
+    lines = [line for line in old.splitlines() if not line.endswith(" " + marker)]
+    if ensure:
+        args = [python_exe, posixpath.join(app_root, "capi_nas_worker.py"),
+                "tick", "--config", config_file]
+        command = ("cd " + shlex.quote(app_root) + " && exec " +
+                   " ".join(shlex.quote(arg) for arg in args)).replace("%", r"\%")
+        lines.append("* * * * * " + command + " " + marker)
+    new = "\n".join(lines) + ("\n" if lines else "")
+    if new != old:
+        result = subprocess.run(["crontab", "-"], input=new, text=True,
+                                capture_output=True, env=env, timeout=3)
+        if result.returncode:
+            raise RuntimeError("could not update current user's crontab")
+
+
+def _register_nas_schedule(app_root, python_exe, config_file, ensure):
+    _manage_nas_schedule(app_root, python_exe, config_file, ensure)
+    if ensure:
+        result = subprocess.run(
+            [python_exe, posixpath.join(app_root, "capi_nas_worker.py"),
+             "resume", "--config", config_file], check=False, cwd=app_root, timeout=3,
+        )
+        if result.returncode:
+            raise RuntimeError("NAS worker resume failed")
+
+
+def _remove_and_quiesce_nas(app_root):
+    app_root = posixpath.normpath(app_root)
+    marker = "# CAPI_NAS_" + hashlib.sha256(app_root.encode()).hexdigest()
+    result = subprocess.run(["crontab", "-l"], text=True, capture_output=True,
+                            env=dict(os.environ, LC_ALL="C"), timeout=3)
+    if result.returncode:
+        raise RuntimeError("cannot determine registered NAS configuration")
+    entries = [line for line in result.stdout.splitlines() if line.endswith(" " + marker)]
+    if len(entries) != 1 or not entries[0].startswith("* * * * * "):
+        raise RuntimeError("cannot identify exactly one NAS schedule")
+    command = entries[0][len("* * * * * "):-len(" " + marker)].replace(r"\%", "%")
+    words = shlex.split(command)
+    if words[:4] != ["cd", app_root, "&&", "exec"]:
+        raise RuntimeError("unexpected NAS schedule working directory")
+    args = words[4:]
+    if (len(args) != 5 or args[1] != posixpath.join(app_root, "capi_nas_worker.py")
+            or args[2:4] != ["tick", "--config"]):
+        raise RuntimeError("unexpected NAS schedule command")
+    python_exe, config_file = args[0], args[4]
+    _manage_nas_schedule(app_root, python_exe, config_file, False)
+    result = subprocess.run([python_exe, args[1], "quiesce", "--config", config_file,
+                             "--timeout", "30"], check=False, cwd=app_root, timeout=35)
+    if result.returncode:
+        raise RuntimeError("NAS worker did not quiesce; retain NAS files")
+
+
+def _ensure_nas_schedule(config_file):
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "install_nas_schedule.sh"),
+             "--app-root", str(SCRIPT_DIR), "--python", os.path.abspath(sys.executable),
+             "--config", str(Path(config_file).resolve()), "--ensure"],
+            check=False, timeout=10,
+        )
+        if result.returncode:
+            raise RuntimeError(f"registrar exited {result.returncode}")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"WARNING: NAS schedule registration failed: {exc}", file=sys.stderr)
 
 
 def _station_name() -> str:
@@ -175,6 +265,9 @@ def cmd_start(config_file: str) -> int:
     if n:
         print(f"Cleared {n} __pycache__ dirs (avoid stale .pyc)")
 
+    if sys.platform.startswith("linux"):
+        _ensure_nas_schedule(config_path)
+
     print()
     print("Starting server...")
     # Use os.execv to replace this Python process with capi_server.py.
@@ -188,6 +281,28 @@ def cmd_start(config_file: str) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--nas-rollback-internal":
+        try:
+            _remove_and_quiesce_nas(sys.argv[2])
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"WARNING: NAS rollback: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--nas-schedule-internal":
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--app-root", required=True)
+        parser.add_argument("--python", required=True)
+        parser.add_argument("--config", required=True)
+        mode = parser.add_mutually_exclusive_group(required=True)
+        mode.add_argument("--ensure", action="store_true")
+        mode.add_argument("--remove", action="store_true")
+        args = parser.parse_args(sys.argv[2:])
+        try:
+            _register_nas_schedule(args.app_root, args.python, args.config, args.ensure)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"ERROR: NAS schedule: {exc}", file=sys.stderr)
+            return 1
+        return 0
     parser = argparse.ArgumentParser(
         description="CAPI/AAPI AI server launcher (Python, CRLF-immune)",
         formatter_class=argparse.RawDescriptionHelpFormatter,

@@ -11,6 +11,12 @@ import cv2
 import numpy as np
 
 from capi_config import normalize_side_white_params
+try:
+    from capi_nas_state import file_write_intent
+except Exception:
+    from contextlib import nullcontext
+    def file_write_intent(path):
+        return nullcontext(None)
 
 ALGORITHM = "side-white-cv-v8"
 logger = logging.getLogger("capi.side_white")
@@ -532,7 +538,10 @@ def _save_preview(path, image):
     ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])
     if not ok:
         raise OSError("無法產生側拍檢測預覽")
-    encoded.tofile(str(path))
+    with file_write_intent(path) as intent:
+        encoded.tofile(str(path))
+        if intent is not None:
+            intent["succeeded"] = True
     return str(path.resolve())
 
 
