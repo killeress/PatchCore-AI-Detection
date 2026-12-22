@@ -268,3 +268,54 @@ def test_conversion_encodes_jpeg_and_removes_temporary_file(monkeypatch):
     assert written[0].startswith(b'\xff\xd8')
     assert png.tobytes() == before
     assert removed == ['converted.jpg']
+
+
+def test_listing_accepts_blank_dos_attributes_and_forces_c_locale(fake):
+    seen_env = []
+
+    def runner(argv, **kwargs):
+        seen_env.append(kwargs.get('env', {}))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '  .                                   D        0  Mon Dec 21 10:00:00 2026\n'
+                '  ..                                  D        0  Mon Dec 21 10:00:00 2026\n'
+                '  20261221                           DA        0  Mon Dec 21 10:00:00 2026\n'
+                '  no_attr_file.jpg                        12345  Mon Dec 21 10:00:00 2026\n'
+            ),
+            stderr='',
+        )
+
+    client = SMBClient(CONFIG, runner)
+    entries = client._list(['ALL', 'AI', 'CAPI'])
+    assert entries['20261221'] == ('20261221', True, 0)
+    assert entries['no_attr_file.jpg'] == ('no_attr_file.jpg', False, 12345)
+    assert seen_env[0].get('LC_ALL') == 'C'
+
+
+def test_case_insensitive_directory_reuse_and_dir_cache_reduce_smb_calls(fake):
+    fake.dirs.update({'ALL/AI/CAPI/20261221', 'ALL/AI/CAPI/20261221/capi01'})
+    client = SMBClient(CONFIG, fake)
+    first = client.upload(Path('a.jpg'), '20261221/CAPI01/PANEL1', 'a.jpg', 0)
+    assert first.remote_name == 'a.jpg'
+    assert 'ALL/AI/CAPI/20261221/capi01/PANEL1/a.jpg' in fake.files
+    calls_after_first = len(fake.calls)
+    second = client.upload(Path('b.jpg'), '20261221/CAPI01/PANEL1', 'b.jpg', 0)
+    assert second.remote_name == 'b.jpg'
+    # Second file in same cached folder only runs pre-ls, put, post-ls (3 calls, 0 dir walk calls).
+    assert len(fake.calls) - calls_after_first == 3
+
+
+def test_png_blocked_policy_remembered_within_batch(fake, monkeypatch):
+    @contextmanager
+    def converted(self, local):
+        yield Path('converted.jpg')
+    monkeypatch.setattr(SMBClient, '_convert_png', converted)
+    fake.fail_put['png'] = 'NT_STATUS_ACCESS_DENIED'
+    client = SMBClient(CONFIG, fake)
+    assert client.upload(Path('a.png'), '20261221/M/P', 'a.png', 0).remote_name == 'a_png.jpg'
+    before_second = len(fake.calls)
+    assert client.upload(Path('b.png'), '20261221/M/P', 'b.png', 0).remote_name == 'b_png.jpg'
+    second_calls = fake.calls[before_second:]
+    assert not any('b.png' in call for call in second_calls)
+    assert any('b_png.jpg' in call for call in second_calls)

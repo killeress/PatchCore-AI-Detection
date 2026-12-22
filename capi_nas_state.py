@@ -205,12 +205,18 @@ def file_write_intent(path):
 
 
 @contextmanager
-def producer_capture(db, scope, *, heatmap_root=None):
+def producer_capture(db, scope, *, heatmap_root=None, timeout=None):
     """Hold no database/network lock while a producer creates its files."""
     operation = None
     try:
         if db is not None and scope:
-            operation = db.begin_nas_scope(scope, heatmap_root=heatmap_root)
+            if timeout is not None:
+                try:
+                    operation = db.begin_nas_scope(scope, heatmap_root=heatmap_root, timeout=timeout)
+                except TypeError:
+                    operation = db.begin_nas_scope(scope, heatmap_root=heatmap_root)
+            else:
+                operation = db.begin_nas_scope(scope, heatmap_root=heatmap_root)
     except Exception:
         _logger.exception("Unable to start NAS producer tracking")
         try:
@@ -457,7 +463,7 @@ class SnapshotPermit:
     scope: str
     epoch: int
     op_id: str
-    clock: int
+    ancestor_scopes: tuple = ()
 
 
 def _event_paths(event, heatmap_root):
@@ -564,18 +570,26 @@ def snapshot_permit(conn, event_id, source_path):
     if conn.in_transaction:
         return None
     path_key = _path_key(source_path)
-    rows = conn.execute("""SELECT p.scope,s.epoch,p.op_id,candidate.scope,
-        (SELECT COALESCE(MAX(start_tick),0) FROM nas_scope_operations)
+    rows = conn.execute("""SELECT p.scope,s.epoch,p.op_id,
+        anc.scope,anc.epoch,anc.dirty,anc.active,anc.recovered
         FROM nas_event_paths e
         JOIN nas_path_owner p ON p.path_key=e.path_key AND p.op_id=e.op_id
         JOIN nas_events event ON event.id=e.event_id AND event.record_id=p.record_id
              AND event.generation=p.generation
         JOIN nas_scope_operations owner ON owner.op_id=p.op_id
         JOIN nas_scopes s ON s.scope=p.scope
-        LEFT JOIN (SELECT scope,NULL AS finish_tick FROM nas_scopes WHERE dirty=1
-                   UNION SELECT scope,NULL FROM nas_scope_operations WHERE active=1
-                   UNION SELECT scope,finish_tick FROM nas_recovered_scopes) candidate
-             ON candidate.finish_tick IS NULL OR candidate.finish_tick>=owner.start_tick
+        LEFT JOIN (
+            SELECT sc.scope AS scope, sc.epoch AS epoch, sc.dirty AS dirty,
+                   EXISTS(SELECT 1 FROM nas_scope_operations o WHERE o.scope=sc.scope AND o.active=1) AS active,
+                   0 AS recovered, NULL AS finish_tick
+            FROM nas_scopes sc
+            UNION ALL
+            SELECT o.scope, NULL, 0, 1, 0, NULL
+            FROM nas_scope_operations o WHERE o.active=1
+            UNION ALL
+            SELECT r.scope, NULL, 0, 0, 1, r.finish_tick
+            FROM nas_recovered_scopes r
+        ) anc ON anc.finish_tick IS NULL OR anc.finish_tick>=owner.start_tick
         WHERE e.event_id=? AND e.path_key=? AND p.uncertain=0 AND s.dirty=0
         AND EXISTS (SELECT 1 FROM nas_metadata WHERE singleton=1 AND tracking_failed=0)
         AND NOT EXISTS (SELECT 1 FROM nas_scope_operations o WHERE o.scope=p.scope AND o.active=1)""",
@@ -583,11 +597,44 @@ def snapshot_permit(conn, event_id, source_path):
     if not rows:
         return None
     target = Path(path_key)
-    for _, _, _, candidate, _ in rows:
-        if candidate is not None and target.is_relative_to(Path(_path_key(candidate))):
-            return None
-    scope, epoch, op_id, _, clock = rows[0]
-    return SnapshotPermit(event_id, path_key, scope, epoch, op_id, clock)
+    ancestors = set()
+    for _, _, _, anc_scope, anc_epoch, anc_dirty, anc_active, anc_recovered in rows:
+        if anc_scope is None:
+            continue
+        anc_key = _path_key(anc_scope)
+        if target.is_relative_to(Path(anc_key)):
+            if anc_dirty or anc_active or anc_recovered:
+                return None
+            if anc_epoch is not None:
+                ancestors.add((anc_key, int(anc_epoch)))
+    scope, epoch, op_id = rows[0][0], rows[0][1], rows[0][2]
+    return SnapshotPermit(event_id, path_key, scope, epoch, op_id, tuple(sorted(ancestors)))
+
+
+def reset_tracking_failure(conn):
+    """Safely clear tracking_failed / dirty flags while advancing event boundaries.
+
+    Pre-reset unverified events and dirty-scope files remain quarantined so only
+    cleanly tracked post-reset writes can be permitted for upload.
+    """
+    if not conn.in_transaction:
+        raise RuntimeError('NAS tracking reset requires a write transaction')
+    boundary = conn.execute('SELECT COALESCE(MAX(id), 0) FROM nas_events').fetchone()[0]
+    tick = conn.execute('SELECT COALESCE(MAX(start_tick), 0) FROM nas_scope_operations').fetchone()[0]
+    dirty_scopes = [row[0] for row in conn.execute('SELECT scope FROM nas_scopes WHERE dirty=1').fetchall()]
+    for scope in dirty_scopes:
+        conn.execute("""INSERT INTO nas_recovered_scopes(scope, finish_tick) VALUES (?, ?)
+            ON CONFLICT(scope) DO UPDATE SET finish_tick=MAX(finish_tick, excluded.finish_tick)""",
+            (scope, tick))
+    conn.execute('UPDATE nas_scopes SET dirty=0 WHERE dirty=1')
+    conn.execute("""UPDATE nas_category_epochs
+        SET enabled_from_event_id=MAX(enabled_from_event_id, ?)
+        WHERE enabled=1""", (boundary,))
+    conn.execute('UPDATE nas_metadata SET tracking_failed=0 WHERE singleton=1')
+    conn.execute('DELETE FROM nas_owner_cleanup_errors')
+    conn.execute("""DELETE FROM nas_owner_anomalies WHERE op_id NOT IN (
+        SELECT op_id FROM nas_scope_operations WHERE active=1)""")
+    return {'boundary_event_id': int(boundary), 'cleared_dirty_scopes': len(dirty_scopes)}
 
 
 def recovered_path(conn, event_id, source_path):

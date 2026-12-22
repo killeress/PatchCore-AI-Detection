@@ -1209,17 +1209,25 @@ class HeatmapManager:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 180, 255), 1)
         return header
 
-    def get_save_dir(self, glass_id: str, date_str: str = "") -> Path:
+    def get_save_dir(self, glass_id: str, date_str: str = "", run_tag: str = "") -> Path:
         """
         取得儲存目錄路徑
 
         Args:
             glass_id: 玻璃 ID
             date_str: 日期字串 (YYYYMMDD)，空值則使用今天
+            run_tag: 可選的單次推論子目錄標籤（隔離同日重複投片與重推路徑）
         """
         if not date_str:
             date_str = time.strftime("%Y%m%d")
         save_dir = self.base_dir / date_str / glass_id
+        if run_tag:
+            safe_tag = "".join(
+                ch if ch.isalnum() or ch in "_.-" else "_"
+                for ch in str(run_tag).strip()
+            ).strip(".")[:80]
+            if safe_tag:
+                save_dir = save_dir / safe_tag
         save_dir.mkdir(parents=True, exist_ok=True)
         return save_dir
 
@@ -2907,6 +2915,7 @@ class HeatmapManager:
         save_tile_detail: bool = True,
         date_str: str = "",
         omit_image: np.ndarray = None,
+        run_tag: str = "",
     ) -> Dict:
         """
         儲存整個 Panel 的所有熱力圖
@@ -2919,11 +2928,12 @@ class HeatmapManager:
             save_tile_detail: 是否儲存 tile 細節
             date_str: 日期字串
             omit_image: OMIT 原圖 (用於邊緣缺陷 OMIT 交叉驗證)
+            run_tag: 可選的單次推論子目錄標籤
 
         Returns:
             {"dir": save_dir, "files": [...]}
         """
-        save_dir = self.get_save_dir(glass_id, date_str)
+        save_dir = self.get_save_dir(glass_id, date_str, run_tag=run_tag)
         saved_files = []
 
         for result in results:

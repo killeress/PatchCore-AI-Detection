@@ -288,9 +288,9 @@ class CAPIDatabase:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
-    def _mark_nas_tracking_failed(self):
+    def _mark_nas_tracking_failed(self, *, timeout: float = 1.0):
         try:
-            conn = self._get_conn(timeout=0.1)
+            conn = self._get_conn(timeout=timeout)
             try:
                 conn.execute("UPDATE nas_metadata SET tracking_failed=1 WHERE singleton=1")
                 conn.commit()
@@ -299,7 +299,7 @@ class CAPIDatabase:
         except Exception:
             logger.exception("Unable to persist NAS tracking failure")
 
-    def begin_nas_scope(self, scope, *, heatmap_root=None):
+    def begin_nas_scope(self, scope, *, heatmap_root=None, timeout: float = 1.0):
         """Start a short producer marker; never wait for network or abort business."""
         try:
             from capi_nas_state import begin_scope
@@ -309,7 +309,7 @@ class CAPIDatabase:
             if locks is False:
                 raise RuntimeError('NAS producer owner locks unavailable')
             guard = locks.owner() if locks is not None else None
-            conn = self._get_conn(timeout=0.1)
+            conn = self._get_conn(timeout=timeout)
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 begin_scope(conn, scope, op_id, owner_token=guard.token if guard is not None else None,
@@ -326,12 +326,12 @@ class CAPIDatabase:
             self._mark_nas_tracking_failed()
             return None
 
-    def abort_nas_scope(self, operation):
+    def abort_nas_scope(self, operation, *, timeout: float = 2.0):
         if not operation:
             return
         try:
             from capi_nas_state import abort_scope, finish_producer
-            conn = self._get_conn(timeout=0.1)
+            conn = self._get_conn(timeout=timeout)
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 if operation.get("intents") is None:
@@ -350,6 +350,21 @@ class CAPIDatabase:
         except Exception:
             logger.exception("Unable to abort NAS producer scope")
             self._mark_nas_tracking_failed()
+
+    def recover_nas_tracking(self) -> Dict[str, int]:
+        """Reset NAS tracking_failed/dirty flags from the current event boundary."""
+        from capi_nas_state import reset_tracking_failure
+        conn = self._get_conn(timeout=5.0)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            result = reset_tracking_failure(conn)
+            conn.commit()
+            return result
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_db(self):
         """建立資料表"""

@@ -2469,6 +2469,8 @@
                 if (typeof exRedraw === 'function') exRedraw();
                 if (typeof updateEdgeVisualizer === 'function') updateEdgeVisualizer();
             }, 50);
+        } else if (tabId === 'nas') {
+            if (typeof window._refreshNasStatus === 'function') window._refreshNasStatus();
         }
     };
 

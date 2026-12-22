@@ -400,18 +400,28 @@ def test_nas_status_displays_individual_metrics_or_not_ready_message(ready):
     template = (Path(__file__).resolve().parents[1] / 'templates' / '_nas_settings.html').read_text(encoding='utf-8')
     source = template.split('<script>', 1)[1].split('</script>', 1)[0]
     response = {
-        'config': {'server': '127.0.0.1', 'share': 'DEMO$', 'base_path': 'demo', 'domain': 'DEMO',
-                   'username': 'demo', 'interval_minutes': 30, 'password_configured': False,
+        'config': {'enabled': True, 'server': '127.0.0.1', 'share': 'DEMO$', 'base_path': 'demo', 'domain': 'DEMO',
+                   'username': 'demo', 'interval_minutes': 30, 'password_configured': True,
                    'enabled_types': {'overview': True, 'tile': True, 'side': True, 'within': True, 'edge': False},
-                   'history': False},
+                   'judgment_filter': 'all', 'judgment_values': [],
+                   'history': False, 'backfill_start_date': '', 'backfill_end_date': ''},
         'csrf_token': 'fixture',
-        'status': {'ready': ready, 'last_run': '2026-01-01T10:30:00', 'pending': 3, 'success': 12,
-                   'retry': 1, 'missing': 2, 'errors': ['NETWORK_ERROR'], 'message': '上傳狀態尚未就緒'},
+        'status': {'ready': ready, 'state': 'degraded' if ready else 'scheduler_unavailable',
+                   'last_run': '2026-01-01T10:30:00.123456', 'last_tick': '2026-01-01T10:40:00',
+                   'next_run': '2026-01-01T11:00:00',
+                   'pending': 3, 'success': 12, 'last_batch_success': 4, 'in_flight': 1,
+                   'retry': 1, 'missing': 2, 'blocked': 5,
+                   'errors': ['NETWORK_ERROR'], 'message': '上傳狀態尚未就緒',
+                   'recent_issues': [
+                       {'record_id': 99, 'glass_id': 'PID99', 'machine_no': 'CAPI01', 'kind': 'within',
+                        'state': 'blocked', 'attempt': 5, 'error': 'NETWORK_ERROR',
+                        'updated_at': '2026-01-01T10:30:00', 'request_time': '2026-01-01 10:00:00'},
+                   ]},
     }
     harness = r'''
 const assert = require('node:assert/strict');
 class Element {
-  constructor() { this.children = []; this._text = ''; this.className = ''; }
+  constructor() { this.children = []; this._text = ''; this.className = ''; this.hidden = false; this.disabled = false; }
   set textContent(value) { this._text = String(value); this.children = []; }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
   appendChild(child) { this.children.push(child); return child; }
@@ -421,7 +431,9 @@ const names = ['enabled','server','share','base_path','domain','username','passw
                 'overview','tile','side','within','edge','history'];
 const form = new Element(); form.elements = Object.fromEntries(names.map(name => [name, new Element()]));
 const nodes = {'nas-form':form, 'nas-result':new Element(), 'nas-status':new Element(),
-               'nas-password-state':new Element(), 'nas-test':new Element()};
+               'nas-state-pill':new Element(), 'nas-password-state':new Element(), 'nas-test':new Element(),
+               'nas-refresh':new Element(), 'nas-run-now':new Element(), 'nas-retry-failed':new Element(),
+               'nas-recover':new Element()};
 global.document = {getElementById:id => nodes[id], createElement:() => new Element()};
 const response = RESPONSE;
 global.fetch = async () => ({ok:true, json:async () => response});
@@ -429,21 +441,27 @@ global.fetch = async () => ({ok:true, json:async () => response});
     check = r'''
 setTimeout(() => {
   const status = nodes['nas-status'];
+  const errBox = status.children.find(child => child.className === 'nas-status-errors');
+  assert.ok(errBox && errBox.textContent.includes('NAS 網路連線異常') && errBox.textContent.includes('NETWORK_ERROR'));
   if (!response.status.ready) {
-    assert.equal(status.textContent, '上傳狀態尚未就緒 / 錯誤：NETWORK_ERROR');
+    assert.ok(status.textContent.includes('上傳狀態尚未就緒'));
+    assert.equal(nodes['nas-state-pill'].textContent, '● 排程尚未啟動');
   } else {
+    const sched = status.children.find(child => child.className === 'nas-status-schedule');
+    assert.ok(sched && sched.textContent.includes('2026-01-01 10:30:00') && !sched.textContent.includes('.123456'));
     const metrics = status.children.find(child => child.className === 'nas-metrics');
     assert.ok(metrics, 'ready status must contain individually readable metrics');
-    const pairs = metrics.children.map(item => item.children.map(child => child.textContent));
-    assert.deepEqual(pairs, [['最近批次','2026-01-01T10:30:00'], ['待傳','3'], ['成功','12'],
-                             ['重試','1'], ['缺檔','2'], ['失敗','3']]);
-    assert.equal(status.children.find(child => child.className === 'nas-status-errors').textContent,
-                 '錯誤：NETWORK_ERROR');
+    const pairs = metrics.children.map(item => [item.children[0].textContent, item.children[1].textContent]);
+    assert.deepEqual(pairs, [['累計成功','12'], ['待傳','3'], ['上傳中','1'], ['待重試','1'], ['缺檔','2'], ['永久阻擋','5']]);
+    assert.equal(metrics.children[0].children[2].textContent, '本批 +4');
+    const issues = status.children.find(child => child.className === 'nas-issues-wrap');
+    assert.ok(issues && issues.textContent.includes('PID99') && issues.textContent.includes('永久阻擋'));
+    assert.equal(nodes['nas-retry-failed'].hidden, false);
   }
 }, 0);
 '''
-    result = subprocess.run([node, '-e', harness + source + check], stdout=subprocess.DEVNULL, timeout=10)
-    assert result.returncode == 0
+    result = subprocess.run([node, '-e', harness + source + check], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize('phase', ['load', 'save'])
@@ -505,6 +523,82 @@ setTimeout(async()=>{
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize('category,expected_status,expected_keyword', [
+    ('auth', 400, '驗證失敗'),
+    ('permission', 403, '權限'),
+    ('network timeout', 504, '逾時'),
+    ('network unavailable', 502, 'smbclient'),
+])
+def test_test_connection_reports_specific_smb_error_category_without_secrets(
+    dependencies, monkeypatch, category, expected_status, expected_keyword
+):
+    import capi_nas_smb
+
+    class FakeSMBError(RuntimeError):
+        def __init__(self, cat):
+            self.category = cat
+            super().__init__('fixture-secret')
+
+    monkeypatch.setattr(capi_nas_smb, 'SMBError', FakeSMBError, raising=False)
+
+    def fail(self):
+        raise FakeSMBError(category)
+
+    monkeypatch.setattr(capi_nas_smb.SMBClient, 'test_connection', fail)
+    h = admin()
+    token = get_token(h)
+    h.headers.update({'Content-Type': 'application/json', 'X-CSRF-Token': token})
+    status, payload, _ = run(h, 'POST', '/api/settings/nas/test')
+    assert status == expected_status
+    assert expected_keyword in payload['error']
+    assert 'fixture-secret' not in str(payload)
+
+
+@pytest.mark.parametrize('path', [
+    '/api/settings/nas/run-now',
+    '/api/settings/nas/retry-failed',
+    '/api/settings/nas/recover',
+])
+def test_control_endpoints_require_admin_and_csrf(path, dependencies, monkeypatch):
+    import capi_nas_worker
+
+    called = []
+    monkeypatch.setattr(capi_nas_worker, 'request_run_now', lambda p: called.append(('run_now', p)), raising=False)
+    monkeypatch.setattr(capi_nas_worker, 'request_retry_failed', lambda p: called.append(('retry', p)), raising=False)
+    monkeypatch.setattr(capi_nas_worker, 'request_clear_control_errors', lambda p: called.append(('clear', p)), raising=False)
+
+    # Non-admin rejected
+    h_non = Handler({'is_admin': False})
+    assert run(h_non, 'POST', path)[0] == 403
+    assert called == []
+
+    # Admin without CSRF rejected
+    h = admin()
+    token = get_token(h)
+    h.headers.update({'Content-Type': 'application/json'})
+    assert run(h, 'POST', path)[0] == 403
+    assert called == []
+
+    # Admin with valid CSRF succeeds
+    h.db.recover_nas_tracking = lambda: {'boundary_event_id': 5, 'cleared_dirty_scopes': 1}
+    h.headers['X-CSRF-Token'] = token
+    status, payload, _ = run(h, 'POST', path)
+    assert status == 200
+    assert payload['ok'] is True
+    assert 'status' in payload
+
+
+def test_template_contains_judgment_filter_backfill_dates_and_status_toolbar():
+    rendered = (Path(__file__).resolve().parents[1] / 'templates' / '_nas_settings.html').read_text(encoding='utf-8')
+    for token in (
+        'name="judgment_filter"', 'value="ng_only"', 'value="custom"',
+        'name="backfill_start_date"', 'name="backfill_end_date"',
+        'id="nas-refresh"', 'id="nas-run-now"', 'id="nas-retry-failed"', 'id="nas-recover"',
+        '上傳狀態概覽',
+    ):
+        assert token in rendered
+
+
 @pytest.mark.parametrize('enabled', [True, False])
 def test_nas_master_switch_loads_and_saves_boolean_unchanged(enabled):
     node = shutil.which('node')
@@ -551,6 +645,82 @@ setTimeout(async()=>{
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize('category,expected_status,expected_keyword', [
+    ('auth', 400, '驗證失敗'),
+    ('permission', 403, '權限'),
+    ('network timeout', 504, '逾時'),
+    ('network unavailable', 502, 'smbclient'),
+])
+def test_test_connection_reports_specific_smb_error_category_without_secrets(
+    dependencies, monkeypatch, category, expected_status, expected_keyword
+):
+    import capi_nas_smb
+
+    class FakeSMBError(RuntimeError):
+        def __init__(self, cat):
+            self.category = cat
+            super().__init__('fixture-secret')
+
+    monkeypatch.setattr(capi_nas_smb, 'SMBError', FakeSMBError, raising=False)
+
+    def fail(self):
+        raise FakeSMBError(category)
+
+    monkeypatch.setattr(capi_nas_smb.SMBClient, 'test_connection', fail)
+    h = admin()
+    token = get_token(h)
+    h.headers.update({'Content-Type': 'application/json', 'X-CSRF-Token': token})
+    status, payload, _ = run(h, 'POST', '/api/settings/nas/test')
+    assert status == expected_status
+    assert expected_keyword in payload['error']
+    assert 'fixture-secret' not in str(payload)
+
+
+@pytest.mark.parametrize('path', [
+    '/api/settings/nas/run-now',
+    '/api/settings/nas/retry-failed',
+    '/api/settings/nas/recover',
+])
+def test_control_endpoints_require_admin_and_csrf(path, dependencies, monkeypatch):
+    import capi_nas_worker
+
+    called = []
+    monkeypatch.setattr(capi_nas_worker, 'request_run_now', lambda p: called.append(('run_now', p)), raising=False)
+    monkeypatch.setattr(capi_nas_worker, 'request_retry_failed', lambda p: called.append(('retry', p)), raising=False)
+    monkeypatch.setattr(capi_nas_worker, 'request_clear_control_errors', lambda p: called.append(('clear', p)), raising=False)
+
+    # Non-admin rejected
+    h_non = Handler({'is_admin': False})
+    assert run(h_non, 'POST', path)[0] == 403
+    assert called == []
+
+    # Admin without CSRF rejected
+    h = admin()
+    token = get_token(h)
+    h.headers.update({'Content-Type': 'application/json'})
+    assert run(h, 'POST', path)[0] == 403
+    assert called == []
+
+    # Admin with valid CSRF succeeds
+    h.db.recover_nas_tracking = lambda: {'boundary_event_id': 5, 'cleared_dirty_scopes': 1}
+    h.headers['X-CSRF-Token'] = token
+    status, payload, _ = run(h, 'POST', path)
+    assert status == 200
+    assert payload['ok'] is True
+    assert 'status' in payload
+
+
+def test_template_contains_judgment_filter_backfill_dates_and_status_toolbar():
+    rendered = (Path(__file__).resolve().parents[1] / 'templates' / '_nas_settings.html').read_text(encoding='utf-8')
+    for token in (
+        'name="judgment_filter"', 'value="ng_only"', 'value="custom"',
+        'name="backfill_start_date"', 'name="backfill_end_date"',
+        'id="nas-refresh"', 'id="nas-run-now"', 'id="nas-retry-failed"', 'id="nas-recover"',
+        '上傳狀態概覽',
+    ):
+        assert token in rendered
+
+
 def test_nas_master_switch_defaults_true_when_config_omits_enabled():
     node = shutil.which('node')
     if not node:
@@ -583,3 +753,79 @@ setTimeout(()=>assert.equal(form.elements.enabled.checked,true),0);
 '''.replace('RESPONSE', json.dumps(response, ensure_ascii=True))
     result = subprocess.run([node, '-e', harness + source], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('category,expected_status,expected_keyword', [
+    ('auth', 400, '驗證失敗'),
+    ('permission', 403, '權限'),
+    ('network timeout', 504, '逾時'),
+    ('network unavailable', 502, 'smbclient'),
+])
+def test_test_connection_reports_specific_smb_error_category_without_secrets(
+    dependencies, monkeypatch, category, expected_status, expected_keyword
+):
+    import capi_nas_smb
+
+    class FakeSMBError(RuntimeError):
+        def __init__(self, cat):
+            self.category = cat
+            super().__init__('fixture-secret')
+
+    monkeypatch.setattr(capi_nas_smb, 'SMBError', FakeSMBError, raising=False)
+
+    def fail(self):
+        raise FakeSMBError(category)
+
+    monkeypatch.setattr(capi_nas_smb.SMBClient, 'test_connection', fail)
+    h = admin()
+    token = get_token(h)
+    h.headers.update({'Content-Type': 'application/json', 'X-CSRF-Token': token})
+    status, payload, _ = run(h, 'POST', '/api/settings/nas/test')
+    assert status == expected_status
+    assert expected_keyword in payload['error']
+    assert 'fixture-secret' not in str(payload)
+
+
+@pytest.mark.parametrize('path', [
+    '/api/settings/nas/run-now',
+    '/api/settings/nas/retry-failed',
+    '/api/settings/nas/recover',
+])
+def test_control_endpoints_require_admin_and_csrf(path, dependencies, monkeypatch):
+    import capi_nas_worker
+
+    called = []
+    monkeypatch.setattr(capi_nas_worker, 'request_run_now', lambda p: called.append(('run_now', p)), raising=False)
+    monkeypatch.setattr(capi_nas_worker, 'request_retry_failed', lambda p: called.append(('retry', p)), raising=False)
+    monkeypatch.setattr(capi_nas_worker, 'request_clear_control_errors', lambda p: called.append(('clear', p)), raising=False)
+
+    # Non-admin rejected
+    h_non = Handler({'is_admin': False})
+    assert run(h_non, 'POST', path)[0] == 403
+    assert called == []
+
+    # Admin without CSRF rejected
+    h = admin()
+    token = get_token(h)
+    h.headers.update({'Content-Type': 'application/json'})
+    assert run(h, 'POST', path)[0] == 403
+    assert called == []
+
+    # Admin with valid CSRF succeeds
+    h.db.recover_nas_tracking = lambda: {'boundary_event_id': 5, 'cleared_dirty_scopes': 1}
+    h.headers['X-CSRF-Token'] = token
+    status, payload, _ = run(h, 'POST', path)
+    assert status == 200
+    assert payload['ok'] is True
+    assert 'status' in payload
+
+
+def test_template_contains_judgment_filter_backfill_dates_and_status_toolbar():
+    rendered = (Path(__file__).resolve().parents[1] / 'templates' / '_nas_settings.html').read_text(encoding='utf-8')
+    for token in (
+        'name="judgment_filter"', 'value="ng_only"', 'value="custom"',
+        'name="backfill_start_date"', 'name="backfill_end_date"',
+        'id="nas-refresh"', 'id="nas-run-now"', 'id="nas-retry-failed"', 'id="nas-recover"',
+        '上傳狀態概覽',
+    ):
+        assert token in rendered

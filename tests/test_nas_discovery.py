@@ -562,3 +562,59 @@ def test_bad_historical_json_does_not_block_independently_indexed_picture():
     assert db.execute('SELECT invalid_count FROM nas_legacy_scan_errors').fetchone()[0] == 1
     assert legacy_permit(db, candidate(event=None, path=str(root / 'legacy.png'))) is not None
     assert db.execute("SELECT COUNT(*) FROM nas_legacy_refs WHERE kind='side'").fetchone()[0] == 0
+
+
+def test_discover_filters_by_judgment_and_backfill_production_date_range():
+    db = sqlite3.connect(':memory:')
+    db.execute('CREATE TABLE inference_records(id INTEGER PRIMARY KEY, request_time TEXT, machine_no TEXT, glass_id TEXT, ai_judgment TEXT)')
+    db.execute('CREATE TABLE image_results(id INTEGER PRIMARY KEY, record_id INTEGER, heatmap_path TEXT)')
+    db.execute('CREATE TABLE tile_results(id INTEGER PRIMARY KEY, image_result_id INTEGER, heatmap_path TEXT)')
+    db.execute('CREATE TABLE edge_defect_results(id INTEGER PRIMARY KEY, image_result_id INTEGER, heatmap_path TEXT)')
+    db.execute('CREATE TABLE side_white_results(id INTEGER PRIMARY KEY, record_id INTEGER, payload TEXT)')
+    db.execute('CREATE TABLE within_spec_review_log(id INTEGER PRIMARY KEY, inference_record_id INTEGER, source TEXT, detail_json TEXT)')
+    root = Path.cwd()
+    # Record 1 & 2 are legacy (before initialize baseline):
+    # Record 1 at 2026-12-19 02:00 -> factory production day 20261218
+    # Record 2 at 2026-12-20 09:00 -> factory production day 20261220
+    db.executemany('INSERT INTO inference_records VALUES (?,?,?,?,?)', [
+        (1, '2026-12-19 02:00:00', 'M01', 'G1', 'NG'),
+        (2, '2026-12-20 09:00:00', 'M01', 'G2', 'NG(edge)'),
+    ])
+    db.executemany('INSERT INTO image_results VALUES (?,?,?)', [
+        (1, 1, str(root / 'old_day.jpg')),
+        (2, 2, str(root / 'in_range.jpg')),
+    ])
+    state.initialize(db)
+    db.executemany('INSERT INTO nas_category_epochs VALUES (?,1,0)', [('overview',)])
+    # Records 3, 4, 5 are post-upgrade events with distinct judgments.
+    db.executemany('INSERT INTO inference_records VALUES (?,?,?,?,?)', [
+        (3, '2026-12-21 08:00:00', 'M01', 'G3', 'OK'),
+        (4, '2026-12-21 08:01:00', 'M01', 'G4', 'OK-i'),
+        (5, '2026-12-21 08:02:00', 'M01', 'G5', 'NG'),
+    ])
+    db.executemany('INSERT INTO image_results VALUES (?,?,?)', [
+        (3, 3, str(root / 'ok.jpg')),
+        (4, 4, str(root / 'oki.jpg')),
+        (5, 5, str(root / 'ng.jpg')),
+    ])
+    state.begin_scope(db, str(root), 'op-post')
+    for rec_id, name in [(3, 'ok.jpg'), (4, 'oki.jpg'), (5, 'ng.jpg')]:
+        ev = state.record_event(db, rec_id, 0, 'overview', rec_id)
+        state.record_artifact(db, ev, str(root), 'op-post', str(root / name))
+    state.finish_scope(db, str(root), 'op-post')
+    db.commit()
+
+    for _ in range(30):
+        if advance_legacy_index(db, heatmap_root=root, page_size=5):
+            break
+
+    ng_only = discover(db, heatmap_root=root, history=False, enabled={'overview'}, judgment_filter='ng_only')
+    assert [c.record_id for c in ng_only] == [5]
+
+    custom = discover(db, heatmap_root=root, history=False, enabled={'overview'},
+                      judgment_filter='custom', judgment_values=['OK-i', 'NG'])
+    assert [c.record_id for c in custom] == [4, 5]
+
+    ranged = discover(db, heatmap_root=root, history=True, enabled={'overview'},
+                      backfill_start_date='2026-12-20', backfill_end_date='2026-12-20')
+    assert [c.record_id for c in ranged if c.event_id is None] == [2]

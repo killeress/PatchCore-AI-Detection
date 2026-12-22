@@ -6,20 +6,21 @@ import numpy as np
 import pytest
 
 from capi_config import CAPIConfig, normalize_side_white_params
-from capi_side_report import compare_side_record, crop_original_image, render_comparison_image
+from capi_side_report import (compare_side_record, crop_original_image, remaining_csjbl_records,
+                              render_comparison_image, side_inference_decision)
 from capi_side_white import _candidate_evidence, inspect_side_white_folder, load_omit_evidence
 
 
-def observed_row(omit, *, mode="suppress", threshold=.8, info=None, detector=None):
+def observed_row(omit, *, mode="suppress", threshold=.8, info=None, detector=None, residual_gray=10, margin=0):
     side = np.full((100, 100), 100, np.uint8)
     side[20:40, 20:60] = 10
     contour = [[20, 20], [59, 20], [59, 39], [20, 39]]
     candidate = {"id": 1, "side_bbox": [20, 20, 40, 20], "side_contour": contour,
-                 "front_contour": contour, "_mask": np.ones((20, 40), np.uint8), "bomb_ids": []}
-    params = normalize_side_white_params({"dust_mode": mode, "dust_overlap_ratio": threshold, "mapping_margin_px": 0})
+                 "front_contour": contour, "area_px": 800, "_mask": np.ones((20, 40), np.uint8), "bomb_ids": []}
+    params = normalize_side_white_params({"dust_mode": mode, "dust_overlap_ratio": threshold, "mapping_margin_px": margin})
     info = info or {"status": "available", "coordinate_space": "side_detection_pixels", "size": [100, 100]}
     _candidate_evidence(candidate, side, side, omit, detector or (lambda crop: (True, crop, 1, "surface")),
-                        info, np.eye(3), np.zeros_like(side), np.full(side.shape, 10, np.float32), params)
+                        info, np.eye(3), np.zeros_like(side), np.full(side.shape, residual_gray, np.float32), params)
     return {"status": "FILTERED" if candidate["disposition"] != "retained" else "CANDIDATES",
             "resolution_x": 100, "resolution_y": 100,
             "aoi_machine_coords": {"W0F00000": [{"defect_code": "CSJBL", "product_x": 40, "product_y": 30}]},
@@ -33,6 +34,77 @@ def full_omit():
     omit = np.zeros((100, 100), np.uint8)
     omit[20:40, 20:60] = 255
     return omit
+
+
+def omit_edge_row(gap=1.5):
+    omit = full_omit()
+    omit[20, 20] = 0  # The configured OMIT expansion covers this pixel.
+    row = observed_row(omit, residual_gray=-10, margin=1)
+    # The right edge is at side x=59, or product x=29.5. The AOI point is outside it.
+    row.update(resolution_x=50, resolution_y=50, ai_judgment="NG")
+    point = row["aoi_machine_coords"]["W0F00000"][0]
+    point.update(product_x=29.5 + gap, product_y=15)
+    row["ng_details"] = [{**point, "image": "W0F00000", "type": "aoi_passthrough"}]
+    return row
+
+
+@pytest.mark.parametrize("gap,expected", [(1.5, "OK-s"), (2, "OK-s"), (2.01, "NG"), (5, "NG")])
+def test_omit_edge_tolerance_uses_product_distance_and_full_coverage(gap, expected):
+    row = omit_edge_row(gap)
+    dust = row["payload"]["candidates"][0]["dust"]
+    assert dust["mask_overlap_ratio"] < dust["overlap_ratio"] == 1
+    for preview in (0, 50):
+        row["payload"]["parameters"]["csjbl_preview_radius_product_px"] = preview
+        decision = side_inference_decision(row)
+        assert decision["final_judgment"] == expected
+        point = decision["points"][0]
+        assert point["status"] == ("omit_suppressed" if expected == "OK-s" else "filtered")
+        assert f"{gap:.2f} 產品 px" in point["reason"]
+        if gap == 1.5:
+            assert decision["conversion"]["omit_points"] == 1
+            assert remaining_csjbl_records(["CSJBL0003100015W0F00000"], decision["points"]) == []
+
+
+@pytest.mark.parametrize("problem", ["partial_core", "uncovered", "residual", "missing_mask", "hole",
+                                     "mask_too_far", "missing_area", "bomb", "truncated", "other_ng"])
+def test_omit_edge_tolerance_never_bypasses_missing_or_contrary_evidence(problem):
+    row = omit_edge_row()
+    candidate = row["payload"]["candidates"][0]
+    dust = candidate["dust"]
+    if problem == "partial_core":
+        dust["core_overlap_ratio"] = .99
+    elif problem == "uncovered":
+        dust.update(uncovered_area_px=1, overlap_area_px=799)
+    elif problem == "residual":
+        candidate["remaining_area_px"] = 1
+    elif problem == "missing_mask":
+        dust.pop("suppressed_regions")
+    elif problem == "hole":
+        dust["suppressed_regions"][0]["holes"] = [[[61, 29], [63, 29], [63, 31], [61, 31]]]
+    elif problem == "mask_too_far":
+        # A simplified outline alone is insufficient when actual support is farther away.
+        dust["suppressed_regions"][0]["contour"] = [[20, 20], [57, 20], [57, 39], [20, 39]]
+    elif problem == "missing_area":
+        dust.pop("uncovered_area_px")
+    elif problem == "bomb":
+        candidate["bomb_ids"] = [1]
+    elif problem == "truncated":
+        row["payload"]["truncated"] = True
+    else:
+        row["ng_details"].append({"type": "ai_defect", "image": "WGF50500"})
+    assert side_inference_decision(row)["final_judgment"] == "NG"
+
+
+@pytest.mark.parametrize("distance,status", [(5, "matched"), (10, "guarded")])
+def test_omit_edge_tolerance_keeps_other_retained_defects(distance, status):
+    row = omit_edge_row()
+    row["status"] = "CANDIDATES"
+    x = 62 + 2 * distance
+    row["payload"]["candidates"].append({"id": 2, "disposition": "retained",
+        "side_contour": [[x, 25], [x + 5, 25], [x + 5, 35], [x, 35]]})
+    decision = side_inference_decision(row)
+    assert decision["points"][0]["status"] == status
+    assert decision["final_judgment"] == "NG"
 
 
 @pytest.mark.parametrize("mode", ["observe", "suppress", "off"])

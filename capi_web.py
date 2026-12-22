@@ -15642,11 +15642,16 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                 inline_operation = within_spec_info.pop("_nas_operation", None)
                 if inline_operation:
                     nas_within_operations.append(inline_operation)
+                visual_dir = within_spec_info.pop("_visual_dir", None)
                 visual_jobs = within_spec_info.pop("_visual_jobs", None)
                 if visual_jobs:
                     _update_status("正在儲存規格內檢查圖...")
                     root = getattr(getattr(cls, "heatmap_manager", None), "base_dir", None)
-                    with producer_capture(cls.db, root, heatmap_root=root) as operation:
+                    within_scope = visual_dir
+                    if not within_scope and isinstance(visual_jobs[0], dict):
+                        within_scope = (visual_jobs[0].get("kwargs") or {}).get("output_dir")
+                    within_scope = within_scope or root
+                    with producer_capture(cls.db, within_scope, heatmap_root=root, timeout=3.0) as operation:
                         _flush_within_spec_visual_jobs(visual_jobs)
                     if operation:
                         nas_within_operations.append(operation)
@@ -15654,9 +15659,19 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
             _update_status("正在儲存 heatmap...")
             heatmap_info = {}
             if cls.heatmap_manager:
-                # Heatmap folders can be shared by other records with the same glass ID.
-                # Retain their images, and use the files returned by this run for the DB.
-                with producer_capture(cls.db, getattr(cls.heatmap_manager, "base_dir", None)) as nas_heatmap_operation:
+                # Isolate rerun heatmaps into a dedicated run folder so concurrent
+                # or repeated-PID records never overwrite each other's files.
+                import uuid as _uuid
+                heatmap_scope = getattr(cls.heatmap_manager, "base_dir", None)
+                extra_heatmap_kwargs = {}
+                if hasattr(cls.heatmap_manager, "get_save_dir") and callable(cls.heatmap_manager.get_save_dir):
+                    hm_date = datetime.now().strftime("%Y%m%d")
+                    run_tag = f"rerun_{record_id}_{datetime.now().strftime('%H%M%S_%f')}_{_uuid.uuid4().hex[:6]}"
+                    heatmap_scope = cls.heatmap_manager.get_save_dir(
+                        detail["glass_id"], date_str=hm_date, run_tag=run_tag,
+                    )
+                    extra_heatmap_kwargs = {"date_str": hm_date, "run_tag": run_tag}
+                with producer_capture(cls.db, heatmap_scope, timeout=3.0) as nas_heatmap_operation:
                     heatmap_info = cls.heatmap_manager.save_panel_heatmaps(
                         glass_id=detail["glass_id"],
                         results=results,
@@ -15664,6 +15679,7 @@ class CAPIWebHandler(ScratchCenterMixin, BaseHTTPRequestHandler):
                         save_overview=True,
                         save_tile_detail=True,
                         omit_image=omit_image_raw,
+                        **extra_heatmap_kwargs,
                     )
 
             _update_status("正在更新資料庫...")

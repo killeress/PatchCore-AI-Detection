@@ -33,7 +33,11 @@ class _PutRejected(SMBError):
 # Exclude all command separators, quoting, globbing, Windows forbidden names,
 # and controls rather than trying to escape ambiguous smbclient syntax.
 _FORBIDDEN = re.compile(r'[\x00-\x1f\x7f"\'`;*?<>|:]')
-_ROW = re.compile(r'^\s{2,}(.+?)\s+([A-Z]+)\s+(\d+)\s+\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s*$')
+# Real Windows/NetApp/Samba smbclient listings may omit DOS attribute letters
+# when flags such as Archive (A) are cleared, so the attribute column is optional.
+_ROW = re.compile(
+    r'^\s{2,}(.+?)\s+(?:([ADHRSVNOTCEPIL]+)\s+)?(\d+)\s+\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s*$'
+)
 _STATUS = re.compile(r'NT_STATUS_[A-Z0-9_]+')
 
 
@@ -76,6 +80,8 @@ class SMBClient:
     def __init__(self, config, runner=subprocess.run):
         self.config = dict(config)
         self.runner = runner
+        self._known_dirs = {}
+        self._png_blocked = False
 
     def _validate_config(self):
         c = self.config
@@ -122,10 +128,14 @@ class SMBClient:
 
     def _run(self, command):
         c = self.config
+        env = dict(os.environ, LC_ALL='C', LANG='C')
         with self._auth_file() as auth:
             args = ['/usr/bin/smbclient', '//' + c['server'] + '/' + c['share'], '-A', auth, '-c', command]
             try:
-                result = self.runner(args, capture_output=True, text=True, errors='replace', timeout=60, shell=False)
+                result = self.runner(
+                    args, capture_output=True, text=True, errors='replace',
+                    timeout=60, shell=False, env=env,
+                )
             except subprocess.TimeoutExpired:
                 raise SMBError('network timeout') from None
             except (OSError, subprocess.SubprocessError):
@@ -140,8 +150,8 @@ class SMBClient:
     def _cd(self, parts):
         return 'cd ' + _quote('\\'.join(parts)) + '; ' if parts else ''
 
-    def _list(self, parts):
-        output = self._run(self._cd(parts) + 'ls')
+    @staticmethod
+    def _parse_listing(output):
         entries = {}
         for line in output.splitlines():
             if not line.strip() or 'blocks of size' in line.lower():
@@ -155,24 +165,44 @@ class SMBClient:
             key = name.casefold()
             if key in entries:
                 raise SMBError('ambiguous directory listing')
-            entries[key] = (name, 'D' in attrs, int(size))
+            entries[key] = (name, 'D' in (attrs or ''), int(size))
         return entries
+
+    def _list(self, parts):
+        output = self._run(self._cd(parts) + 'ls')
+        return self._parse_listing(output)
+
+    @staticmethod
+    def _dir_key(parts):
+        return tuple(part.casefold() for part in parts)
 
     def _ensure_directory(self, parts):
         # The configured base must already exist and is never created here.
         base = self._validate_config()
+        full = list(base) + list(parts)
         current = list(base)
-        for part in parts:
+        prefix_len = len(base)
+        for idx in range(len(full), len(base) - 1, -1):
+            cached = self._known_dirs.get(self._dir_key(full[:idx]))
+            if cached is not None:
+                current = list(cached)
+                prefix_len = idx
+                break
+        for part in full[prefix_len:]:
             entries = self._list(current)
             entry = entries.get(part.casefold())
             if entry is None:
-                self._run(self._cd(current) + 'mkdir ' + _quote(part))
-                entries = self._list(current)
+                output = self._run(self._cd(current) + 'mkdir ' + _quote(part) + '; ls')
+                entries = self._parse_listing(output)
                 entry = entries.get(part.casefold())
-            if entry is None or entry[0] != part or not entry[1]:
+            if entry is None or not entry[1]:
+                self._known_dirs.clear()
                 raise SMBError('directory conflict')
-            current.append(part)
-        # Even with no extra components, verify the base is accessible.
+            # SMB shares are case-insensitive; traverse using the actual remote folder name.
+            current.append(entry[0])
+            self._known_dirs[self._dir_key(current)] = list(current)
+        if not parts:
+            self._known_dirs.setdefault(self._dir_key(current), list(current))
         return current
 
     def test_connection(self):
@@ -229,11 +259,12 @@ class SMBClient:
         except SMBError as exc:
             if exc.category in ('format', 'permission'):
                 raise _PutRejected(exc.category) from None
+            self._known_dirs.clear()
             raise
         entry = self._list(directory).get(name.casefold())
-        if entry is None or entry[0] != name or entry[1] or entry[2] != size:
+        if entry is None or entry[0].casefold() != name.casefold() or entry[1] or entry[2] != size:
             raise SMBError('size mismatch')
-        return UploadResult(name, size)
+        return UploadResult(entry[0], size)
 
     def upload(self, local, remote_dir, desired_name, attempt):
         self._validate_config()
@@ -246,13 +277,19 @@ class SMBClient:
         if attempt:
             name = _component(stem + '_retry' + str(attempt) + ext)
         directory = self._ensure_directory(parts)
+        converted_name = _component(stem + '_png' + (('_retry' + str(attempt)) if attempt else '') + '.jpg')
+        if ext.lower() == '.png' and self._png_blocked:
+            with self._convert_png(local) as converted:
+                return self._put(converted, directory, converted_name)
         try:
             return self._put(local, directory, name)
         except _PutRejected as exc:
             if ext.lower() != '.png' or exc.category not in ('format', 'permission'):
                 raise
         # A generic access denial can be caused by many policies. A successful
-        # converted upload does not prove which server policy rejected PNG.
-        converted_name = _component(stem + '_png' + (('_retry' + str(attempt)) if attempt else '') + '.jpg')
+        # converted upload does not prove which server policy rejected PNG,
+        # but lets subsequent PNGs in this same batch avoid redundant rejected puts.
         with self._convert_png(local) as converted:
-            return self._put(converted, directory, converted_name)
+            result = self._put(converted, directory, converted_name)
+        self._png_blocked = True
+        return result

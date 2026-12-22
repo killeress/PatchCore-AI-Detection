@@ -20,6 +20,8 @@ OMIT_COMPARISON_STATES = {
     "partial": "OMIT 部分屏蔽，仍有候選", "suppressed": "OMIT 已屏蔽候選",
 }
 
+OMIT_EDGE_TOLERANCE_PRODUCT_PX = 2.0
+
 # Shared by generated previews, historical previews and the HTML legend.
 SIDE_ANNOTATION_LEGEND = [
     {"key": "aoi", "color": "#F43F5E", "tag": "□ A1", "label": "AOI 報點",
@@ -66,6 +68,23 @@ def omit_sticker_candidate(payload, candidate):
         and (dust.get("core_area_px") or 0) >= params.get("min_area_px", 20)
         and dust.get("suppressed_regions")
     )
+
+
+def _omit_edge_gap(candidate, contour_gap, product_point, to_product):
+    """Allow a small positioning error only for a completely suppressed object."""
+    dust = candidate["dust"]
+    area = candidate.get("area_px") or 0
+    # Rounded ratios and a zero remainder can hide uncovered sub-threshold pixels.
+    if (candidate.get("disposition") != "dust_suppressed"
+            or candidate.get("remaining_area_px") != 0 or candidate.get("remaining_contours") != []
+            or area <= 0 or dust.get("compared_area_px") != area or dust.get("overlap_area_px") != area
+            or dust.get("uncovered_area_px") != 0):
+        return None
+    # The candidate outline is simplified. Require actual OMIT support nearby too.
+    mask_gap = min((-cv2.pointPolygonTest(_transform(region["contour"], to_product), product_point, True)
+                    for region in dust["suppressed_regions"] if is_candidate_polygon(region.get("contour"))),
+                   default=None)
+    return max(contour_gap, mask_gap) if mask_gap is not None else None
 
 
 CONVERSION_FILTERS = {
@@ -747,6 +766,7 @@ def compare_side_record(row, tolerance=50):
             point_tapes = [t for t in tapes if t["bbox"][0] <= side_xy[0] < t["bbox"][0] + t["bbox"][2]
                            and t["bbox"][1] <= side_xy[1] < t["bbox"][1] + t["bbox"][3]]
             nearby, omit_covers_point = [], False
+            omit_edges = []
             incomplete_ids = []
             product_point = tuple(map(float, product_xy))
             for candidate in payload.get("candidates", []):
@@ -765,8 +785,8 @@ def compare_side_record(row, tolerance=50):
                     item["aoi_candidate_ids"].append(candidate["id"])
                 nearby.append(candidate)
                 sticker = omit_sticker_candidate(payload, candidate)
-                # AOI can land on the object's surrounding contrast halo. Use
-                # the actual candidate contour, never the report tolerance or bbox.
+                # Inside the contour, keep the existing sticker/halo rule. Outside
+                # it, only a fully covered object can qualify for the tighter limit.
                 in_hole = any(len(hole) >= 3 and cv2.pointPolygonTest(
                     np.asarray(hole, np.float32), tuple(map(float, side_xy)), False) >= 0
                     for region in candidate.get("dust", {}).get("suppressed_regions", [])
@@ -774,6 +794,10 @@ def compare_side_record(row, tolerance=50):
                 if sticker and distance >= 0 and not in_hole:
                     omit_covers_point = True
                     item["sticker_candidate_ids"].append(candidate["id"])
+                elif sticker and -match_tolerance <= distance < 0 and not in_hole:
+                    gap = _omit_edge_gap(candidate, -distance, product_point, to_product)
+                    if gap is not None:
+                        omit_edges.append((gap, candidate["id"]))
                 if (distance >= 0 and payload.get("parameters", {}).get("dust_mode") == "suppress"
                         and candidate.get("dust", {}).get("status") == "suppressed" and not candidate.get("bomb_ids")
                         and _inside_omit_regions(side_xy, candidate["dust"].get("suppressed_regions", []))):
@@ -825,6 +849,17 @@ def compare_side_record(row, tolerance=50):
                 item["reason"] = ("AOI 命中貼紙，OMIT 已完整覆蓋暗色本體，該點可轉 OK"
                                   if item["sticker_candidate_ids"] else
                                   "AOI 報點已由側拍 OMIT 屏蔽，該點可轉 OK")
+            elif (omit_edges and item["status"] == "filtered" and not item["guard_candidate_ids"]
+                    and item["omit"]["status"] == "suppressed"):
+                gap, candidate_id = min(omit_edges)
+                limit = min(OMIT_EDGE_TOLERANCE_PRODUCT_PX, match_tolerance)
+                reason = f"AOI 距 OMIT 完整覆蓋的表面異物 #{candidate_id} 邊緣 {gap:.2f} 產品 px"
+                if gap <= limit:
+                    item["status"] = "omit_suppressed"
+                    item["sticker_candidate_ids"].append(candidate_id)
+                    item["reason"] = f"{reason}，在 {limit:g} 產品 px 容錯內且無殘留異常，該點可轉 OK"
+                else:
+                    item["reason"] = f"{reason}，超出 {limit:g} 產品 px 容錯，保留 NG"
             if point_tapes:
                 item["tape_regions"] = [t["id"] for t in point_tapes]
                 bomb_overlap = any(c.get("bomb_ids") for c in nearby if c["id"] in item["aoi_candidate_ids"]) or any(

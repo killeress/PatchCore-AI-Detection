@@ -6,8 +6,52 @@
     #nas-settings .nas-heading h2 { margin: 0; color: #bae6fd; font: inherit; overflow-wrap: anywhere; }
     #nas-settings .nas-heading p { margin: 3px 0 0; color: var(--text-muted); font-size: 0.76rem; font-weight: 400; }
     #nas-settings .nas-badge { flex: 0 0 auto; padding: 3px 8px; border-radius: 4px; background: rgba(59, 130, 246, 0.16); color: #93c5fd; font-size: 0.75rem; }
-    #nas-settings .nas-form { padding: 20px; }
-    #nas-settings .nas-intro { margin: 0 0 18px; color: var(--text-muted); font-size: 0.85rem; }
+    #nas-settings .nas-body { padding: 20px; display: grid; gap: 18px; }
+    #nas-settings .nas-status { padding: 16px; border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.42); }
+    #nas-settings .nas-status-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    #nas-settings .nas-status-title-group { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+    #nas-settings .nas-status h3 { margin: 0; font-size: 0.92rem; }
+    #nas-settings .nas-state-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 0.76rem; font-weight: 600; border: 1px solid transparent; }
+    #nas-settings .nas-state-pill.tone-ok { background: rgba(34, 197, 94, 0.14); border-color: rgba(34, 197, 94, 0.35); color: #86efac; }
+    #nas-settings .nas-state-pill.tone-info { background: rgba(56, 189, 248, 0.15); border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc; }
+    #nas-settings .nas-state-pill.tone-warn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.38); color: #fcd34d; }
+    #nas-settings .nas-state-pill.tone-error { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+    #nas-settings .nas-state-pill.tone-muted { background: rgba(148, 163, 184, 0.14); border-color: rgba(148, 163, 184, 0.3); color: #cbd5e1; }
+    #nas-settings .nas-status-toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
+    #nas-settings .nas-mini-btn { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border); background: rgba(30, 41, 59, 0.85); color: var(--text); font-size: 0.78rem; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+    #nas-settings .nas-mini-btn:hover:not(:disabled) { background: rgba(51, 65, 85, 0.95); border-color: rgba(96, 165, 250, 0.5); }
+    #nas-settings .nas-mini-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    #nas-settings .nas-mini-btn.danger { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; background: rgba(127, 29, 29, 0.25); }
+    #nas-settings .nas-mini-btn.warn { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; background: rgba(120, 53, 15, 0.25); }
+    #nas-settings .nas-status-summary { font-size: 0.82rem; color: var(--text-muted); line-height: 1.55; margin-bottom: 10px; overflow-wrap: anywhere; }
+    #nas-settings .nas-status-schedule { display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 9px 12px; border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 6px; background: rgba(15, 23, 42, 0.5); font-size: 0.78rem; color: var(--text-muted); margin-bottom: 12px; }
+    #nas-settings .nas-status-schedule strong { color: var(--text); font-family: 'Fira Code', monospace; font-weight: 500; margin-left: 4px; }
+    #nas-settings .nas-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin: 0; }
+    #nas-settings .nas-metric { min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: rgba(15, 23, 42, 0.55); }
+    #nas-settings .nas-metric dt { color: var(--text-muted); font-size: 0.74rem; }
+    #nas-settings .nas-metric dd { margin: 4px 0 0; color: var(--text); font-size: 1.05rem; font-weight: 600; font-family: 'Fira Code', monospace; overflow-wrap: anywhere; }
+    #nas-settings .nas-metric .nas-metric-sub { margin-top: 3px; font-size: 0.7rem; color: var(--text-muted); font-family: 'Fira Code', monospace; }
+    #nas-settings .nas-metric.tone-ok dd { color: #86efac; }
+    #nas-settings .nas-metric.tone-info dd { color: #7dd3fc; }
+    #nas-settings .nas-metric.tone-warn dd { color: #fcd34d; }
+    #nas-settings .nas-metric.tone-error dd { color: #fca5a5; }
+    #nas-settings .nas-status-errors { margin-top: 12px; font-size: 0.82rem; line-height: 1.6; color: var(--text-muted); overflow-wrap: anywhere; }
+    #nas-settings .nas-error-list { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+    #nas-settings .nas-error-list li { color: #fca5a5; }
+    #nas-settings .nas-error-list li.is-warn { color: #fcd34d; }
+    #nas-settings .nas-issues-wrap { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+    #nas-settings .nas-issues-title { font-size: 0.82rem; font-weight: 600; color: #cbd5e1; margin-bottom: 8px; }
+    #nas-settings .nas-issues-scroll { overflow-x: auto; }
+    #nas-settings .nas-issues-table { width: 100%; border-collapse: collapse; font-size: 0.76rem; }
+    #nas-settings .nas-issues-table th, #nas-settings .nas-issues-table td { padding: 6px 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.14); text-align: left; white-space: nowrap; }
+    #nas-settings .nas-issues-table th { color: var(--text-muted); font-weight: 600; }
+    #nas-settings .nas-issues-table td.mono { font-family: 'Fira Code', monospace; }
+    #nas-settings .nas-issue-tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 0.7rem; font-weight: 600; }
+    #nas-settings .nas-issue-tag.blocked { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
+    #nas-settings .nas-issue-tag.retry { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
+    #nas-settings .nas-issue-tag.missing { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+    #nas-settings .nas-form { margin: 0; }
+    #nas-settings .nas-intro { margin: 0 0 16px; color: var(--text-muted); font-size: 0.84rem; }
     #nas-settings .nas-enable { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 12px; margin-bottom: 18px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.35); }
     #nas-settings .nas-enable .switch { flex: 0 0 auto; }
     #nas-settings .nas-enable-title { font-size: 0.88rem; font-weight: 600; }
@@ -19,7 +63,7 @@
     #nas-settings .nas-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 14px; }
     #nas-settings .nas-field { display: grid; gap: 6px; min-width: 0; font-size: 0.84rem; }
     #nas-settings .nas-field .account-input { box-sizing: border-box; min-width: 0; }
-    #nas-settings .nas-help { color: var(--text-muted); font-size: 0.78rem; overflow-wrap: anywhere; }
+    #nas-settings .nas-help { color: var(--text-muted); font-size: 0.78rem; overflow-wrap: anywhere; line-height: 1.5; }
     #nas-settings fieldset { min-width: 0; margin: 16px 0; padding: 0; border: 0; }
     #nas-settings legend { padding: 0; font-size: 0.84rem; font-weight: 600; }
     #nas-settings .nas-types-intro { margin: 6px 0 12px; color: var(--text-muted); font-size: 0.78rem; line-height: 1.55; }
@@ -31,17 +75,17 @@
     #nas-settings .nas-type-description { margin: 7px 0 0; color: var(--text-muted); font-size: 0.76rem; line-height: 1.55; overflow-wrap: anywhere; }
     #nas-settings .nas-type-fields { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; }
     #nas-settings .nas-type-field { max-width: 100%; padding: 2px 6px; border: 1px solid rgba(59, 130, 246, 0.22); border-radius: 4px; background: rgba(59, 130, 246, 0.08); color: #bfdbfe; font-size: 0.7rem; font-family: 'Fira Code', monospace; overflow-wrap: anywhere; }
-    #nas-settings .nas-history { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
-    #nas-settings .nas-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
-    #nas-settings .nas-status { margin-top: 18px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.35); }
-    #nas-settings .nas-status h3 { margin: 0 0 8px; font-size: 0.9rem; }
-    #nas-settings .nas-status div { font-size: 0.84rem; line-height: 1.6; overflow-wrap: anywhere; }
-    #nas-settings .nas-status #nas-result { color: #93c5fd; }
-    #nas-settings .nas-metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin: 10px 0 0; }
-    #nas-settings .nas-metric { min-width: 0; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: rgba(15, 23, 42, 0.48); }
-    #nas-settings .nas-metric dt { color: var(--text-muted); font-size: 0.74rem; }
-    #nas-settings .nas-metric dd { margin: 4px 0 0; color: var(--text); font-family: 'Fira Code', monospace; overflow-wrap: anywhere; }
-    #nas-settings .nas-status-errors { margin-top: 10px; color: var(--text-muted); }
+    #nas-settings .nas-judgment-box { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display: grid; gap: 10px; }
+    #nas-settings .nas-judgment-custom { display: flex; flex-wrap: wrap; gap: 10px 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: rgba(15, 23, 42, 0.45); }
+    #nas-settings .nas-judgment-custom[hidden] { display: none; }
+    #nas-settings .nas-history { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
+    #nas-settings .nas-backfill-dates { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: rgba(15, 23, 42, 0.45); }
+    #nas-settings .nas-backfill-dates[hidden] { display: none; }
+    #nas-settings .nas-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 18px; }
+    #nas-settings #nas-result { font-size: 0.84rem; line-height: 1.5; overflow-wrap: anywhere; color: #93c5fd; }
+    #nas-settings #nas-result.tone-ok { color: #86efac; }
+    #nas-settings #nas-result.tone-warn { color: #fcd34d; }
+    #nas-settings #nas-result.tone-error { color: #fca5a5; }
     #nas-settings :focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
     @media (max-width: 900px) {
         #nas-settings .nas-grid { grid-template-columns: minmax(0, 1fr); }
@@ -49,14 +93,14 @@
     }
     @media (max-width: 560px) {
         #nas-settings .nas-choices { grid-template-columns: minmax(0, 1fr); }
+        #nas-settings .nas-backfill-dates { grid-template-columns: minmax(0, 1fr); }
     }
     @media (max-width: 480px) {
-        #nas-settings .nas-form { padding: 16px; }
+        #nas-settings .nas-body { padding: 16px; }
         #nas-settings .nas-fields { grid-template-columns: minmax(0, 1fr); }
         #nas-settings .nas-enable { grid-template-columns: auto minmax(0, 1fr); }
         #nas-settings .nas-actions .account-btn { flex: 1 1 100%; }
         #nas-settings .nas-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-        #nas-settings .nas-metric:first-child { grid-column: 1 / -1; }
     }
 </style>
 <section class="settings-section" id="nas-settings" aria-labelledby="nas-title">
@@ -64,161 +108,481 @@
         <div class="icon" aria-hidden="true">☁️</div>
         <div class="nas-heading">
             <h2 id="nas-title">NAS 圖片上傳設定</h2>
-            <p>連線、圖片類型與批次狀態</p>
+            <p>上傳狀態概覽、連線參數、圖片類型、判定篩選與歷史補傳</p>
         </div>
         <span class="nas-badge">僅管理員</span>
     </div>
-    <form id="nas-form" class="nas-form">
-        <p class="nas-intro">設定於下一批生效，不需重新載入推論服務。</p>
-        <div class="nas-enable">
-            <label class="switch" title="啟用或暫停 NAS 上傳"><input name="enabled" type="checkbox" checked aria-label="啟用 NAS 上傳" aria-describedby="nas-enabled-description"><span class="slider"></span></label>
-            <span class="nas-enable-title">啟用 NAS 上傳</span>
-            <p class="nas-enable-description" id="nas-enabled-description">關閉後僅暫停上傳；系統會繼續追蹤記錄並保留上傳隊列，關閉期間不會連線 SMB，重新啟用後繼續待傳。仍可使用「測試已儲存設定」執行連線測試。</p>
-        </div>
-        <div class="nas-grid">
-            <section class="nas-group">
-                <h3>連線設定</h3>
-                <div class="nas-fields">
-                    <label class="nas-field">伺服器地址 <input class="account-input" name="server" required></label>
-                    <label class="nas-field">Share <input class="account-input" name="share" required></label>
-                    <label class="nas-field">基礎路徑 <input class="account-input" name="base_path" required></label>
-                    <label class="nas-field">網域 <input class="account-input" name="domain"></label>
-                    <label class="nas-field">使用者名稱 <input class="account-input" name="username"></label>
-                    <div class="nas-field">
-                        <label class="nas-field">密碼 <input class="account-input" name="password" type="password" autocomplete="new-password" value="" aria-describedby="nas-password-state"></label>
-                        <span class="nas-help" id="nas-password-state"></span>
-                    </div>
+    <div class="nas-body">
+        <section class="nas-status" aria-label="上傳狀態概覽">
+            <div class="nas-status-header">
+                <div class="nas-status-title-group">
+                    <h3>上傳狀態概覽</h3>
+                    <span id="nas-state-pill" class="nas-state-pill tone-muted">載入中…</span>
                 </div>
-            </section>
-            <section class="nas-group">
-                <h3>上傳設定</h3>
-                <label class="nas-field">週期（分鐘） <input class="account-input" name="interval_minutes" type="number" min="1" value="30" required></label>
-                <fieldset>
-                    <legend>圖片類型</legend>
-                    <p class="nas-types-intro">依資料庫記錄的實際圖片路徑批次上傳，不以 AI/AOI 判定結果過濾；未產生的圖片不會被判為失敗。</p>
-                    <div class="nas-choices">
-                        <article class="nas-type" data-nas-kind="overview">
-                            <div class="nas-type-header"><label class="nas-check"><input name="overview" type="checkbox" checked aria-describedby="nas-type-overview-description">整片異常總覽圖</label></div>
-                            <p class="nas-type-description" id="nas-type-overview-description">顯示整片異常位置與推論熱區。程式僅在該影像已有異常 Tile 或邊緣缺陷時產生總覽圖，沒有產圖便不會建立待傳項目。</p>
-                            <div class="nas-type-fields"><span class="nas-type-field">來源：image_results.heatmap_path</span><span class="nas-type-field">條件：已有異常 Tile 或邊緣缺陷</span></div>
-                        </article>
-                        <article class="nas-type" data-nas-kind="tile">
-                            <div class="nas-type-header"><label class="nas-check"><input name="tile" type="checkbox" checked aria-describedby="nas-type-tile-description">異常 Tile 熱力細節圖</label></div>
-                            <p class="nas-type-description" id="nas-type-tile-description">顯示每個異常 Tile 的原圖、異常熱力圖、分數與判定資訊；只處理程式已產生 anomaly map 的 Tile。</p>
-                            <div class="nas-type-fields"><span class="nas-type-field">來源：tile_results.heatmap_path</span><span class="nas-type-field">條件：Tile 有 anomaly map</span></div>
-                        </article>
-                        <article class="nas-type" data-nas-kind="side">
-                            <div class="nas-type-header"><label class="nas-check"><input name="side" type="checkbox" checked aria-describedby="nas-type-side-description">側拍白點檢查圖</label></div>
-                            <p class="nas-type-description" id="nas-type-side-description">側拍結果 payload.artifacts 中實際產出的白點檢查 JPG/JPEG；若側拍晚於主記錄完成，後續批次仍會發現。</p>
-                            <div class="nas-type-fields"><span class="nas-type-field">來源：side_white_results.artifacts</span><span class="nas-type-field">格式：JPG / JPEG</span></div>
-                        </article>
-                        <article class="nas-type" data-nas-kind="within">
-                            <div class="nas-type-header"><label class="nas-check"><input name="within" type="checkbox" checked aria-describedby="nas-type-within-description">規格內自動檢核圖</label></div>
-                            <p class="nas-type-description" id="nas-type-within-description">處理自動規格內檢核產生的 crop、mask、overlay 等附圖；只接受 source='inference'，不包含人工 review 來源。</p>
-                            <div class="nas-type-fields"><span class="nas-type-field">條件：source='inference'</span><span class="nas-type-field">來源：detail_json.visuals[*].urls</span><span class="nas-type-field">PNG 可依 NAS 回應轉 JPG</span></div>
-                        </article>
-                        <article class="nas-type" data-nas-kind="edge">
-                            <div class="nas-type-header"><label class="nas-check"><input name="edge" type="checkbox" aria-describedby="nas-type-edge-description">邊緣缺陷檢出圖</label></div>
-                            <p class="nas-type-description" id="nas-type-edge-description">顯示邊緣 CV 檢出的缺陷與遮罩結果；只有資料庫已記錄該類 heatmap_path 的圖片才會上傳。</p>
-                            <div class="nas-type-fields"><span class="nas-type-field">來源：edge_defect_results.heatmap_path</span><span class="nas-type-field">依來源副檔名</span></div>
-                        </article>
-                    </div>
-                </fieldset>
-                <div class="nas-history"><label class="nas-check"><input name="history" type="checkbox">歷史補傳</label>
-                    <p class="nas-help">勾選後依時間順序補傳首次可取得的歷史圖片；取消勾選可暫停。成功圖片不會重傳。</p></div>
-            </section>
-        </div>
-        <div class="nas-actions"><button class="account-btn primary" type="submit">儲存 NAS 設定</button>
-            <button class="account-btn" type="button" id="nas-test">測試已儲存設定</button></div>
-        <section class="nas-status">
-            <h3>上傳狀態</h3>
-            <div id="nas-result" role="status">載入中…</div>
+                <div class="nas-status-toolbar">
+                    <button class="nas-mini-btn" type="button" id="nas-refresh">🔄 重新整理</button>
+                    <button class="nas-mini-btn" type="button" id="nas-run-now">▶ 立即排入一批</button>
+                    <button class="nas-mini-btn warn" type="button" id="nas-retry-failed" hidden>↻ 重試異常項目</button>
+                    <button class="nas-mini-btn danger" type="button" id="nas-recover" hidden>🛠️ 重置追蹤狀態</button>
+                </div>
+            </div>
             <div id="nas-status" role="status" aria-live="polite">上傳狀態尚未就緒</div>
         </section>
-    </form>
+
+        <form id="nas-form" class="nas-form">
+            <p class="nas-intro">設定於下一批排程生效，不需重新載入推論服務；如需立即執行，可於上方點選「立即排入一批」（由獨立排程行程於 1 分鐘內執行）。</p>
+            <div class="nas-enable">
+                <label class="switch" title="啟用或暫停 NAS 上傳"><input name="enabled" type="checkbox" checked aria-label="啟用 NAS 上傳" aria-describedby="nas-enabled-description"><span class="slider"></span></label>
+                <span class="nas-enable-title">啟用 NAS 上傳</span>
+                <p class="nas-enable-description" id="nas-enabled-description">關閉後僅暫停上傳；系統會繼續追蹤記錄並保留上傳隊列，關閉期間不會連線 SMB，重新啟用後繼續待傳。仍可使用「測試已儲存設定」執行連線測試。</p>
+            </div>
+            <div class="nas-grid">
+                <section class="nas-group">
+                    <h3>連線設定</h3>
+                    <div class="nas-fields">
+                        <label class="nas-field">伺服器地址 <input class="account-input" name="server" required></label>
+                        <label class="nas-field">Share <input class="account-input" name="share" required></label>
+                        <label class="nas-field">基礎路徑 <input class="account-input" name="base_path" required></label>
+                        <label class="nas-field">網域 <input class="account-input" name="domain"></label>
+                        <label class="nas-field">使用者名稱 <input class="account-input" name="username"></label>
+                        <div class="nas-field">
+                            <label class="nas-field">密碼 <input class="account-input" name="password" type="password" autocomplete="new-password" value="" aria-describedby="nas-password-state"></label>
+                            <span class="nas-help" id="nas-password-state"></span>
+                        </div>
+                    </div>
+                </section>
+                <section class="nas-group">
+                    <h3>上傳設定</h3>
+                    <label class="nas-field">週期（分鐘） <input class="account-input" name="interval_minutes" type="number" min="1" value="30" required></label>
+                    <fieldset>
+                        <legend>圖片類型</legend>
+                        <p class="nas-types-intro">依資料庫記錄的實際圖片路徑批次上傳；未產生的圖片不會被判為失敗。</p>
+                        <div class="nas-choices">
+                            <article class="nas-type" data-nas-kind="overview">
+                                <div class="nas-type-header"><label class="nas-check"><input name="overview" type="checkbox" checked aria-describedby="nas-type-overview-description">整片異常總覽圖</label></div>
+                                <p class="nas-type-description" id="nas-type-overview-description">顯示整片異常位置與推論熱區。程式僅在該影像已有異常 Tile 或邊緣缺陷時產生總覽圖，沒有產圖便不會建立待傳項目。</p>
+                                <div class="nas-type-fields"><span class="nas-type-field">來源：image_results.heatmap_path</span><span class="nas-type-field">條件：已有異常 Tile 或邊緣缺陷</span></div>
+                            </article>
+                            <article class="nas-type" data-nas-kind="tile">
+                                <div class="nas-type-header"><label class="nas-check"><input name="tile" type="checkbox" checked aria-describedby="nas-type-tile-description">異常 Tile 熱力細節圖</label></div>
+                                <p class="nas-type-description" id="nas-type-tile-description">顯示每個異常 Tile 的原圖、異常熱力圖、分數與判定資訊；只處理程式已產生 anomaly map 的 Tile。</p>
+                                <div class="nas-type-fields"><span class="nas-type-field">來源：tile_results.heatmap_path</span><span class="nas-type-field">條件：Tile 有 anomaly map</span></div>
+                            </article>
+                            <article class="nas-type" data-nas-kind="side">
+                                <div class="nas-type-header"><label class="nas-check"><input name="side" type="checkbox" checked aria-describedby="nas-type-side-description">側拍白點檢查圖</label></div>
+                                <p class="nas-type-description" id="nas-type-side-description">側拍結果 payload.artifacts 中實際產出的白點檢查 JPG/JPEG；若側拍晚於主記錄完成，後續批次仍會發現。</p>
+                                <div class="nas-type-fields"><span class="nas-type-field">來源：side_white_results.artifacts</span><span class="nas-type-field">格式：JPG / JPEG</span></div>
+                            </article>
+                            <article class="nas-type" data-nas-kind="within">
+                                <div class="nas-type-header"><label class="nas-check"><input name="within" type="checkbox" checked aria-describedby="nas-type-within-description">規格內自動檢核圖</label></div>
+                                <p class="nas-type-description" id="nas-type-within-description">處理自動規格內檢核產生的 crop、mask、overlay 等附圖；只接受 source='inference'，不包含人工 review 來源。</p>
+                                <div class="nas-type-fields"><span class="nas-type-field">條件：source='inference'</span><span class="nas-type-field">來源：detail_json.visuals[*].urls</span><span class="nas-type-field">PNG 可依 NAS 回應轉 JPG</span></div>
+                            </article>
+                            <article class="nas-type" data-nas-kind="edge">
+                                <div class="nas-type-header"><label class="nas-check"><input name="edge" type="checkbox" aria-describedby="nas-type-edge-description">邊緣缺陷檢出圖</label></div>
+                                <p class="nas-type-description" id="nas-type-edge-description">顯示邊緣 CV 檢出的缺陷與遮罩結果；只有資料庫已記錄該類 heatmap_path 的圖片才會上傳。</p>
+                                <div class="nas-type-fields"><span class="nas-type-field">來源：edge_defect_results.heatmap_path</span><span class="nas-type-field">依來源副檔名</span></div>
+                            </article>
+                        </div>
+                    </fieldset>
+                    <div class="nas-judgment-box">
+                        <label class="nas-field">判定篩選
+                            <select class="account-input" name="judgment_filter" id="nas-judgment-filter">
+                                <option value="all">全部有產圖紀錄（不依判定篩選）</option>
+                                <option value="ng_only">僅最終 NG</option>
+                                <option value="custom">指定判定</option>
+                            </select>
+                        </label>
+                        <div class="nas-judgment-custom" id="nas-judgment-custom-wrap" hidden>
+                            <label class="nas-check"><input name="judgment_NG" type="checkbox" value="NG">NG（含各類 NG）</label>
+                            <label class="nas-check"><input name="judgment_OK" type="checkbox" value="OK">OK</label>
+                            <label class="nas-check"><input name="judgment_OK-i" type="checkbox" value="OK-i">OK-i（規格內）</label>
+                            <label class="nas-check"><input name="judgment_OK-s" type="checkbox" value="OK-s">OK-s（側拍放行）</label>
+                            <label class="nas-check"><input name="judgment_ERR" type="checkbox" value="ERR">ERR（異常）</label>
+                        </div>
+                        <p class="nas-help">依 <code>inference_records.ai_judgment</code> 篩選欲上傳的推論紀錄；預設上傳全部有產圖紀錄。</p>
+                    </div>
+                    <div class="nas-history">
+                        <label class="nas-check"><input name="history" type="checkbox">歷史補傳</label>
+                        <p class="nas-help">勾選後依時間順序補傳升級前的歷史圖片；可選擇填寫「廠區生產日（07:30 換日）」起訖區間限定補傳範圍，留空代表補傳全部歷史。成功圖片不會重傳。</p>
+                        <div class="nas-backfill-dates" id="nas-backfill-dates" hidden>
+                            <label class="nas-field">起始生產日（選填） <input class="account-input" name="backfill_start_date" type="date"></label>
+                            <label class="nas-field">結束生產日（選填） <input class="account-input" name="backfill_end_date" type="date"></label>
+                        </div>
+                    </div>
+                </section>
+            </div>
+            <div class="nas-actions">
+                <button class="account-btn primary" type="submit" id="nas-save">儲存 NAS 設定</button>
+                <button class="account-btn" type="button" id="nas-test">測試已儲存設定</button>
+                <span id="nas-result" role="status">載入中…</span>
+            </div>
+        </form>
+    </div>
 </section>
 <script>
 (() => {
     const form = document.getElementById('nas-form');
     const result = document.getElementById('nas-result');
     const status = document.getElementById('nas-status');
+    const statePill = document.getElementById('nas-state-pill');
+    const saveBtn = document.getElementById('nas-save');
+    const testBtn = document.getElementById('nas-test');
+    const refreshBtn = document.getElementById('nas-refresh');
+    const runNowBtn = document.getElementById('nas-run-now');
+    const retryBtn = document.getElementById('nas-retry-failed');
+    const recoverBtn = document.getElementById('nas-recover');
+    const customJudgmentWrap = document.getElementById('nas-judgment-custom-wrap');
+    const backfillDatesWrap = document.getElementById('nas-backfill-dates');
     const fields = form.elements;
     const types = ['overview', 'tile', 'side', 'within', 'edge'];
+    const judgmentTokens = ['NG', 'OK', 'OK-i', 'OK-s', 'ERR'];
+    const kindLabels = {
+        overview: '整片總覽圖',
+        tile: 'Tile 熱力圖',
+        side: '側拍白點圖',
+        within: '規格內檢核圖',
+        edge: '邊緣缺陷圖',
+    };
+    const issueStateLabels = {
+        blocked: '永久阻擋',
+        retry: '待重試',
+        missing: '本機缺檔',
+    };
+    const errorDetails = {
+        WAITING_CONFIG: {label: '等待設定／已暫停', desc: '尚未設定密碼或總開關已關閉，目前暫不連線 SMB。', warn: true},
+        TRACKING_FAILED: {label: '圖片追蹤異常', desc: '寫入追蹤曾發生異常已停止自動上傳，可檢查日誌後點「重置追蹤狀態」恢復新圖片上傳。'},
+        DB_UNAVAILABLE: {label: '資料庫無法讀取', desc: '無法開啟主資料庫，請確認服務狀態與檔案權限。'},
+        SCHEDULER_UNAVAILABLE: {label: '排程尚未就緒', desc: '尚未偵測到獨立排程記錄（請確認已執行 start_server.sh 註冊 crontab 且排程正常執行）。', warn: true},
+        AUTH_FAILED: {label: 'NAS 驗證失敗', desc: '網域、帳號或密碼驗證未通過，請重新確認並測試連線。'},
+        NETWORK_ERROR: {label: 'NAS 網路連線異常', desc: '無法連線至 NAS 主機、逾時或無法執行 smbclient。'},
+        PERMISSION_DENIED: {label: 'NAS 權限不足', desc: '帳號無權限存取目標 Share、基礎路徑或建立子目錄／寫入檔案。'},
+        SOURCE_MISSING: {label: '本機來源圖檔缺檔', desc: '部分待傳圖片在本機磁碟已不存在（可能已被資料保留清理移除）。', warn: true},
+        SIZE_MISMATCH: {label: '遠端檔案大小不一致', desc: '上傳後遠端 ls 比對檔案大小與本機不符，將於後續批次另檔重試。'},
+        UPLOAD_FAILED: {label: '部分圖片上傳或分配失敗', desc: '存在受阻擋、衝突或無效路徑項目，請查看下方異常明細。'},
+    };
+    const stateMeta = {
+        healthy: {label: '● 正常運作中', tone: 'tone-ok', summary: '獨立排程與上傳隊列運作正常。'},
+        running: {label: '● 批次上傳中', tone: 'tone-info', summary: '獨立排程正在執行圖片批次上傳。'},
+        paused: {label: '● 已暫停上傳', tone: 'tone-warn', summary: '總開關已關閉：系統仍持續追蹤新圖片並保留隊列，暫不連線 SMB。'},
+        waiting_password: {label: '● 尚未設定密碼', tone: 'tone-warn', summary: '請於下方填入 NAS 密碼並儲存，才能開始批次上傳。'},
+        degraded: {label: '● 有異常待處理', tone: 'tone-error', summary: '部分圖片上傳失敗、待重試或遭到阻擋，請查看錯誤與異常明細。'},
+        stale: {label: '● 排程心跳逾時', tone: 'tone-error', summary: '超過 5 分鐘未收到 cron 心跳，請檢查主機 crontab 與排程執行權限。'},
+        quiesced: {label: '● 排程維護暫停中', tone: 'tone-muted', summary: '偵測到維護暫停標記（worker.stop），待恢復後繼續執行。'},
+        tracking_failed: {label: '● 追蹤異常已停擺', tone: 'tone-error', summary: '圖片追蹤旗標異常，自動上傳已停止；確認環境正常後可點擊「重置追蹤狀態」自此刻起恢復。'},
+        scheduler_unavailable: {label: '● 排程尚未啟動', tone: 'tone-muted', summary: '尚未建立排程狀態檔，請確認已透過 start_server.sh / start_server.py 註冊 crontab。'},
+        db_unavailable: {label: '● 資料庫無法讀取', tone: 'tone-error', summary: '無法讀取推論資料庫。'},
+    };
+
     let token = '';
     let dirty = false;
     let saving = false;
-    const snapshot = () => ({
-        enabled: fields.enabled.checked,
-        ...Object.fromEntries(['server', 'share', 'base_path', 'domain', 'username', 'password'].map(key => [key, fields[key].value])),
-        interval_minutes: Number(fields.interval_minutes.value),
-        enabled_types: Object.fromEntries(types.map(key => [key, fields[key].checked])),
-        history: fields.history.checked,
-    });
-    form.addEventListener('input', () => { dirty = true; });
-    form.addEventListener('change', () => { dirty = true; });
-    const message = (text) => { result.textContent = text; };
+    let busy = false;
+    let lastLoadedConfig = null;
+
+    function formatTs(raw) {
+        if (!raw || typeof raw !== 'string') return '—';
+        return raw.replace('T', ' ').replace(/\.\d+$/, '');
+    }
+
+    function setVisibility(el, visible) {
+        if (!el) return;
+        el.hidden = !visible;
+    }
+
+    function syncConditionalControls() {
+        if (fields.judgment_filter && customJudgmentWrap) {
+            setVisibility(customJudgmentWrap, fields.judgment_filter.value === 'custom');
+        }
+        if (fields.history && backfillDatesWrap) {
+            setVisibility(backfillDatesWrap, !!fields.history.checked);
+        }
+    }
+
+    const snapshot = () => {
+        const base = {
+            enabled: fields.enabled.checked,
+            ...Object.fromEntries(['server', 'share', 'base_path', 'domain', 'username', 'password'].map(key => [key, fields[key].value])),
+            interval_minutes: Number(fields.interval_minutes.value),
+            enabled_types: Object.fromEntries(types.map(key => [key, fields[key].checked])),
+            history: fields.history.checked,
+        };
+        if (fields.judgment_filter) {
+            base.judgment_filter = fields.judgment_filter.value || 'all';
+            base.judgment_values = judgmentTokens.filter(tok => fields['judgment_' + tok] && fields['judgment_' + tok].checked);
+        }
+        if (fields.backfill_start_date) {
+            base.backfill_start_date = fields.backfill_start_date.value || '';
+        }
+        if (fields.backfill_end_date) {
+            base.backfill_end_date = fields.backfill_end_date.value || '';
+        }
+        return base;
+    };
+
+    form.addEventListener('input', () => { dirty = true; syncConditionalControls(); });
+    form.addEventListener('change', () => { dirty = true; syncConditionalControls(); });
+
+    const message = (text, tone = '') => {
+        result.textContent = text;
+        result.className = tone || '';
+    };
+
+    function setButtonsDisabled(disabled) {
+        busy = disabled;
+        for (const btn of [saveBtn, testBtn, refreshBtn, runNowBtn, retryBtn, recoverBtn]) {
+            if (btn) btn.disabled = disabled;
+        }
+    }
+
     async function request(url, options = {}) {
         const response = await fetch(url, {credentials: 'same-origin', cache: 'no-store', ...options});
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'NAS 操作失敗');
         return data;
     }
+
     function apply(config) {
+        lastLoadedConfig = config;
         fields.enabled.checked = config.enabled !== false;
         for (const key of ['server', 'share', 'base_path', 'domain', 'username', 'interval_minutes']) fields[key].value = config[key] ?? '';
         fields.password.value = '';
-        document.getElementById('nas-password-state').textContent = config.password_configured ? '已設定；留空保持不變' : '未設定';
+        const pwdState = document.getElementById('nas-password-state');
+        if (pwdState) pwdState.textContent = config.password_configured ? '已設定；留空保持不變' : '未設定';
         for (const key of types) fields[key].checked = !!(config.enabled_types || {})[key];
         fields.history.checked = !!config.history;
+        if (fields.judgment_filter) {
+            fields.judgment_filter.value = config.judgment_filter || 'all';
+            const selected = new Set(Array.isArray(config.judgment_values) ? config.judgment_values : []);
+            for (const tok of judgmentTokens) {
+                if (fields['judgment_' + tok]) fields['judgment_' + tok].checked = selected.has(tok);
+            }
+        }
+        if (fields.backfill_start_date) fields.backfill_start_date.value = config.backfill_start_date || '';
+        if (fields.backfill_end_date) fields.backfill_end_date.value = config.backfill_end_date || '';
+        syncConditionalControls();
     }
+
+    function inferState(s) {
+        if (s.state && stateMeta[s.state]) return s.state;
+        const errs = s.errors || [];
+        if (errs.includes('TRACKING_FAILED')) return 'tracking_failed';
+        if (errs.includes('DB_UNAVAILABLE')) return 'db_unavailable';
+        if (!s.ready) return 'scheduler_unavailable';
+        if (lastLoadedConfig && lastLoadedConfig.enabled === false) return 'paused';
+        if (lastLoadedConfig && !lastLoadedConfig.password_configured) return 'waiting_password';
+        if ((s.in_flight || 0) > 0 || (s.running_batches || 0) > 0) return 'running';
+        if ((s.blocked || 0) > 0 || (s.retry || 0) > 0 || errs.some(e => e !== 'WAITING_CONFIG')) return 'degraded';
+        return 'healthy';
+    }
+
     function renderStatus(s) {
-        const failed = Number.isInteger(s.retry) && Number.isInteger(s.missing) ? s.retry + s.missing : '—';
-        const errors = (s.errors || []).join('、');
+        const stateKey = inferState(s);
+        const meta = stateMeta[stateKey] || stateMeta.scheduler_unavailable;
+        if (statePill) {
+            statePill.textContent = meta.label;
+            statePill.className = 'nas-state-pill ' + meta.tone;
+        }
+        const rawErrors = Array.isArray(s.errors) ? s.errors : [];
+        const hasTrackingError = stateKey === 'tracking_failed' || rawErrors.includes('TRACKING_FAILED');
+        setVisibility(recoverBtn, hasTrackingError);
+        const retryableIssues = (Number.isInteger(s.blocked) ? s.blocked : 0) + (Number.isInteger(s.missing) ? s.missing : 0);
+        setVisibility(retryBtn, !!(s.ready && !hasTrackingError && retryableIssues > 0));
+        if (runNowBtn) {
+            runNowBtn.textContent = s.run_now_queued ? '⏳ 已排入（1 分鐘內執行）' : '▶ 立即排入一批';
+        }
+
         status.textContent = '';
-        if (!s.ready) {
-            status.textContent = `${s.message || '上傳狀態尚未就緒'}${errors ? ' / 錯誤：' + errors : ''}`;
-            return;
+
+        const summary = document.createElement('div');
+        summary.className = 'nas-status-summary';
+        summary.textContent = s.ready ? meta.summary : `${s.message || '上傳狀態尚未就緒'}（${meta.summary}）`;
+        status.appendChild(summary);
+
+        if (s.ready) {
+            const schedule = document.createElement('div');
+            schedule.className = 'nas-status-schedule';
+            const schedEntries = [
+                ['最近批次', formatTs(s.last_run)],
+                ['下次預計', formatTs(s.next_run)],
+                ['排程心跳', formatTs(s.last_tick)],
+            ];
+            if (Number.isInteger(s.pending_batches) && s.pending_batches > 0) {
+                schedEntries.push(['待跑批次', String(s.pending_batches)]);
+            }
+            if (s.run_now_queued) {
+                schedEntries.push(['手動觸發', '已排入，待下一分鐘 tick']);
+            }
+            if (s.legacy_scan) {
+                const scan = s.legacy_scan;
+                schedEntries.push([
+                    '歷史補傳索引',
+                    scan.done ? '已完成' : `掃描中（階段 ${scan.stage}/${scan.total_stages}）`,
+                ]);
+            }
+            for (const [label, val] of schedEntries) {
+                const span = document.createElement('span');
+                span.textContent = label + '：';
+                const strong = document.createElement('strong');
+                strong.textContent = val;
+                span.appendChild(strong);
+                schedule.appendChild(span);
+            }
+            status.appendChild(schedule);
+
+            const metrics = document.createElement('dl');
+            metrics.className = 'nas-metrics';
+            const successVal = Number.isInteger(s.success) ? s.success : '—';
+            const batchSuccessSub = Number.isInteger(s.last_batch_success) ? `本批 +${s.last_batch_success}` : '';
+            const inFlightVal = Number.isInteger(s.in_flight) ? s.in_flight : 0;
+            const retryVal = Number.isInteger(s.retry) ? s.retry : '—';
+            const missingVal = Number.isInteger(s.missing) ? s.missing : '—';
+            const blockedVal = Number.isInteger(s.blocked) ? s.blocked : 0;
+            const items = [
+                ['累計成功', successVal, successVal > 0 ? 'tone-ok' : '', batchSuccessSub],
+                ['待傳', s.pending ?? '—', (s.pending || 0) > 0 ? 'tone-info' : '', ''],
+                ['上傳中', inFlightVal, inFlightVal > 0 ? 'tone-info' : '', ''],
+                ['待重試', retryVal, (s.retry || 0) > 0 ? 'tone-warn' : '', ''],
+                ['缺檔', missingVal, (s.missing || 0) > 0 ? 'tone-warn' : '', ''],
+                ['永久阻擋', blockedVal, blockedVal > 0 ? 'tone-error' : '', ''],
+            ];
+            for (const [label, value, tone, sub] of items) {
+                const item = document.createElement('div');
+                item.className = 'nas-metric' + (tone ? ' ' + tone : '');
+                const term = document.createElement('dt');
+                const detail = document.createElement('dd');
+                term.textContent = label;
+                detail.textContent = String(value);
+                item.appendChild(term);
+                item.appendChild(detail);
+                if (sub) {
+                    const subEl = document.createElement('div');
+                    subEl.className = 'nas-metric-sub';
+                    subEl.textContent = sub;
+                    item.appendChild(subEl);
+                }
+                metrics.appendChild(item);
+            }
+            status.appendChild(metrics);
         }
-        const metrics = document.createElement('dl');
-        metrics.className = 'nas-metrics';
-        const items = [
-            ['最近批次', s.last_run || '—'], ['待傳', s.pending ?? '—'], ['成功', s.success ?? '—'],
-            ['重試', s.retry ?? '—'], ['缺檔', s.missing ?? '—'], ['失敗', failed],
-        ];
-        for (const [label, value] of items) {
-            const item = document.createElement('div');
-            item.className = 'nas-metric';
-            const term = document.createElement('dt');
-            const detail = document.createElement('dd');
-            term.textContent = label;
-            detail.textContent = String(value);
-            item.appendChild(term);
-            item.appendChild(detail);
-            metrics.appendChild(item);
+
+        const displayErrors = rawErrors.filter(code => !(code === 'WAITING_CONFIG' && (stateKey === 'paused' || stateKey === 'waiting_password')));
+        const errorBox = document.createElement('div');
+        errorBox.className = 'nas-status-errors';
+        if (!displayErrors.length) {
+            errorBox.textContent = '異常訊息：無';
+        } else {
+            const title = document.createElement('div');
+            title.textContent = `異常訊息（${displayErrors.length} 項）：`;
+            errorBox.appendChild(title);
+            const list = document.createElement('ul');
+            list.className = 'nas-error-list';
+            for (const code of displayErrors) {
+                const info = errorDetails[code] || {label: code, desc: '請檢查排程日誌與設定。'};
+                const li = document.createElement('li');
+                if (info.warn) li.className = 'is-warn';
+                li.textContent = `${info.label}（${code}）：${info.desc}`;
+                list.appendChild(li);
+            }
+            errorBox.appendChild(list);
         }
-        status.appendChild(metrics);
-        const errorLine = document.createElement('div');
-        errorLine.className = 'nas-status-errors';
-        errorLine.textContent = `錯誤：${errors || '無'}`;
-        status.appendChild(errorLine);
+        status.appendChild(errorBox);
+
+        const issues = Array.isArray(s.recent_issues) ? s.recent_issues : [];
+        if (issues.length > 0) {
+            const wrap = document.createElement('div');
+            wrap.className = 'nas-issues-wrap';
+            const heading = document.createElement('div');
+            heading.className = 'nas-issues-title';
+            heading.textContent = `最近異常項目（最新 ${issues.length} 筆）`;
+            wrap.appendChild(heading);
+
+            const scroll = document.createElement('div');
+            scroll.className = 'nas-issues-scroll';
+            const table = document.createElement('table');
+            table.className = 'nas-issues-table';
+            const thead = document.createElement('thead');
+            const headRow = document.createElement('tr');
+            for (const col of ['紀錄 ID', '玻璃 ID', '機台', '類型', '狀態', '嘗試', '原因', '更新時間']) {
+                const th = document.createElement('th');
+                th.textContent = col;
+                headRow.appendChild(th);
+            }
+            thead.appendChild(headRow);
+            table.appendChild(thead);
+
+            const tbody = document.createElement('tbody');
+            for (const issue of issues) {
+                const tr = document.createElement('tr');
+                const errInfo = issue.error ? (errorDetails[issue.error] ? errorDetails[issue.error].label : issue.error) : '—';
+                const cells = [
+                    [String(issue.record_id), 'mono'],
+                    [issue.glass_id || '—', 'mono'],
+                    [issue.machine_no || '—', 'mono'],
+                    [kindLabels[issue.kind] || issue.kind, ''],
+                    [issueStateLabels[issue.state] || issue.state, 'state:' + issue.state],
+                    [String(issue.attempt), 'mono'],
+                    [errInfo, ''],
+                    [formatTs(issue.updated_at || issue.request_time), 'mono'],
+                ];
+                for (const [text, cls] of cells) {
+                    const td = document.createElement('td');
+                    if (cls.startsWith('state:')) {
+                        const tag = document.createElement('span');
+                        tag.className = 'nas-issue-tag ' + cls.slice(6);
+                        tag.textContent = text;
+                        td.appendChild(tag);
+                    } else {
+                        if (cls) td.className = cls;
+                        td.textContent = text;
+                    }
+                    tr.appendChild(td);
+                }
+                tbody.appendChild(tr);
+            }
+            table.appendChild(tbody);
+            scroll.appendChild(table);
+            wrap.appendChild(scroll);
+            status.appendChild(wrap);
+        }
     }
-    async function load() {
+
+    async function load(statusOnly = false) {
         try {
             const data = await request('/api/settings/nas');
             token = data.csrf_token;
-            if (!dirty && !saving) apply(data.config);
+            lastLoadedConfig = data.config || lastLoadedConfig;
+            if (!statusOnly && !dirty && !saving) apply(data.config);
             renderStatus(data.status || {});
-            message('設定已載入');
-        } catch (error) { message(error.message); }
+            if (!statusOnly) message('設定已載入');
+        } catch (error) {
+            if (!statusOnly) message(error.message, 'tone-error');
+        }
     }
+
     async function post(url, body) {
-        return request(url, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': token}, body: JSON.stringify(body)});
+        return request(url, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-CSRF-Token': token},
+            body: JSON.stringify(body),
+        });
     }
+
     form.addEventListener('submit', async event => {
         event.preventDefault();
+        if (busy) return;
         const submitted = snapshot();
+        if (submitted.judgment_filter === 'custom' && (!submitted.judgment_values || !submitted.judgment_values.length)) {
+            message('指定判定模式至少需勾選一種判定結果', 'tone-error');
+            return;
+        }
+        if (submitted.backfill_start_date && submitted.backfill_end_date && submitted.backfill_start_date > submitted.backfill_end_date) {
+            message('歷史補傳起始生產日不可晚於結束生產日', 'tone-error');
+            return;
+        }
         const submittedPassword = submitted.password;
         saving = true;
+        setButtonsDisabled(true);
         try {
             const data = await post('/api/settings/nas', submitted);
             if (JSON.stringify(snapshot()) === JSON.stringify(submitted)) {
@@ -226,16 +590,111 @@
                 dirty = false;
             } else if (submittedPassword && fields.password.value === submittedPassword) {
                 fields.password.value = '';
-                document.getElementById('nas-password-state').textContent = data.config.password_configured ? '已設定；留空保持不變' : '未設定';
+                const pwdState = document.getElementById('nas-password-state');
+                if (pwdState) pwdState.textContent = data.config.password_configured ? '已設定；留空保持不變' : '未設定';
             }
-            message('設定已儲存，下一批生效');
-        } catch (error) { message(error.message); }
-        finally { saving = false; }
+            if (data.status) renderStatus(data.status);
+            message('設定已儲存，下一批排程生效', 'tone-ok');
+        } catch (error) {
+            message(error.message, 'tone-error');
+        } finally {
+            saving = false;
+            setButtonsDisabled(false);
+        }
     });
-    document.getElementById('nas-test').addEventListener('click', async () => {
-        try { message('正在測試已儲存設定…'); await post('/api/settings/nas/test', {}); message('連線測試成功'); }
-        catch (error) { message(error.message); }
-    });
+
+    if (testBtn) {
+        testBtn.addEventListener('click', async () => {
+            if (busy) return;
+            const unsavedNote = dirty ? '（注意：表單有未儲存變更，僅測試先前已儲存設定）' : '';
+            setButtonsDisabled(true);
+            try {
+                message('正在測試已儲存設定…' + unsavedNote);
+                await post('/api/settings/nas/test', {});
+                message('連線測試成功' + unsavedNote, dirty ? 'tone-warn' : 'tone-ok');
+            } catch (error) {
+                message(error.message, 'tone-error');
+            } finally {
+                setButtonsDisabled(false);
+            }
+        });
+    }
+
+    if (refreshBtn) {
+        refreshBtn.addEventListener('click', async () => {
+            if (busy) return;
+            setButtonsDisabled(true);
+            try {
+                await load(true);
+                message('上傳狀態已更新', 'tone-ok');
+            } finally {
+                setButtonsDisabled(false);
+            }
+        });
+    }
+
+    if (runNowBtn) {
+        runNowBtn.addEventListener('click', async () => {
+            if (busy) return;
+            setButtonsDisabled(true);
+            try {
+                const data = await post('/api/settings/nas/run-now', {});
+                if (data.status) renderStatus(data.status);
+                message('已排入立即批次，獨立排程將於 1 分鐘內執行', 'tone-ok');
+            } catch (error) {
+                message(error.message, 'tone-error');
+            } finally {
+                setButtonsDisabled(false);
+            }
+        });
+    }
+
+    if (retryBtn) {
+        retryBtn.addEventListener('click', async () => {
+            if (busy) return;
+            setButtonsDisabled(true);
+            try {
+                const data = await post('/api/settings/nas/retry-failed', {});
+                if (data.status) renderStatus(data.status);
+                message('已排入重試異常項目，將於下一分鐘排程重新處理', 'tone-ok');
+            } catch (error) {
+                message(error.message, 'tone-error');
+            } finally {
+                setButtonsDisabled(false);
+            }
+        });
+    }
+
+    if (recoverBtn) {
+        recoverBtn.addEventListener('click', async () => {
+            if (busy) return;
+            setButtonsDisabled(true);
+            try {
+                const data = await post('/api/settings/nas/recover', {});
+                if (data.status) renderStatus(data.status);
+                message('已重置圖片追蹤狀態，後續新圖片將恢復自動上傳', 'tone-ok');
+            } catch (error) {
+                message(error.message, 'tone-error');
+            } finally {
+                setButtonsDisabled(false);
+            }
+        });
+    }
+
+    if (typeof window !== 'undefined') {
+        window._refreshNasStatus = () => load(true);
+        if (typeof setInterval === 'function') {
+            setInterval(() => {
+                const pane = document.getElementById('pane-nas');
+                const visible = pane && pane.classList && pane.classList.contains('active');
+                const hidden = typeof document !== 'undefined' && document.hidden;
+                if (visible && !hidden && !busy && !saving) {
+                    load(true);
+                }
+            }, 15000);
+        }
+    }
+
     load();
 })();
 </script>

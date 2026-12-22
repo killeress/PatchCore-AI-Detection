@@ -609,13 +609,15 @@ def test_status_counts_disjoint_current_states(monkeypatch):
     ledger.execute('CREATE TABLE nas_schedule(singleton INTEGER)')
     ledger.execute('CREATE TABLE nas_uploads(state TEXT)')
     ledger.executemany('INSERT INTO nas_uploads VALUES(?)',
-                   [('pending',), ('retry',), ('missing',), ('success',), ('in_flight',)])
+                   [('pending',), ('retry',), ('missing',), ('success',), ('in_flight',), ('blocked',)])
     ledger.commit()
     connections = iter((main, ledger))
     monkeypatch.setattr(worker.sqlite3, 'connect', lambda *args, **kwargs: next(connections))
     result = read_status('not-used.sqlite', 'not-used')
-    assert [result[k] for k in ('pending', 'retry', 'missing')] == [1, 2, 1]
-    assert result['ready'] is True and result['errors'] == []
+    assert [result[k] for k in ('pending', 'retry', 'missing', 'in_flight', 'blocked', 'success')] == [1, 1, 1, 1, 1, 1]
+    assert result['ready'] is True
+    assert result['state'] == 'running'
+    assert result['errors'] == ['UPLOAD_FAILED']
 
 
 def test_fresh_revalidation_observes_commit_during_snapshot():
@@ -1067,3 +1069,116 @@ def test_real_discovery_and_state_permit_feed_worker_with_fake_transport():
     assert result['success'] == 1
     assert smb.calls == [('20261221/M01/PID', 'fake-image.png', 0)]
     main.close()
+
+
+def test_missing_not_retried_forever_and_retry_caps_at_budget_with_requeue():
+    db = sqlite3.connect(':memory:')
+    db.execute('CREATE TABLE nas_metadata(singleton INTEGER, tracking_failed INTEGER)')
+    db.execute('INSERT INTO nas_metadata VALUES(1,0)')
+    db.commit()
+    items = [
+        SimpleNamespace(event_id=1, record_id=1, source_id=1, kind='overview', source_path='gone.jpg', ai_judgment='NG'),
+        SimpleNamespace(event_id=2, record_id=2, source_id=2, kind='overview', source_path='flaky.jpg', ai_judgment='NG'),
+    ]
+    snapshot_calls = []
+
+    @contextmanager
+    def reader():
+        yield db
+
+    @contextmanager
+    def snapshot(item):
+        snapshot_calls.append(item.record_id)
+        if item.record_id == 1:
+            raise FileNotFoundError()
+        yield str(item.source_path), 6
+
+    class AlwaysNetFailSMB:
+        def upload(self, path, directory, name, attempt):
+            raise type('NetErr', (RuntimeError,), {'category': 'network timeout'})()
+
+    ledger = sqlite3.connect(':memory:')
+    config = {'password': 'fixture', 'enabled_types': {'overview': True}, '_worker': {
+        'ledger': ledger, 'reader': reader, 'discover': lambda c, cfg: items,
+        'allocate_target': lambda c, i: f'p/{i.source_path}',
+        'permit': lambda c, i: 'permit', 'revalidate': lambda c, p: True,
+        'snapshot': snapshot,
+    }}
+
+    # Batch 1: record 1 -> missing, record 2 -> retry (attempt=1)
+    first = run_one_batch(db, config, AlwaysNetFailSMB(), datetime(2026, 12, 21, 10, 0))
+    assert first['missing'] == 1 and first['retry'] == 1
+    assert snapshot_calls == [1, 2]
+
+    # Batches 2..5: record 1 (missing) must NOT be retried; record 2 hits retry_budget (5) -> blocked.
+    for minute in (1, 2, 3, 4):
+        res = run_one_batch(db, config, AlwaysNetFailSMB(), datetime(2026, 12, 21, 10, minute))
+    assert snapshot_calls.count(1) == 1
+    assert res['blocked'] == 1
+    rows = ledger.execute('SELECT record_id,state,attempt,last_error FROM nas_uploads ORDER BY record_id').fetchall()
+    assert rows == [
+        (1, 'missing', 0, 'SOURCE_MISSING'),
+        (2, 'blocked', worker._MAX_RETRY_ATTEMPTS, 'NETWORK_ERROR'),
+    ]
+
+    # Batch 6: neither missing nor blocked is attempted automatically.
+    before = len(snapshot_calls)
+    sixth = run_one_batch(db, config, AlwaysNetFailSMB(), datetime(2026, 12, 21, 10, 5))
+    assert len(snapshot_calls) == before and sixth['errors'] == []
+
+    # Manual requeue moves both back into active queue WITHOUT resetting attempt count.
+    requeued = worker._requeue_failed_items(ledger, datetime(2026, 12, 21, 10, 6))
+    assert requeued == 2
+    after_requeue = ledger.execute('SELECT record_id,state,attempt,retry_budget FROM nas_uploads ORDER BY record_id').fetchall()
+    assert after_requeue == [
+        (1, 'pending', 0, worker._MAX_RETRY_ATTEMPTS),
+        (2, 'retry', worker._MAX_RETRY_ATTEMPTS, worker._MAX_RETRY_ATTEMPTS * 2),
+    ]
+
+
+def test_read_status_reports_heartbeat_next_run_cumulative_success_and_issues(monkeypatch):
+    main = sqlite3.connect(':memory:')
+    main.execute('CREATE TABLE nas_metadata(singleton INTEGER,tracking_failed INTEGER)')
+    main.execute('INSERT INTO nas_metadata VALUES(1,0)')
+    main.execute('CREATE TABLE nas_legacy_scan(singleton INTEGER,stage INTEGER,cursor INTEGER,end_id INTEGER)')
+    main.execute('INSERT INTO nas_legacy_scan VALUES(1,2,50,100)')
+    main.execute('CREATE TABLE nas_legacy_scan_errors(singleton INTEGER,invalid_count INTEGER)')
+    main.execute('INSERT INTO nas_legacy_scan_errors VALUES(1,0)')
+    main.commit()
+
+    ledger = sqlite3.connect(':memory:')
+    init_queue(ledger, datetime(2026, 12, 21, 10, 0))
+    ledger.execute('UPDATE nas_schedule SET interval_minutes=30 WHERE singleton=1')
+    worker._ensure_ledger_schema(ledger)
+    worker._record_run(ledger, datetime(2026, 12, 21, 10, 0), 0, ['NETWORK_ERROR'])
+    worker._record_tick(ledger, datetime(2026, 12, 21, 10, 12))
+    ledger.executemany(
+        '''INSERT INTO nas_uploads(identity,event_id,record_id,source_id,kind,source_path,target,
+           state,attempt,last_error,updated_at,request_time,machine_no,glass_id)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+        [
+            ('id1', 1, 10, 1, 'overview', 'a.jpg', 'p/a.jpg', 'success', 0, '', '2026-12-21T09:30:00', '2026-12-21 09:00:00', 'CAPI01', 'G1'),
+            ('id2', 2, 11, 2, 'tile', 'b.jpg', 'p/b.jpg', 'success', 0, '', '2026-12-21T09:30:00', '2026-12-21 09:01:00', 'CAPI01', 'G2'),
+            ('id3', 3, 12, 3, 'within', 'c.png', 'p/c.png', 'blocked', 5, 'NETWORK_ERROR', '2026-12-21T10:00:00', '2026-12-21 09:50:00', 'CAPI02', 'G3'),
+        ],
+    )
+    ledger.commit()
+
+    connections = iter((main, ledger))
+    monkeypatch.setattr(worker.sqlite3, 'connect', lambda *args, **kwargs: next(connections))
+    res = read_status(
+        'not-used.sqlite', 'not-used',
+        config={'enabled': True, 'password_configured': True, 'interval_minutes': 30},
+        now=datetime(2026, 12, 21, 10, 13),
+    )
+    assert res['ready'] is True
+    assert res['state'] == 'degraded'
+    assert res['success'] == 2
+    assert res['last_batch_success'] == 0
+    assert res['blocked'] == 1
+    assert res['last_tick'] == '2026-12-21T10:12:00'
+    assert res['next_run'] == '2026-12-21T10:30:00'
+    assert res['legacy_scan'] == {'stage': 2, 'total_stages': 5, 'done': False, 'invalid_count': 0}
+    assert len(res['recent_issues']) == 1
+    assert res['recent_issues'][0]['glass_id'] == 'G3'
+    assert res['recent_issues'][0]['error'] == 'NETWORK_ERROR'

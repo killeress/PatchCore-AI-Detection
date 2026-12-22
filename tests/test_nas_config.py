@@ -328,3 +328,49 @@ def test_symlink_private_directory_is_rejected(tmp_path):
         pytest.skip('Creating symbolic links is unavailable')
     with pytest.raises(ValueError):
         save_config(link, _db(), {}, defaults=defaults('capi', 'MOD1'))
+
+
+def test_judgment_filter_and_backfill_dates_validate_and_migrate(monkeypatch):
+    import contextlib
+    import capi_nas_config as config
+
+    store = {}
+    conn = _db()
+    monkeypatch.setattr(config, '_private_directory', lambda path: contextlib.nullcontext(None))
+    monkeypatch.setattr(config, '_write_version', lambda directory, generation, value: store.__setitem__(generation, json.dumps(value)))
+    monkeypatch.setattr(config, '_read_version', lambda directory, generation: json.loads(store[generation]))
+
+    saved = config.save_config('unused', conn, {
+        'judgment_filter': 'custom',
+        'judgment_values': ['NG', 'OK-i', 'NG'],
+        'backfill_start_date': '2026-12-01',
+        'backfill_end_date': '2026-12-21',
+    }, defaults=config.defaults('capi', 'MOD1'))
+    assert saved['judgment_filter'] == 'custom'
+    assert saved['judgment_values'] == ['NG', 'OK-i']
+    assert saved['backfill_start_date'] == '2026-12-01'
+    assert saved['backfill_end_date'] == '2026-12-21'
+
+    for bad_patch in (
+        {'judgment_filter': 'invalid'},
+        {'judgment_filter': 'custom', 'judgment_values': []},
+        {'judgment_values': ['BAD']},
+        {'backfill_start_date': '2026/12/01'},
+        {'backfill_start_date': '2026-12-22', 'backfill_end_date': '2026-12-21'},
+    ):
+        with pytest.raises(ValueError):
+            config.save_config('unused', conn, bad_patch)
+
+    # Legacy config lacking judgment_filter and backfill dates migrates cleanly.
+    legacy_gen = 'a' * 32
+    legacy_raw = config.defaults('capi', 'MOD1')
+    for k in ('judgment_filter', 'judgment_values', 'backfill_start_date', 'backfill_end_date'):
+        legacy_raw.pop(k, None)
+    store[legacy_gen] = json.dumps(legacy_raw)
+    conn.execute('UPDATE nas_config_head SET active_generation=?', (legacy_gen,))
+    conn.commit()
+    migrated = config.read_config('unused', conn)
+    assert migrated['judgment_filter'] == 'all'
+    assert migrated['judgment_values'] == []
+    assert migrated['backfill_start_date'] == ''
+    assert migrated['backfill_end_date'] == ''

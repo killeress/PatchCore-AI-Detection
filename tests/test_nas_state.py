@@ -1785,3 +1785,126 @@ def test_memory_owner_creation_failure_does_not_abort_business():
         business.append('continued')
     assert business == ['continued']
     assert conn.execute('SELECT tracking_failed FROM nas_metadata').fetchone()[0] == 1
+
+
+def test_sibling_scope_write_does_not_invalidate_unrelated_snapshot_permit():
+    import capi_nas_state as state
+    from pathlib import Path
+
+    root = Path.cwd()
+    panel_a = root / 'panel_a'
+    panel_b = root / 'panel_b'
+    img_a, img_b = str(panel_a / 'a.jpg'), str(panel_b / 'b.jpg')
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE inference_records(id INTEGER PRIMARY KEY)')
+    conn.execute('CREATE TABLE image_results(id INTEGER PRIMARY KEY, record_id INTEGER, heatmap_path TEXT)')
+    conn.executemany('INSERT INTO inference_records VALUES (?)', [(1,), (2,)])
+    conn.executemany('INSERT INTO image_results VALUES (?,?,?)', [(1, 1, img_a), (2, 2, img_b)])
+    state.initialize(conn)
+    state.begin_scope(conn, str(panel_a), 'op-a')
+    ev_a = state.record_event(conn, 1, 0, 'overview', 1)
+    state.record_artifact(conn, ev_a, str(panel_a), 'op-a', img_a)
+    state.finish_scope(conn, str(panel_a), 'op-a')
+    conn.commit()
+
+    permit_a = state.snapshot_permit(conn, ev_a, img_a)
+    assert permit_a is not None
+    # Unrelated sibling panel writing while snapshotting panel_a must NOT invalidate permit_a.
+    state.begin_scope(conn, str(panel_b), 'op-b')
+    conn.commit()
+    assert state.snapshot_still_valid(conn, permit_a)
+    ev_b = state.record_event(conn, 2, 0, 'overview', 2)
+    state.record_artifact(conn, ev_b, str(panel_b), 'op-b', img_b)
+    state.finish_scope(conn, str(panel_b), 'op-b')
+    conn.commit()
+    assert state.snapshot_still_valid(conn, permit_a)
+
+    # Ancestor scope activity STILL invalidates permit_a.
+    state.begin_scope(conn, str(root), 'op-root')
+    conn.commit()
+    assert not state.snapshot_still_valid(conn, permit_a)
+    state.finish_scope(conn, str(root), 'op-root')
+    conn.commit()
+    assert not state.snapshot_still_valid(conn, permit_a)
+
+
+def test_reset_tracking_failure_clears_flags_and_advances_boundary():
+    import capi_nas_state as state
+    from pathlib import Path
+
+    root = Path.cwd()
+    dirty_dir = root / 'dirty_run'
+    clean_dir = root / 'clean_run'
+    dirty_img, clean_img = str(dirty_dir / 'old.jpg'), str(clean_dir / 'new.jpg')
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE inference_records(id INTEGER PRIMARY KEY)')
+    conn.execute('CREATE TABLE image_results(id INTEGER PRIMARY KEY, record_id INTEGER, heatmap_path TEXT)')
+    conn.executemany('INSERT INTO inference_records VALUES (?)', [(1,), (2,)])
+    conn.executemany('INSERT INTO image_results VALUES (?,?,?)', [(1, 1, dirty_img), (2, 2, clean_img)])
+    state.initialize(conn)
+    conn.execute("INSERT INTO nas_category_epochs VALUES ('overview', 1, 0)")
+    state.begin_scope(conn, str(dirty_dir), 'op-bad')
+    ev_old = state.record_event(conn, 1, 0, 'overview', 1)
+    state.record_artifact(conn, ev_old, str(dirty_dir), 'op-bad', dirty_img)
+    state.abort_scope(conn, str(dirty_dir), 'op-bad')
+    conn.execute('UPDATE nas_metadata SET tracking_failed=1 WHERE singleton=1')
+    conn.commit()
+
+    conn.execute('BEGIN IMMEDIATE')
+    info = state.reset_tracking_failure(conn)
+    conn.commit()
+    assert info == {'boundary_event_id': ev_old, 'cleared_dirty_scopes': 1}
+    assert conn.execute('SELECT tracking_failed FROM nas_metadata').fetchone()[0] == 0
+    assert conn.execute('SELECT dirty FROM nas_scopes WHERE scope=?', (str(dirty_dir.resolve()),)).fetchone()[0] == 0
+    assert conn.execute("SELECT enabled_from_event_id FROM nas_category_epochs WHERE kind='overview'").fetchone()[0] == ev_old
+    assert state.snapshot_permit(conn, ev_old, dirty_img) is None
+
+    # New cleanly tracked event after reset is permitted.
+    state.begin_scope(conn, str(clean_dir), 'op-good')
+    ev_new = state.record_event(conn, 2, 0, 'overview', 2)
+    state.record_artifact(conn, ev_new, str(clean_dir), 'op-good', clean_img)
+    state.finish_scope(conn, str(clean_dir), 'op-good')
+    conn.commit()
+    assert state.snapshot_permit(conn, ev_new, clean_img) is not None
+
+
+def test_duplicate_pid_same_day_isolated_by_run_tag_both_permitted(tmp_path):
+    import capi_heatmap
+    import capi_nas_state as state
+    import capi_nas_discovery as discovery
+    import numpy as np
+
+    db, conn = _memory_capi_database()
+    mgr = capi_heatmap.HeatmapManager(str(tmp_path), save_format='jpg')
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    paths = []
+    rec_ids = []
+    for idx, (tag, req_time) in enumerate([('run_1', '2026-12-21 08:00:01'), ('run_2', '2026-12-21 08:05:01')], 1):
+        save_dir = mgr.get_save_dir('PID_DUP', date_str='20261221', run_tag=tag)
+        with state.producer_capture(db, save_dir) as op:
+            written = mgr.save_overview(save_dir, 'W0F00000', img)
+        rec_id = db.save_inference_record(
+            'PID_DUP', 'M', 'CAPI01', (16, 16), 'NG', 'NG', '', 1, 1, '',
+            req_time, req_time, 1.0,
+            image_results_data=[{'image_name': 'W0F00000.tif', 'image_path': 'W0F00000.tif', 'heatmap_path': written}],
+            nas_operations=[op],
+        )
+        paths.append(written)
+        rec_ids.append(rec_id)
+
+    assert paths[0] != paths[1]
+    events = conn.execute("SELECT id, record_id FROM nas_events WHERE kind='overview' ORDER BY id").fetchall()
+    assert [row['record_id'] for row in events] == rec_ids
+    assert state.snapshot_permit(conn, events[0]['id'], paths[0]) is not None
+    assert state.snapshot_permit(conn, events[1]['id'], paths[1]) is not None
+    conn.execute("INSERT INTO nas_category_epochs VALUES ('overview', 1, 0)")
+    conn.commit()
+    found = discovery.discover(conn, heatmap_root=tmp_path, history=False, enabled={'overview'})
+    assert len(found) == 2 and found.invalid_references == 0
+    ledger = sqlite3.connect(':memory:')
+    targets = [discovery.allocate_target(ledger, c) for c in found]
+    assert targets == [
+        '20261221/CAPI01/PID_DUP/overview_W0F00000.jpg',
+        '20261221/CAPI01/PID_DUP_080501/overview_W0F00000.jpg',
+    ]

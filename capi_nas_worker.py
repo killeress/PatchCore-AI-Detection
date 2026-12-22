@@ -236,11 +236,68 @@ def _upload_error(exc):
     return 'UPLOAD_FAILED'
 
 
+_MAX_RETRY_ATTEMPTS = 5
+_CONTROL_MARKERS = frozenset(('worker.stop', 'worker.run_now', 'worker.retry_failed', 'worker.clear_errors'))
+
+
+def _ensure_ledger_schema(ledger):
+    ledger.execute('''CREATE TABLE IF NOT EXISTS nas_uploads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL UNIQUE,
+        event_id INTEGER, record_id INTEGER NOT NULL, source_id INTEGER NOT NULL,
+        kind TEXT NOT NULL, source_path TEXT NOT NULL, target TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0,
+        remote_name TEXT, bytes_uploaded INTEGER, generation INTEGER NOT NULL DEFAULT 0,
+        request_time TEXT, machine_no TEXT, glass_id TEXT,
+        last_error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '',
+        retry_budget INTEGER NOT NULL DEFAULT 5, ai_judgment TEXT NOT NULL DEFAULT '')''')
+    upload_cols = {row[1] for row in ledger.execute('PRAGMA table_info(nas_uploads)')}
+    for col, ddl in (
+        ('last_error', "TEXT NOT NULL DEFAULT ''"),
+        ('updated_at', "TEXT NOT NULL DEFAULT ''"),
+        ('retry_budget', f'INTEGER NOT NULL DEFAULT {_MAX_RETRY_ATTEMPTS}'),
+        ('ai_judgment', "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in upload_cols:
+            ledger.execute(f'ALTER TABLE nas_uploads ADD COLUMN {col} {ddl}')
+    ledger.execute('''CREATE TABLE IF NOT EXISTS nas_worker_runs (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_run TEXT,
+        last_success INTEGER NOT NULL, last_errors TEXT NOT NULL DEFAULT '[]',
+        last_tick TEXT)''')
+    run_cols = {row[1] for row in ledger.execute('PRAGMA table_info(nas_worker_runs)')}
+    if 'last_tick' not in run_cols:
+        ledger.execute('ALTER TABLE nas_worker_runs ADD COLUMN last_tick TEXT')
+
+
 def _pending_rows(ledger):
-    return ledger.execute('''SELECT id,event_id,record_id,source_id,kind,source_path,target,attempt,
-                          generation,request_time,machine_no,glass_id FROM nas_uploads
-                          WHERE state IN ('pending','retry','missing')
+    cols = {row[1] for row in ledger.execute('PRAGMA table_info(nas_uploads)')}
+    budget_expr = 'retry_budget' if 'retry_budget' in cols else str(_MAX_RETRY_ATTEMPTS)
+    judgment_expr = 'ai_judgment' if 'ai_judgment' in cols else "''"
+    return ledger.execute(f'''SELECT id,event_id,record_id,source_id,kind,source_path,target,attempt,
+                          generation,request_time,machine_no,glass_id,{budget_expr},{judgment_expr}
+                          FROM nas_uploads
+                          WHERE state IN ('pending','retry')
                           ORDER BY request_time IS NULL,request_time,record_id,id''').fetchall()
+
+
+def _requeue_failed_items(ledger, now):
+    """Move blocked/missing items with valid targets back into the active queue.
+
+    Never resets `attempt`, so subsequent retry filenames (`_retryN`) cannot
+    collide with any previous partial upload left on a delete-restricted share.
+    """
+    _ensure_ledger_schema(ledger)
+    stamp = now.isoformat(timespec='seconds')
+    cursor = ledger.execute(
+        '''UPDATE nas_uploads
+           SET state = CASE WHEN attempt > 0 THEN 'retry' ELSE 'pending' END,
+               retry_budget = attempt + ?,
+               last_error = '',
+               updated_at = ?
+           WHERE state IN ('blocked', 'missing') AND COALESCE(target, '') <> '' ''',
+        (_MAX_RETRY_ATTEMPTS, stamp),
+    )
+    ledger.commit()
+    return cursor.rowcount
 
 
 def run_one_batch(conn, config, smb, now):
@@ -250,6 +307,8 @@ def run_one_batch(conn, config, smb, now):
     discover, allocate_target, permit, revalidate and snapshot (context manager
     yielding a private snapshot path and its size).
     """
+    from capi_nas_discovery import in_backfill_date_range, matches_judgment_filter
+
     if not _tracking_ok(conn):
         return {'ready': False, 'errors': ['TRACKING_FAILED']}
     deps = config.get('_worker')
@@ -260,7 +319,12 @@ def run_one_batch(conn, config, smb, now):
     if conn.in_transaction or ledger.in_transaction:
         return {'ready': False, 'errors': ['DB_UNAVAILABLE']}
     settings = copy.deepcopy({k: v for k, v in config.items() if k != '_worker'})
-    result = {'ready': True, 'success': 0, 'pending': 0, 'retry': 0, 'missing': 0, 'errors': []}
+    result = {'ready': True, 'success': 0, 'pending': 0, 'retry': 0, 'missing': 0, 'blocked': 0, 'errors': []}
+    stamp = now.isoformat(timespec='seconds')
+    j_filter = settings.get('judgment_filter', 'all')
+    j_values = settings.get('judgment_values', ())
+    start_date = settings.get('backfill_start_date', '')
+    end_date = settings.get('backfill_end_date', '')
     try:
         with deps['reader']() as reader:
             if not _tracking_ok(reader):
@@ -272,20 +336,25 @@ def run_one_batch(conn, config, smb, now):
                 result['errors'].append('TRACKING_FAILED')
             candidates = list(discovered)
         ledger.execute('BEGIN IMMEDIATE')
-        ledger.execute('''CREATE TABLE IF NOT EXISTS nas_uploads (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL UNIQUE,
-            event_id INTEGER, record_id INTEGER NOT NULL, source_id INTEGER NOT NULL,
-            kind TEXT NOT NULL, source_path TEXT NOT NULL, target TEXT NOT NULL,
-            state TEXT NOT NULL DEFAULT 'pending', attempt INTEGER NOT NULL DEFAULT 0,
-            remote_name TEXT, bytes_uploaded INTEGER, generation INTEGER NOT NULL DEFAULT 0,
-            request_time TEXT, machine_no TEXT, glass_id TEXT)''')
-        ledger.execute('''CREATE TABLE IF NOT EXISTS nas_worker_runs (
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_run TEXT,
-            last_success INTEGER NOT NULL, last_errors TEXT NOT NULL DEFAULT '[]')''')
+        _ensure_ledger_schema(ledger)
         # A previous process may have crashed after put; never reuse that name.
-        ledger.execute("UPDATE nas_uploads SET state='retry',attempt=attempt+1 WHERE state='in_flight'")
+        ledger.execute(
+            '''UPDATE nas_uploads
+               SET state = CASE WHEN attempt + 1 >= retry_budget THEN 'blocked' ELSE 'retry' END,
+                   attempt = attempt + 1,
+                   last_error = CASE WHEN last_error = '' THEN 'UPLOAD_FAILED' ELSE last_error END,
+                   updated_at = ?
+               WHERE state='in_flight' ''',
+            (stamp,),
+        )
         for item in candidates:
             if (item.event_id is None and not settings.get('history')) or not settings.get('enabled_types', {}).get(item.kind, False):
+                continue
+            item_judgment = str(getattr(item, 'ai_judgment', '') or '')
+            if j_filter != 'all' and not matches_judgment_filter(item_judgment, j_filter, j_values):
+                continue
+            requested = getattr(item, 'request_time', None)
+            if item.event_id is None and not in_backfill_date_range(requested, start_date, end_date):
                 continue
             identity = json.dumps([item.event_id, item.record_id, item.source_id, item.kind,
                                    str(item.source_path)], ensure_ascii=True, separators=(',', ':'))
@@ -295,37 +364,46 @@ def run_one_batch(conn, config, smb, now):
             try:
                 target = deps['allocate_target'](ledger, item)
                 candidate_state = 'pending'
+                candidate_error = ''
             except ValueError:
                 ledger.execute('ROLLBACK TO SAVEPOINT nas_candidate')
                 target = ''
                 candidate_state = 'blocked'
+                candidate_error = 'UPLOAD_FAILED'
                 result['errors'].append('UPLOAD_FAILED')
             finally:
                 ledger.execute('RELEASE SAVEPOINT nas_candidate')
-            requested = getattr(item, 'request_time', None)
             ledger.execute('''INSERT INTO nas_uploads(identity,event_id,record_id,source_id,kind,source_path,target,
-                         generation,request_time,machine_no,glass_id,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                         generation,request_time,machine_no,glass_id,state,last_error,updated_at,retry_budget,ai_judgment)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                          (identity, item.event_id, item.record_id, item.source_id,
                           item.kind, str(item.source_path), target, getattr(item, 'generation', 0),
                           requested.isoformat() if requested else None,
-                          getattr(item, 'machine_no', None), getattr(item, 'glass_id', None), candidate_state))
+                          getattr(item, 'machine_no', None), getattr(item, 'glass_id', None),
+                          candidate_state, candidate_error, stamp, _MAX_RETRY_ATTEMPTS, item_judgment))
         ledger.commit()
         if not settings.get('enabled', True) or not settings.get('password'):
             counts = dict(ledger.execute("SELECT state,count(*) FROM nas_uploads "
-                                         "WHERE state IN ('pending','retry','missing') GROUP BY state"))
-            result.update({state: counts.get(state, 0) for state in ('pending', 'retry', 'missing')})
+                                         "WHERE state IN ('pending','retry','missing','blocked') GROUP BY state"))
+            result.update({state: counts.get(state, 0) for state in ('pending', 'retry', 'missing', 'blocked')})
             result['errors'].append('WAITING_CONFIG')
             _record_run(ledger, now, 0, result['errors'])
             return result
         rows = _pending_rows(ledger)
         for row in rows:
+            item_time = datetime.fromisoformat(row[9]) if row[9] else None
+            item_judgment = row[13] or ''
             item = SimpleNamespace(event_id=row[1], record_id=row[2], source_id=row[3],
                                    kind=row[4], source_path=Path(row[5]), generation=row[8],
-                                   request_time=datetime.fromisoformat(row[9]) if row[9] else None,
-                                   machine_no=row[10], glass_id=row[11])
+                                   request_time=item_time,
+                                   machine_no=row[10], glass_id=row[11], ai_judgment=item_judgment)
+            retry_budget = row[12] if type(row[12]) is int and row[12] > 0 else _MAX_RETRY_ATTEMPTS
             if not settings.get('enabled_types', {}).get(item.kind, False):
                 continue
+            if j_filter != 'all' and not matches_judgment_filter(item_judgment, j_filter, j_values):
+                continue
             if item.event_id is None and (not settings.get('history') or
+                    not in_backfill_date_range(item_time, start_date, end_date) or
                     (callable(deps.get('history_allowed')) and not deps['history_allowed']())):
                 continue
             if callable(deps.get('stop_requested')) and deps['stop_requested']():
@@ -362,7 +440,7 @@ def run_one_batch(conn, config, smb, now):
                         valid = deps['revalidate'](reader, permit)
                     if not valid:
                         continue
-                    ledger.execute("UPDATE nas_uploads SET state='in_flight' WHERE id=?", (row[0],))
+                    ledger.execute("UPDATE nas_uploads SET state='in_flight',updated_at=? WHERE id=?", (stamp, row[0]))
                     ledger.commit()
                     try:
                         uploaded = smb.upload(local_path, directory, name, row[7])
@@ -371,29 +449,50 @@ def run_one_batch(conn, config, smb, now):
                         names = {stem + suffix + ext}
                         if ext.lower() == '.png':
                             names.add(stem + '_png' + suffix + '.jpg')
-                        if (uploaded.remote_name not in names or type(uploaded.bytes_uploaded) is not int or
-                                uploaded.bytes_uploaded < 0 or
-                                (uploaded.remote_name == stem + suffix + ext and uploaded.bytes_uploaded != size)):
+                        if (uploaded.remote_name.casefold() not in {n.casefold() for n in names}
+                                or type(uploaded.bytes_uploaded) is not int
+                                or uploaded.bytes_uploaded < 0
+                                or (uploaded.remote_name.casefold() == (stem + suffix + ext).casefold()
+                                    and uploaded.bytes_uploaded != size)):
                             raise ValueError('Invalid upload result')
                     except Exception as exc:
+                        err_code = _upload_error(exc)
                         if getattr(exc, 'category', '') in ('conflict', 'directory conflict', 'invalid name',
                                                            'invalid path', 'invalid local path', 'invalid command argument'):
-                            ledger.execute("UPDATE nas_uploads SET state='blocked' WHERE id=?", (row[0],))
+                            ledger.execute("UPDATE nas_uploads SET state='blocked',last_error=?,updated_at=? WHERE id=?",
+                                           (err_code, stamp, row[0]))
+                            result['blocked'] += 1
                         else:
-                            ledger.execute("UPDATE nas_uploads SET state='retry',attempt=attempt+1 WHERE id=?", (row[0],))
-                            result['retry'] += 1
+                            next_attempt = row[7] + 1
+                            if next_attempt >= retry_budget:
+                                ledger.execute(
+                                    "UPDATE nas_uploads SET state='blocked',attempt=?,last_error=?,updated_at=? WHERE id=?",
+                                    (next_attempt, err_code, stamp, row[0]),
+                                )
+                                result['blocked'] += 1
+                            else:
+                                ledger.execute(
+                                    "UPDATE nas_uploads SET state='retry',attempt=?,last_error=?,updated_at=? WHERE id=?",
+                                    (next_attempt, err_code, stamp, row[0]),
+                                )
+                                result['retry'] += 1
                         ledger.commit()
-                        result['errors'].append(_upload_error(exc))
+                        result['errors'].append(err_code)
                         continue
-                    ledger.execute("UPDATE nas_uploads SET state='success',remote_name=?,bytes_uploaded=? WHERE id=?",
-                                 (uploaded.remote_name, uploaded.bytes_uploaded, row[0]))
+                    ledger.execute(
+                        "UPDATE nas_uploads SET state='success',remote_name=?,bytes_uploaded=?,last_error='',updated_at=? WHERE id=?",
+                        (uploaded.remote_name, uploaded.bytes_uploaded, stamp, row[0]),
+                    )
                     ledger.commit()
                     result['success'] += 1
             except FileNotFoundError:
                 if snapshot_started:
                     result['errors'].append('UPLOAD_FAILED')
                 else:
-                    ledger.execute("UPDATE nas_uploads SET state='missing' WHERE id=?", (row[0],))
+                    ledger.execute(
+                        "UPDATE nas_uploads SET state='missing',last_error='SOURCE_MISSING',updated_at=? WHERE id=?",
+                        (stamp, row[0]),
+                    )
                     ledger.commit()
                     result['missing'] += 1
                     result['errors'].append('SOURCE_MISSING')
@@ -453,53 +552,170 @@ def _log_tick(directory, now, codes):
     _rotate_log_data(now, codes, lambda: os.listdir(dirfd if dirfd is not None else path), remove, append)
 
 
-def _record_run(conn, now, count, errors):
-    safe = list(dict.fromkeys(code for code in errors if code in _ERROR_CODES))
-    conn.execute('''INSERT INTO nas_worker_runs VALUES(1,?,?,?) ON CONFLICT(singleton)
-                    DO UPDATE SET last_run=excluded.last_run,last_success=excluded.last_success,
-                    last_errors=excluded.last_errors''',
-                 (now.isoformat(), count, json.dumps(safe)))
+def _record_tick(conn, now):
+    _ensure_ledger_schema(conn)
+    stamp = now.isoformat(timespec='seconds')
+    conn.execute('''INSERT INTO nas_worker_runs(singleton, last_run, last_success, last_errors, last_tick)
+                    VALUES(1, NULL, 0, '[]', ?)
+                    ON CONFLICT(singleton) DO UPDATE SET last_tick=excluded.last_tick''', (stamp,))
     conn.commit()
 
 
-def read_status(db_path, private_dir):
-    result = {'ready': False, 'last_run': None, 'success': 0, 'pending': 0,
-              'retry': 0, 'missing': 0, 'errors': ['SCHEDULER_UNAVAILABLE']}
+def _record_run(conn, now, count, errors):
+    safe = list(dict.fromkeys(code for code in errors if code in _ERROR_CODES))
+    stamp = now.isoformat(timespec='seconds')
+    conn.execute('''INSERT INTO nas_worker_runs(singleton, last_run, last_success, last_errors, last_tick)
+                    VALUES(1,?,?,?,?) ON CONFLICT(singleton)
+                    DO UPDATE SET last_run=excluded.last_run,last_success=excluded.last_success,
+                    last_errors=excluded.last_errors,last_tick=excluded.last_tick''',
+                 (now.isoformat(), count, json.dumps(safe), stamp))
+    conn.commit()
+
+
+def _private_marker_present(private_dir, name):
+    if name not in _CONTROL_MARKERS:
+        return False
+    try:
+        os.stat(Path(private_dir) / name, follow_symlinks=False)
+        return True
+    except OSError:
+        return False
+
+
+def read_status(db_path, private_dir, *, config=None, now=None):
+    result = {
+        'ready': False, 'state': 'scheduler_unavailable',
+        'last_run': None, 'last_tick': None, 'next_run': None, 'interval_minutes': None,
+        'success': 0, 'last_batch_success': 0, 'pending': 0, 'in_flight': 0,
+        'retry': 0, 'missing': 0, 'blocked': 0,
+        'pending_batches': 0, 'running_batches': 0,
+        'run_now_queued': False, 'retry_failed_queued': False, 'quiesced': False,
+        'legacy_scan': None, 'recent_issues': [],
+        'errors': ['SCHEDULER_UNAVAILABLE'],
+    }
+    tracking_failed = False
     try:
         uri = Path(db_path).resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as main_db:
             if not _tracking_ok(main_db):
+                tracking_failed = True
                 result['errors'] = ['TRACKING_FAILED']
+                result['state'] = 'tracking_failed'
+            try:
+                scan = main_db.execute(
+                    'SELECT stage,cursor,end_id FROM nas_legacy_scan WHERE singleton=1'
+                ).fetchone()
+                if scan is not None:
+                    stage, cursor, end_id = int(scan[0]), int(scan[1]), int(scan[2])
+                    invalid_row = main_db.execute(
+                        'SELECT invalid_count FROM nas_legacy_scan_errors WHERE singleton=1'
+                    ).fetchone()
+                    invalid_count = int(invalid_row[0]) if invalid_row else 0
+                    total_stages = 5
+                    result['legacy_scan'] = {
+                        'stage': min(stage, total_stages),
+                        'total_stages': total_stages,
+                        'done': stage >= total_stages and cursor >= end_id,
+                        'invalid_count': max(0, invalid_count),
+                    }
+            except (sqlite3.Error, ValueError, TypeError):
+                pass
     except (OSError, sqlite3.Error, ValueError):
         result['errors'] = ['DB_UNAVAILABLE']
+        result['state'] = 'db_unavailable'
         return result
+
+    result['quiesced'] = _private_marker_present(private_dir, 'worker.stop')
+    result['run_now_queued'] = _private_marker_present(private_dir, 'worker.run_now')
+    result['retry_failed_queued'] = _private_marker_present(private_dir, 'worker.retry_failed')
+
+    uploads_table_present = False
     try:
         ledger_uri = (Path(private_dir) / 'worker.sqlite3').resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(ledger_uri, uri=True)) as ledger:
             if ledger.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nas_schedule'").fetchone():
-                result['ready'] = result['errors'] != ['TRACKING_FAILED']
+                result['ready'] = not tracking_failed
                 if result['ready']:
                     result['errors'] = []
+                try:
+                    sched = ledger.execute(
+                        'SELECT boundary,interval_minutes FROM nas_schedule WHERE singleton=1'
+                    ).fetchone()
+                    if sched and isinstance(sched[0], str):
+                        interval = sched[1] if type(sched[1]) is int and sched[1] > 0 else (
+                            config.get('interval_minutes') if isinstance(config, dict) else 30
+                        )
+                        if type(interval) is int and interval > 0:
+                            result['interval_minutes'] = interval
+                            next_dt = datetime.fromisoformat(sched[0]) + timedelta(minutes=interval)
+                            result['next_run'] = next_dt.isoformat(timespec='seconds')
+                except (sqlite3.Error, ValueError, TypeError):
+                    pass
             try:
-                for state, count in ledger.execute('SELECT state,count(*) FROM nas_uploads GROUP BY state'):
-                    if state in ('pending', 'retry', 'missing'):
-                        result[state] += count
-                    elif state == 'in_flight':
-                        result['retry'] += count
-                    elif state == 'blocked':
+                for b_state, count in ledger.execute('SELECT status,count(*) FROM nas_batches GROUP BY status'):
+                    if b_state == 'pending':
+                        result['pending_batches'] = int(count)
+                    elif b_state == 'running':
+                        result['running_batches'] = int(count)
+            except sqlite3.Error:
+                pass
+            try:
+                rows = ledger.execute('SELECT state,count(*) FROM nas_uploads GROUP BY state').fetchall()
+                uploads_table_present = True
+                for state, count in rows:
+                    if state in ('pending', 'retry', 'missing', 'in_flight', 'blocked', 'success'):
+                        result[state] += int(count)
+                    if state == 'blocked' and int(count) > 0:
                         result['errors'].append('UPLOAD_FAILED')
             except sqlite3.Error:
                 pass
             try:
-                row = ledger.execute('SELECT last_run,last_success,last_errors FROM nas_worker_runs WHERE singleton=1').fetchone()
+                cols = {row[1] for row in ledger.execute('PRAGMA table_info(nas_uploads)')}
+                if {'id', 'record_id', 'kind', 'state', 'attempt'}.issubset(cols):
+                    err_col = 'last_error' if 'last_error' in cols else "''"
+                    upd_col = 'updated_at' if 'updated_at' in cols else "''"
+                    req_col = 'request_time' if 'request_time' in cols else "''"
+                    mach_col = 'machine_no' if 'machine_no' in cols else "''"
+                    glass_col = 'glass_id' if 'glass_id' in cols else "''"
+                    issue_rows = ledger.execute(
+                        f'''SELECT record_id,{glass_col},{mach_col},kind,state,attempt,{err_col},{upd_col},{req_col}
+                            FROM nas_uploads
+                            WHERE state IN ('blocked','retry','missing')
+                            ORDER BY CASE state WHEN 'blocked' THEN 0 WHEN 'retry' THEN 1 ELSE 2 END, id DESC
+                            LIMIT 15'''
+                    ).fetchall()
+                    for rec_id, glass, machine, kind, st, attempt, err, upd, req in issue_rows:
+                        result['recent_issues'].append({
+                            'record_id': int(rec_id),
+                            'glass_id': str(glass or '')[:80],
+                            'machine_no': str(machine or '')[:40],
+                            'kind': str(kind or '')[:20],
+                            'state': str(st or '')[:20],
+                            'attempt': int(attempt or 0),
+                            'error': err if isinstance(err, str) and err in _ERROR_CODES else '',
+                            'updated_at': str(upd or '')[:32],
+                            'request_time': str(req or '')[:32],
+                        })
+            except (sqlite3.Error, ValueError, TypeError):
+                pass
+            try:
+                run_cols = {row[1] for row in ledger.execute('PRAGMA table_info(nas_worker_runs)')}
+                tick_col = 'last_tick' if 'last_tick' in run_cols else 'NULL'
+                row = ledger.execute(
+                    f'SELECT last_run,last_success,last_errors,{tick_col} FROM nas_worker_runs WHERE singleton=1'
+                ).fetchone()
                 if row:
                     if row[0] is None or isinstance(row[0], str):
                         result['last_run'] = row[0]
                     if type(row[1]) is int and row[1] >= 0:
-                        result['success'] = row[1]
+                        result['last_batch_success'] = row[1]
+                        if not uploads_table_present:
+                            result['success'] = row[1]
                     errors = json.loads(row[2])
                     if isinstance(errors, list):
                         result['errors'].extend(code for code in errors if isinstance(code, str) and code in _ERROR_CODES)
+                    if isinstance(row[3], str) and row[3]:
+                        result['last_tick'] = row[3]
             except (sqlite3.Error, ValueError, TypeError):
                 pass
             try:
@@ -511,6 +727,35 @@ def read_status(db_path, private_dir):
             result['errors'] = list(dict.fromkeys(result['errors']))
     except (OSError, sqlite3.Error, ValueError):
         pass
+
+    # Derive one clear top-level operational state for the overview banner.
+    if tracking_failed:
+        result['state'] = 'tracking_failed'
+    elif not result['ready']:
+        result['state'] = 'scheduler_unavailable'
+    elif result['quiesced']:
+        result['state'] = 'quiesced'
+    elif isinstance(config, dict) and config.get('enabled') is False:
+        result['state'] = 'paused'
+    elif isinstance(config, dict) and not config.get('password_configured', bool(config.get('password'))):
+        result['state'] = 'waiting_password'
+    elif result['in_flight'] > 0 or result['running_batches'] > 0:
+        result['state'] = 'running'
+    else:
+        stale = False
+        if result['last_tick']:
+            try:
+                ref_now = now or datetime.now()
+                tick_dt = datetime.fromisoformat(result['last_tick'])
+                stale = (ref_now - tick_dt) > timedelta(minutes=5)
+            except ValueError:
+                pass
+        if stale:
+            result['state'] = 'stale'
+        elif result['blocked'] > 0 or result['retry'] > 0 or any(e != 'WAITING_CONFIG' for e in result['errors']):
+            result['state'] = 'degraded'
+        else:
+            result['state'] = 'healthy'
     return result
 
 
@@ -568,9 +813,10 @@ def _check_private_file(fd):
         raise PermissionError('Insecure NAS control file')
 
 
-def _marker(directory, create):
+def _control_marker(directory, name, create):
+    if name not in _CONTROL_MARKERS:
+        raise ValueError('Invalid NAS control marker')
     path, dirfd, _ = directory
-    name = 'worker.stop'
     target = name if dirfd is not None else path / name
     kwargs = {'dir_fd': dirfd} if dirfd is not None else {}
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
@@ -581,24 +827,52 @@ def _marker(directory, create):
     except FileNotFoundError:
         if create:
             raise
-        return
+        return False
     try:
         _check_private_file(fd)
         if not create:
             os.unlink(target, **kwargs)
+        return True
     finally:
         os.close(fd)
 
 
-def _marker_exists(directory):
+def _marker(directory, create):
+    _control_marker(directory, 'worker.stop', create)
+
+
+def _marker_exists(directory, name='worker.stop'):
+    if name not in _CONTROL_MARKERS:
+        return False
     path, dirfd, _ = directory
-    name = 'worker.stop'
     try:
         os.stat(name if dirfd is not None else path / name,
                 follow_symlinks=False, **({'dir_fd': dirfd} if dirfd is not None else {}))
         return True
     except FileNotFoundError:
         return False
+
+
+def request_run_now(private_dir):
+    """Signal the isolated cron worker to enqueue and run one immediate batch."""
+    from capi_nas_config import _private_directory
+    with _private_directory(private_dir) as directory:
+        _control_marker(directory, 'worker.run_now', True)
+
+
+def request_retry_failed(private_dir):
+    """Signal the isolated cron worker to re-queue blocked/missing items and run soon."""
+    from capi_nas_config import _private_directory
+    with _private_directory(private_dir) as directory:
+        _control_marker(directory, 'worker.retry_failed', True)
+        _control_marker(directory, 'worker.run_now', True)
+
+
+def request_clear_control_errors(private_dir):
+    """Signal the isolated cron worker to clear persisted control errors after recovery."""
+    from capi_nas_config import _private_directory
+    with _private_directory(private_dir) as directory:
+        _control_marker(directory, 'worker.clear_errors', True)
 
 
 def _open_ledger(directory):
@@ -703,9 +977,15 @@ def _tick(config_path, db_path, private_dir):
 
                     def discover(conn, settings):
                         enabled = {k for k, v in settings.get('enabled_types', {}).items() if v}
-                        return discovery.discover(conn, heatmap_root=heatmap_root,
-                                                  history=bool(settings.get('history')) and not history_error,
-                                                  enabled=enabled)
+                        return discovery.discover(
+                            conn, heatmap_root=heatmap_root,
+                            history=bool(settings.get('history')) and not history_error,
+                            enabled=enabled,
+                            judgment_filter=settings.get('judgment_filter', 'all'),
+                            judgment_values=settings.get('judgment_values', ()),
+                            backfill_start_date=settings.get('backfill_start_date', ''),
+                            backfill_end_date=settings.get('backfill_end_date', ''),
+                        )
 
                     def permit(conn, item):
                         if item.event_id is None:
@@ -728,6 +1008,19 @@ def _tick(config_path, db_path, private_dir):
                     def smb_factory(settings):
                         return SMBClient(dict(settings, private_dir=str(private_dir)))
                     now = datetime.now()
+                    _record_tick(ledger, now)
+                    if _control_marker(directory, 'worker.clear_errors', False):
+                        ledger.execute('DELETE FROM nas_control_errors WHERE singleton=1')
+                        ledger.commit()
+                    if _control_marker(directory, 'worker.retry_failed', False):
+                        _requeue_failed_items(ledger, now)
+                    if _control_marker(directory, 'worker.run_now', False):
+                        init_queue(ledger, now)
+                        ledger.execute(
+                            "INSERT OR IGNORE INTO nas_batches(scheduled_at) VALUES (?)",
+                            ('manual:' + now.isoformat(),),
+                        )
+                        ledger.commit()
                     outcome = _process_tick(main_db, ledger, load_config, smb_factory, deps,
                                             now, lambda: _marker_exists(directory))
                     errors = ['UPLOAD_FAILED'] if history_error or history_warning else []
@@ -764,7 +1057,7 @@ def _paths(config_path):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='command', required=True)
-    for name in ('tick', 'quiesce', 'resume'):
+    for name in ('tick', 'quiesce', 'resume', 'recover'):
         command = sub.add_parser(name)
         command.add_argument('--config', required=True)
         if name == 'quiesce':
@@ -774,6 +1067,19 @@ def main(argv=None):
         db_path, private_dir = _paths(args.config)
         if args.command == 'tick':
             return _tick(args.config, db_path, private_dir)
+        if args.command == 'recover':
+            import capi_nas_state as state
+            uri = Path(db_path).resolve().as_uri() + '?mode=rw'
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as main_db:
+                main_db.execute('BEGIN IMMEDIATE')
+                info = state.reset_tracking_failure(main_db)
+                main_db.commit()
+            try:
+                request_clear_control_errors(private_dir)
+            except Exception:
+                pass
+            print(f"NAS tracking recovered (boundary={info['boundary_event_id']}, cleared_dirty={info['cleared_dirty_scopes']})")
+            return 0
         if args.command == 'resume':
             try:
                 private_dir.lstat()

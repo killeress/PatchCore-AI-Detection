@@ -1,6 +1,7 @@
 """Private NAS configuration, activated together with event boundaries."""
 
 import copy
+from datetime import datetime
 import json
 import logging
 import os
@@ -12,9 +13,21 @@ from contextlib import contextmanager
 
 
 _KINDS = ('overview', 'tile', 'side', 'within', 'edge')
+_JUDGMENT_FILTERS = ('all', 'ng_only', 'custom')
+_JUDGMENT_VALUES = ('NG', 'OK', 'OK-i', 'OK-s', 'ERR')
+_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _KEYS = {'enabled', 'server', 'share', 'base_path', 'domain', 'username', 'password',
-         'interval_minutes', 'enabled_types', 'history'}
-_LEGACY_KEYS = _KEYS - {'enabled'}
+         'interval_minutes', 'enabled_types', 'history',
+         'judgment_filter', 'judgment_values', 'backfill_start_date', 'backfill_end_date'}
+_CORE_KEYS = {'server', 'share', 'base_path', 'domain', 'username', 'password',
+              'interval_minutes', 'enabled_types', 'history'}
+_OPTIONAL_DEFAULTS = {
+    'enabled': True,
+    'judgment_filter': 'all',
+    'judgment_values': [],
+    'backfill_start_date': '',
+    'backfill_end_date': '',
+}
 _GENERATION = re.compile(r'^[0-9a-f]{32}$')
 _PENDING = re.compile(r'^cleanup-([0-9a-f]{32})\.pending$')
 _LOG = logging.getLogger(__name__)
@@ -33,7 +46,20 @@ def defaults(hostname: str, facility: str) -> dict:
         server, share, base, domain, user = '10.174.1.103', 'hwmod2capi$', f'ALL/AI/{station}', 'nbpd', 'lcm4adm'
     return {'enabled': True, 'server': server, 'share': share, 'base_path': base, 'domain': domain,
             'username': user, 'password': '', 'interval_minutes': 30,
-            'enabled_types': {kind: kind != 'edge' for kind in _KINDS}, 'history': False}
+            'enabled_types': {kind: kind != 'edge' for kind in _KINDS}, 'history': False,
+            'judgment_filter': 'all', 'judgment_values': [],
+            'backfill_start_date': '', 'backfill_end_date': ''}
+
+
+def _validate_optional_date(value):
+    if not isinstance(value, str):
+        raise ValueError('Invalid NAS backfill date')
+    if value == '':
+        return ''
+    if not _DATE_RE.fullmatch(value):
+        raise ValueError('Invalid NAS backfill date')
+    datetime.strptime(value, '%Y-%m-%d')
+    return value
 
 
 def _validate(config):
@@ -63,12 +89,29 @@ def _validate(config):
     types = config['enabled_types']
     if not isinstance(types, dict) or set(types) != set(_KINDS) or any(type(value) is not bool for value in types.values()):
         raise ValueError('Invalid NAS image types')
+    j_filter = config['judgment_filter']
+    if not isinstance(j_filter, str) or j_filter not in _JUDGMENT_FILTERS:
+        raise ValueError('Invalid NAS judgment filter')
+    j_values = config['judgment_values']
+    if not isinstance(j_values, list) or any(not isinstance(item, str) or item not in _JUDGMENT_VALUES for item in j_values):
+        raise ValueError('Invalid NAS judgment values')
+    if j_filter == 'custom' and not j_values:
+        raise ValueError('NAS custom judgment filter requires at least one judgment value')
+    config['judgment_values'] = list(dict.fromkeys(j_values))
+    start_date = _validate_optional_date(config['backfill_start_date'])
+    end_date = _validate_optional_date(config['backfill_end_date'])
+    if start_date and end_date and start_date > end_date:
+        raise ValueError('Invalid NAS backfill date range')
     return config
 
 
 def _migrate(config):
-    if isinstance(config, dict) and set(config) == _LEGACY_KEYS:
-        config = dict(config, enabled=True)
+    if isinstance(config, dict) and _CORE_KEYS <= set(config) <= _KEYS:
+        migrated = dict(config)
+        for key, default_val in _OPTIONAL_DEFAULTS.items():
+            if key not in migrated:
+                migrated[key] = copy.deepcopy(default_val)
+        config = migrated
     return _validate(config)
 
 

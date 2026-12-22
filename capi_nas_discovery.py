@@ -53,6 +53,44 @@ class Candidate:
     request_time: datetime
     machine_no: str
     glass_id: str
+    ai_judgment: str = ''
+
+
+def matches_judgment_filter(ai_judgment, judgment_filter='all', judgment_values=()):
+    """Match an inference record's ai_judgment against the configured filter."""
+    mode = judgment_filter or 'all'
+    if mode == 'all':
+        return True
+    val = str(ai_judgment or '').strip()
+
+    def matches_token(token):
+        if token == 'NG':
+            return val == 'NG' or val.startswith('NG')
+        if token in ('OK', 'OK-i', 'OK-s'):
+            return val == token
+        if token == 'ERR':
+            return val.startswith('ERR')
+        return False
+
+    if mode == 'ng_only':
+        return matches_token('NG')
+    if mode == 'custom':
+        return any(matches_token(token) for token in (judgment_values or ()))
+    raise ValueError('Invalid NAS judgment filter')
+
+
+def in_backfill_date_range(request_time, start_date='', end_date=''):
+    """Check whether request_time's factory production day falls in [start_date, end_date]."""
+    if not start_date and not end_date:
+        return True
+    if request_time is None:
+        return False
+    day = production_day(request_time)
+    if start_date and day < str(start_date).replace('-', ''):
+        return False
+    if end_date and day > str(end_date).replace('-', ''):
+        return False
+    return True
 
 
 def _windows_component(value):
@@ -340,7 +378,9 @@ class DiscoveryResult(list):
         self.tracking_anomalies = min(tracking_anomalies, 2147483647)
 
 
-def discover(conn, *, heatmap_root, history, enabled):
+def discover(conn, *, heatmap_root, history, enabled,
+             judgment_filter='all', judgment_values=(),
+             backfill_start_date='', backfill_end_date=''):
     """Return permitted events and, when ready, permitted legacy artifacts."""
     from capi_nas_state import recovered_path, snapshot_permit
 
@@ -366,19 +406,27 @@ def discover(conn, *, heatmap_root, history, enabled):
             raise RuntimeError('NAS configuration pointer is missing')
         head = head_row[0]
         event_head = conn.execute('SELECT COALESCE(MAX(id),0) FROM nas_events').fetchone()[0]
+        has_judgment = any(
+            row[1] == 'ai_judgment'
+            for row in conn.execute('PRAGMA table_info(inference_records)').fetchall()
+        )
+        judgment_expr = 'r.ai_judgment' if has_judgment else "''"
         candidates = []
         errors = [0]
         last_time, last_record, last_event = '', 0, 0
         while True:
-            rows = conn.execute('''SELECT e.id,e.record_id,e.generation,e.kind,e.source_id,e.source_snapshot,
-                r.request_time,r.machine_no,r.glass_id FROM nas_events e JOIN inference_records r ON r.id=e.record_id
+            rows = conn.execute(f'''SELECT e.id,e.record_id,e.generation,e.kind,e.source_id,e.source_snapshot,
+                r.request_time,r.machine_no,r.glass_id,{judgment_expr} FROM nas_events e
+                JOIN inference_records r ON r.id=e.record_id
                 WHERE e.id<=? AND (r.request_time,r.id,e.id) > (?,?,?)
                 ORDER BY r.request_time,r.id,e.id LIMIT 100''',
                 (event_head, last_time, last_record, last_event)).fetchall()
             if not rows:
                 break
-            for event_id, record_id, generation, kind, source_id, snapshot, request_time, machine, glass in rows:
+            for event_id, record_id, generation, kind, source_id, snapshot, request_time, machine, glass, ai_judgment in rows:
                 if kind not in enabled or event_id <= by_kind[kind][1]:
+                    continue
+                if not matches_judgment_filter(ai_judgment, judgment_filter, judgment_values):
                     continue
                 try:
                     timestamp = datetime.fromisoformat(request_time)
@@ -388,7 +436,7 @@ def discover(conn, *, heatmap_root, history, enabled):
                 for path in dict.fromkeys(_snapshot_paths(kind, snapshot, heatmap_root, errors)):
                     if snapshot_permit(conn, event_id, str(path)) is not None:
                         candidates.append(Candidate(event_id, record_id, generation, kind, source_id,
-                                                    path, timestamp, machine, glass))
+                                                    path, timestamp, machine, glass, ai_judgment or ''))
                     elif conn.execute('''SELECT 1 FROM nas_event_paths e
                         JOIN nas_path_owner p ON p.path_key=e.path_key AND p.op_id=e.op_id
                         WHERE e.event_id=? AND e.path_key=? AND p.uncertain=1''',
@@ -402,20 +450,25 @@ def discover(conn, *, heatmap_root, history, enabled):
                 'SELECT scope FROM nas_recovered_scopes'))
             last_key = (0, '', 0, '')
             while True:
-                refs = conn.execute('''SELECT l.record_id,l.kind,l.source_id,l.path_key,
-                    r.request_time,r.machine_no,r.glass_id FROM nas_legacy_refs l
+                refs = conn.execute(f'''SELECT l.record_id,l.kind,l.source_id,l.path_key,
+                    r.request_time,r.machine_no,r.glass_id,{judgment_expr} FROM nas_legacy_refs l
                     JOIN inference_records r ON r.id=l.record_id WHERE l.legacy=1
                     AND (l.record_id,l.kind,l.source_id,l.path_key) > (?,?,?,?)
                     ORDER BY l.record_id,l.kind,l.source_id,l.path_key LIMIT 100''', last_key).fetchall()
                 if not refs:
                     break
-                for record_id, kind, source_id, path_key, request_time, machine, glass in refs:
+                for record_id, kind, source_id, path_key, request_time, machine, glass, ai_judgment in refs:
                     if kind not in enabled or kind == 'edge' or by_kind[kind][1] != 0:
                         continue
+                    if not matches_judgment_filter(ai_judgment, judgment_filter, judgment_values):
+                        continue
                     try:
+                        timestamp = datetime.fromisoformat(request_time)
+                        if not in_backfill_date_range(timestamp, backfill_start_date, backfill_end_date):
+                            continue
                         path = _local_source(path_key, heatmap_root)
                         item = Candidate(None, record_id, 0, kind, source_id, path,
-                                         datetime.fromisoformat(request_time), machine, glass)
+                                         timestamp, machine, glass, ai_judgment or '')
                     except (ValueError, TypeError, OSError):
                         errors[0] = min(2147483647, errors[0] + 1)
                         continue
