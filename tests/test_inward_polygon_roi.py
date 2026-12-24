@@ -807,3 +807,134 @@ def test_v2_aoi_coord_tile_keeps_anchor_inside_when_inward_conflicts():
     assert tile.x <= tile.aoi_image_x <= tile.x + tile.width - 1
     assert tile.y <= tile.aoi_image_y <= tile.y + tile.height - 1
     assert tile.mask is not None
+
+
+def test_v2_aoi_logged_w0f_tile3_routes_to_edge_matching_training_capi_clearance():
+    """Logged YQ7300214B42 W0F00000 #3 sits 271.67px from bottom polygon edge
+    (corner clearance 16.62px). It must match training's classify_tile_zone()
+    with CAPI's station boundary config and route to edge even with otsu_offset=0.
+    """
+    from capi_preprocess import classify_tile_zone, panel_boundary_config_for_station
+
+    cfg = CAPIConfig()
+    cfg.is_new_architecture = True
+    cfg.aoi_coord_inspection_enabled = True
+    cfg.tile_size = 512
+    cfg.otsu_offset = 0
+    cfg.enable_panel_polygon = True
+
+    inferencer = CAPIInferencer.__new__(CAPIInferencer)
+    inferencer.config = cfg
+
+    image = np.full((4384, 6576), 180, dtype=np.uint8)
+    polygon = np.array(
+        [
+            [215.8000030517578, 365.20001220703125],
+            [5910.5, 375.0],
+            [5904.60009765625, 3927.0],
+            [216.10000610351562, 3925.89990234375],
+        ],
+        dtype=np.float32,
+    )
+    raw_bounds = (226, 384, 5900, 3920)
+    result = ImageResult(
+        image_path=Path("W0F00000_092607.tif"),
+        image_size=(6576, 4384),
+        otsu_bounds=raw_bounds,
+        exclusion_regions=[],
+        tiles=[],
+        excluded_tile_count=0,
+        processed_tile_count=0,
+        processing_time=0.0,
+        raw_bounds=raw_bounds,
+        panel_polygon=polygon,
+    )
+    mapped_points = iter([(3992, 2159), (2867, 2727), (4173, 3655)])
+    inferencer._map_aoi_coords = lambda *_args, **_kwargs: next(mapped_points)
+    inferencer._read_detection_image = lambda _path: image
+
+    report = {
+        "W0F00000": [
+            AOIReportDefect("C1111", 1274, 603, "W0F00000"),
+            AOIReportDefect("C1111", 894, 795, "W0F00000"),
+            AOIReportDefect("C1111", 1335, 1109, "W0F00000"),
+        ],
+    }
+    stats = inferencer._apply_aoi_coord_inspection(
+        panel_dir=Path("."),
+        preprocessed_results=[result],
+        omit_image=None,
+        omit_overexposed=False,
+        product_resolution=(1920, 1200),
+        aoi_report=report,
+    )
+
+    assert stats["aoi_tile_count"] == 3
+    assert [tile.zone for tile in result.tiles] == ["inner", "inner", "edge"]
+    tile3 = result.tiles[2]
+    assert (tile3.x, tile3.y) == (3917, 3399)
+    assert (tile3.aoi_tile_shift_dx, tile3.aoi_tile_shift_dy) == (0, 0)
+
+    train_cfg = PreprocessConfig(
+        **panel_boundary_config_for_station("capi", for_training=True),
+        tile_size=512,
+        otsu_offset=0,
+    )
+    train_zone, _, _, _ = classify_tile_zone(
+        (tile3.x, tile3.y, tile3.x + 512, tile3.y + 512), polygon, train_cfg,
+    )
+    assert tile3.zone == train_zone == "edge"
+
+
+def test_v2_aoi_slanted_corner_within_clearance_and_corner_anchor_route_to_edge():
+    """Slanted tile whose corner enters edge clearance routes to edge, and a
+    near-corner anchor whose pre-shift crop has coverage < coverage_min still
+    routes to edge (never 'outside').
+    """
+    cfg = CAPIConfig()
+    cfg.is_new_architecture = True
+    cfg.tile_size = 512
+    cfg.enable_panel_polygon = True
+
+    inferencer = CAPIInferencer.__new__(CAPIInferencer)
+    inferencer.config = cfg
+
+    image = np.full((1800, 2200), 180, dtype=np.uint8)
+    # Top edge slopes from (100, 100) to (2100, 200).
+    polygon = np.array(
+        [[100, 100], [2100, 200], [2100, 1700], [100, 1600]],
+        dtype=np.float32,
+    )
+    result = ImageResult(
+        image_path=Path("W0F00000_slanted.tif"),
+        image_size=(2200, 1800),
+        otsu_bounds=(100, 100, 2100, 1700),
+        exclusion_regions=[],
+        tiles=[],
+        excluded_tile_count=0,
+        processed_tile_count=0,
+        processing_time=0.0,
+        raw_bounds=(100, 100, 2100, 1700),
+        panel_polygon=polygon,
+    )
+    # 1) (856, 416) -> tile (600, 160, 1112, 672): center is ~278px from top edge
+    #    (outside old 271.36px center rule), but top-right corner (1111, 160) is
+    #    only ~9.4px inside polygon -> edge.
+    # 2) (102, 103) -> 2px inside top-left corner -> pre-shift coverage ~0.25 < 0.3
+    #    (classify_tile_zone returns 'outside') -> must still route to 'edge'.
+    mapped_points = iter([(856, 416), (102, 103)])
+    inferencer._map_aoi_coords = lambda *_args, **_kwargs: next(mapped_points)
+
+    created = inferencer._create_aoi_centered_tiles_v2(
+        image=image,
+        result=result,
+        defects=[
+            AOIReportDefect("C1111", 500, 300, "W0F00000"),
+            AOIReportDefect("C1111", 1, 1, "W0F00000"),
+        ],
+        product_resolution=(2000, 1600),
+        pre_cfg=PreprocessConfig(tile_size=512),
+    )
+
+    assert created == 2
+    assert [tile.zone for tile in result.tiles] == ["edge", "edge"]

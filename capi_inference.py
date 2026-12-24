@@ -103,6 +103,7 @@ from capi_preprocess import (
     isolate_panel_foreground,
     _polyfit_polygon as _pf_polygon,
     is_small_product_resolution,
+    panel_boundary_config_for_station,
     rect_polygon_from_bounds,
     resolve_aoi_inward_shift_axes,
     map_product_coord_to_image,
@@ -367,22 +368,22 @@ def sample_aoi_tile(raw_image, processed_image, pre_cfg, raw_bounds, panel_polyg
     ``panel`` / ``panel_polygon`` tilt is kept strictly as diagnostic metadata.
     """
     from capi_preprocess import (
-        MAX_EDGE_RESIDUAL_P95_RATIO, MIN_EDGE_RESIDUAL_P95_PX,
-        classify_anchor_zone, classify_tile_zone, resolve_strict_aoi_inward_tile,
+        classify_aoi_tile_zone, resolve_strict_aoi_inward_tile,
     )
 
     size = pre_cfg.tile_size
     half = size // 2
     h, w = raw_image.shape[:2]
-    polygon = panel_polygon if panel_polygon is not None else rect_polygon_from_bounds(raw_bounds)
-    tolerance = max(MIN_EDGE_RESIDUAL_P95_PX, size * MAX_EDGE_RESIDUAL_P95_RATIO) if panel_polygon is not None else 0
-    zone = "bright_spot" if is_skip_file else classify_anchor_zone(image_xy, polygon, half + tolerance)[0]
+    fallback_polygon = rect_polygon_from_bounds(raw_bounds) if panel_polygon is None else None
+    polygon = panel_polygon if panel_polygon is not None else fallback_polygon
     ax, ay = int(image_xy[0]), int(image_xy[1])
 
     if polygon is not None and cv2.pointPolygonTest(np.asarray(polygon, np.float32), (float(ax), float(ay)), True) < -1:
         raise RuntimeError(f"[v2] AOI 座標映射到 panel 外: {defect_code} image=({ax},{ay})")
 
-    x, y = max(0, min(ax - half, w - size)), max(0, min(ay - half, h - size))
+    init_x, init_y = max(0, min(ax - half, w - size)), max(0, min(ay - half, h - size))
+    init_x2, init_y2 = min(w, init_x + size), min(h, init_y + size)
+    x, y = init_x, init_y
     coverage_info = None
     insufficient_coverage = False
     if not is_skip_file and polygon is not None:
@@ -401,7 +402,15 @@ def sample_aoi_tile(raw_image, processed_image, pre_cfg, raw_bounds, panel_polyg
     x2, y2 = min(w, x + size), min(h, y + size)
     crop = processed_image[y:y2, x:x2].copy()
     raw_crop = raw_image[y:y2, x:x2].copy()
-    _, _, _, mask = classify_tile_zone((x, y, x2, y2), polygon, pre_cfg)
+    aoi_zone, mask = classify_aoi_tile_zone(
+        image_xy,
+        (init_x, init_y, init_x2, init_y2),
+        (x, y, x2, y2),
+        panel_polygon,
+        pre_cfg,
+        fallback_polygon=fallback_polygon,
+    )
+    zone = "bright_spot" if is_skip_file else aoi_zone
     if mask is not None and not np.any(mask):
         raise RuntimeError(f"[v2] AOI tile 與 panel 無有效重疊: {defect_code} image=({ax},{ay})")
 
@@ -7383,6 +7392,9 @@ class CAPIInferencer:
         # 往產品內側推，讓 edge.pt 的訓練與推論都只看產品本體，不看黑背景。
         if getattr(self.config, "is_new_architecture", False):
             pre_cfg = PreprocessConfig(
+                **panel_boundary_config_for_station(
+                    getattr(self.station_adapter, "profile", "capi")
+                ),
                 tile_size=self.config.tile_size,
                 tile_stride=getattr(self.config, "tile_stride", self.config.tile_size),
                 otsu_offset=self.config.otsu_offset,
@@ -7473,8 +7485,8 @@ class CAPIInferencer:
         差異重點：
           - 邊緣不 bail 到 CV，每筆 AOI 座標都建立 PatchCore tile
           - OOB / polygon edge 用 inward clamp，不再 ``cv2.copyMakeBorder`` zero-pad
-          - zone 由 AOI 缺陷中心到 panel polygon 的距離判定；距離不超過
-            半個 tile 時為 edge，否則為 inner；skip_file 強制 bright_spot
+          - zone 與訓練端 ``classify_tile_zone`` 對齊（含站台邊界容差、otsu_offset
+            與 tile 四角距邊檢查）；skip_file 強制 bright_spot
 
         Args:
             image: 原始圖片（cv2.imread 結果）

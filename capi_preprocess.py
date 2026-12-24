@@ -1160,6 +1160,50 @@ def classify_tile_zone(
     return zone, coverage, center_dist, output_mask
 
 
+def classify_aoi_tile_zone(
+    anchor_xy: Tuple[float, float],
+    initial_tile_rect: Tuple[int, int, int, int],
+    final_tile_rect: Tuple[int, int, int, int],
+    panel_polygon: Optional[np.ndarray],
+    config: PreprocessConfig,
+    *,
+    fallback_polygon: Optional[np.ndarray] = None,
+) -> Tuple[str, Optional[np.ndarray]]:
+    """Classify an AOI crop into ``inner`` or ``edge`` using training's zone rules.
+
+    When a detected ``panel_polygon`` is present, apply ``classify_tile_zone()``
+    (including station ``fit_ratio``, ``otsu_offset``, and four-corner clearance)
+    to both the pre-shift centered crop and the final crop so inference matches
+    training's INNER/EDGE split. When ``panel_polygon`` is ``None``, fall back to
+    half-tile anchor distance against ``fallback_polygon`` while still computing
+    the tile polygon mask via ``classify_tile_zone()``.
+    """
+    polygon = panel_polygon if panel_polygon is not None else fallback_polygon
+    if polygon is not None:
+        polygon = np.asarray(polygon, dtype=np.float32)
+
+    final_zone, _, _, mask = classify_tile_zone(final_tile_rect, polygon, config)
+    if polygon is None:
+        return "inner", mask
+
+    half = config.tile_size // 2
+    anchor_zone, _ = classify_anchor_zone(anchor_xy, polygon, half)
+    if panel_polygon is None:
+        return anchor_zone, mask
+
+    if initial_tile_rect == final_tile_rect:
+        initial_zone = final_zone
+    else:
+        initial_zone, _, _, _ = classify_tile_zone(initial_tile_rect, polygon, config)
+
+    zone = (
+        "inner"
+        if (anchor_zone == "inner" and initial_zone == "inner" and final_zone == "inner")
+        else "edge"
+    )
+    return zone, mask
+
+
 def _clamp_tile_origin(tx: int, ty: int, img_w: int, img_h: int,
                        tile_size: int) -> Tuple[int, int]:
     """Clamp a tile origin so the tile stays inside the image when possible."""

@@ -29,10 +29,10 @@ from capi_image_naming import canonical_image_prefix
 from capi_image_orientation import read_detection_image
 from capi_preprocess import (
     PreprocessConfig, preprocess_panel_folder, PanelPreprocessResult,
-    build_tile_polygon_mask, classify_anchor_zone, detect_panel_geometry,
-    image_preprocess_pipeline_for_zone, map_product_coord_to_image,
-    rect_polygon_from_bounds, resolve_aoi_inward_shift_axes,
-    resolve_inward_polygon_tile,
+    build_tile_polygon_mask, classify_anchor_zone, classify_aoi_tile_zone,
+    detect_panel_geometry, image_preprocess_pipeline_for_zone,
+    map_product_coord_to_image, rect_polygon_from_bounds,
+    resolve_aoi_inward_shift_axes, resolve_inward_polygon_tile,
 )
 
 logger = logging.getLogger("capi.train_new")
@@ -1139,10 +1139,11 @@ def sample_ng_tiles(
                     geometry_image,
                     tuple(int(v) for v in bounds),
                     polygon,
+                    detected_polygon,
                 )
                 geometry_cache[source_key] = geometry
 
-            raw_image, image, bounds, polygon = geometry
+            raw_image, image, bounds, polygon, detected_polygon = geometry
             product_width = int(
                 getattr(preprocess_cfg, "product_resolution", None)[0]
                 if preprocess_cfg is not None
@@ -1199,13 +1200,26 @@ def sample_ng_tiles(
                 )
                 continue
 
-            zone, _anchor_distance = classify_anchor_zone(
-                (img_x, img_y), polygon, half,
-            )
-            tile_mask = build_tile_polygon_mask(
-                (tile_x, tile_y, tile_x + tile_size, tile_y + tile_size),
-                polygon,
-            )
+            if preprocess_cfg is not None:
+                img_h, img_w = image.shape[:2]
+                init_x = max(0, min(centered_tile_x, img_w - tile_size))
+                init_y = max(0, min(centered_tile_y, img_h - tile_size))
+                zone, tile_mask = classify_aoi_tile_zone(
+                    (img_x, img_y),
+                    (init_x, init_y, min(img_w, init_x + tile_size), min(img_h, init_y + tile_size)),
+                    (tile_x, tile_y, tile_x + tile_size, tile_y + tile_size),
+                    detected_polygon,
+                    preprocess_cfg,
+                    fallback_polygon=polygon,
+                )
+            else:
+                zone, _anchor_distance = classify_anchor_zone(
+                    (img_x, img_y), polygon, half,
+                )
+                tile_mask = build_tile_polygon_mask(
+                    (tile_x, tile_y, tile_x + tile_size, tile_y + tile_size),
+                    polygon,
+                )
             if (
                 apply_preprocess_pipeline is not None
                 and preprocess_cfg is not None
