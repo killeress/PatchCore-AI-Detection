@@ -46,13 +46,14 @@ const projection = {
         omit:{converted:3, remaining_ng:37, after_pct:3700/102, drop_pp:300/102, relative_drop_pct:7.5},
         tape:{converted:0, remaining_ng:40, after_pct:4000/102, drop_pp:0, relative_drop_pct:0},
         clear:{converted:0, remaining_ng:40, after_pct:4000/102, drop_pp:0, relative_drop_pct:0},
+        bomb:{converted:0, remaining_ng:40, after_pct:4000/102, drop_pp:0, relative_drop_pct:0},
         combined:{converted:8, remaining_ng:32, after_pct:3200/102, drop_pp:800/102, relative_drop_pct:20},
     },
 };
 let conversionSummary = {
     mark:{points:7, records:5}, omit:{points:5, records:4}, tape:{points:2,records:1}, both_records:1, mixed_records:1, any_records:8,
-    clear:{points:0,records:0}, converted_records:2,
-    eligible:{mark:4,omit:3,tape:0,clear:0,mixed:1}, eligible_records:8, blocked_records:0, already_ok_records:0,
+    clear:{points:0,records:0}, bomb:{points:1,records:1}, converted_records:2,
+    eligible:{mark:4,omit:3,tape:0,clear:0,bomb:0,mixed:1}, eligible_records:8, blocked_records:0, already_ok_records:0,
     scope:projection, csjbl:projection,
 };
 global.document = {getElementById:id => nodes[id]};
@@ -168,7 +169,10 @@ function clearFilters() { nodes['ss-clear'].listeners.click(); }
     assert.match(table, /40 − 8＝32/);
     assert.match(table, /混合類型 1 筆/);
     assert.match(table, /只轉易撕貼/);
-    assert.match(table, /四類全部轉 OK/);
+    assert.match(table, /只轉炸彈屏蔽/);
+    assert.match(table, /全部類型轉 OK/);
+    clickFilter('conversion','bomb'); await flush();
+    assert.equal(requests.at(-1).get('conversion'),'bomb');
     clickFilter('conversion','tape'); await flush();
     assert.equal(requests.at(-1).get('conversion'),'tape');
     assert.match(nodes['ss-current-filter'].textContent,/含易撕貼/);
@@ -206,7 +210,7 @@ function clearFilters() { nodes['ss-clear'].listeners.click(); }
     conversionSummary.converted_records = 5;
     conversionSummary.eligible_records = 0;
     conversionSummary.already_ok_records = 5;
-    conversionSummary.eligible = {mark:0, omit:0, tape:0, clear:0, mixed:0};
+    conversionSummary.eligible = {mark:0, omit:0, tape:0, clear:0, bomb:0, mixed:0};
     const scope = conversionSummary.scope, subset = conversionSummary.csjbl;
     Object.assign(scope, {denominator:747, total:747, ok:495, ok_s:5, ng:140, err:112, other:112,
         formal_impact:{converted:5, before_ng:145, after_ng:140, before_pct:19.410977,

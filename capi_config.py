@@ -332,6 +332,26 @@ class BombDefect:
     # 線: 2 點定義起終點 [(x1,y1),(x2,y2)]
     # 點: 多個點座標 [(x1,y1),(x2,y2),...]
 
+    def matches_product_point(self, x: float, y: float, tolerance: float) -> bool:
+        """Match an AOI anchor against point boxes or a finite line segment."""
+        if self.defect_type == "point":
+            return any(abs(x - bx) <= tolerance and abs(y - by) <= tolerance
+                       for bx, by in self.coordinates)
+        if self.defect_type != "line" or len(self.coordinates) < 2:
+            return False
+
+        x1, y1 = map(float, self.coordinates[0])
+        x2, y2 = map(float, self.coordinates[1])
+        dx, dy = x2 - x1, y2 - y1
+        length_squared = dx * dx + dy * dy
+        projection = 0.0
+        if length_squared:
+            projection = ((x - x1) * dx + (y - y1) * dy) / length_squared
+            projection = max(0.0, min(1.0, projection))
+        offset_x = x - (x1 + projection * dx)
+        offset_y = y - (y1 + projection * dy)
+        return offset_x * offset_x + offset_y * offset_y <= float(tolerance) ** 2
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "BombDefect":
         coords = data.get("coordinates", [])

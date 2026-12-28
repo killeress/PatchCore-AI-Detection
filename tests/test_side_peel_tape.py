@@ -176,7 +176,7 @@ def test_three_classes_count_points_separately_and_records_once(tmp_path):
     assert s["tape"] == {"points": 6, "records": 3}
     assert s["mark"] == {"points": 1, "records": 1} and s["omit"] == {"points": 3, "records": 1}
     assert s["mixed_records"] == s["both_records"] == 1
-    assert s["eligible"] == {"mark": 0, "omit": 0, "tape": 1, "clear": 0, "mixed": 1}
+    assert s["eligible"] == {"mark": 0, "omit": 0, "tape": 1, "clear": 0, "bomb": 0, "mixed": 1}
     assert s["eligible_records"] == 2 and s["blocked_records"] == 1
     assert s["scope"]["scenarios"]["tape"]["converted"] == 1
     assert s["scope"]["scenarios"]["combined"]["remaining_ng"] == 1

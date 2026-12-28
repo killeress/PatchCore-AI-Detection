@@ -4,7 +4,7 @@
 {% include "_side_white_styles.html" %}
 {% set p = sw.payload %}
 {% set view = side_white_view(sw, detail) %}
-{% set matches = {'matched':'容錯範圍內有候選 · 保留檢查','guarded':'附近仍有候選 · 位置待確認，保留 NG','mark_suppressed':'MARK → OK','omit_suppressed':'貼紙／表面異物 → OK','tape_suppressed':'易撕貼 → OK','no_anomaly':'AOI 位置無異常 → OK','filtered':'報點候選已排除','unmatched':'AOI 報點未命中候選','unavailable':'無法定位','unverified':'尚未確認'} %}
+{% set matches = {'matched':'容錯範圍內有候選 · 保留檢查','guarded':'附近仍有候選 · 位置待確認，保留 NG','mark_suppressed':'MARK → OK','omit_suppressed':'貼紙／表面異物 → OK','tape_suppressed':'易撕貼 → OK','no_anomaly':'AOI 位置無異常 → OK','bomb_suppressed':'炸彈屏蔽 → OK','filtered':'報點候選已排除','unmatched':'AOI 報點未命中候選','unavailable':'無法定位','unverified':'尚未確認'} %}
 {% macro sw_image_url(kind) -%}{% if debug_result %}{{ artifact_urls.get(kind, '') }}{% else %}/api/side-white/image?id={{ sw.id }}&amp;kind={{ kind }}&amp;annotations=6{% endif %}{%- endmacro %}
 {% macro sw_preview_attrs(kind) -%}{% if debug_result %}data-sw-preview-kind="{{ kind }}" data-sw-nearby-url="{{ sw_image_url(kind) }}" data-sw-all-url="{{ artifact_urls.get(kind ~ '_all', artifact_urls.get(kind, '')) }}"{% endif %}{%- endmacro %}
 <section class="sw-card{{ ' sw-embedded' if statistics_result else '' }}" id="side-white-result{% if embedded %}-{{ sw.id }}{% endif %}">
@@ -15,6 +15,7 @@
     <p class="sw-copy-status sw-note" data-sw-copy-status role="status" aria-live="polite" hidden></p>
     {% if debug_result or not sw.get('id') %}<script type="application/json" data-sw-debug-diagnostics>{{ dict(schema_version=1, source='debug_side_white_result' if debug_result else 'not_saved_side_white_result', record=dict(record_id=detail.get('id'), glass_id=detail.get('glass_id'), machine_no=detail.get('machine_no'), model_id=detail.get('model_id')), side_log_source='not_saved', side_log='此結果未保存正式側拍 LOG；以下為目前頁面的檢測 payload。', payload=p)|tojson }}</script>{% endif %}
     <div class="sw-verdict sw-tone-{{ view.tone }}" data-sw-conclusion>{{ view.headline }}</div>
+    {% if view.comparison.bomb_suppressed %}<p class="sw-note">炸彈屏蔽 {{ view.comparison.bomb_suppressed }} 點，對應炸彈編號及容差見下方 AOI 報點明細。</p>{% endif %}
     {% if p.get('inference_decision') %}{% set decision = p.inference_decision %}
     <p class="sw-note" data-side-inference-decision>原始 AI={{ decision.original_judgment }} → 最終 {{ decision.final_judgment }} · {{ view.panel.reason if view.panel.state == 'retained' else decision.reason }}</p>
     {% endif %}

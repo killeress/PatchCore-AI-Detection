@@ -9,6 +9,6 @@
         ['dust_overlap_ratio','灰塵重疊門檻',.8,.01,1,.01,'0～1；候選整體或暗色本體覆蓋率，符合條件即屏蔽。'],
         ['mapping_margin_px','灰塵比對外擴',3,0,32,1,'側拍 px；外擴 OMIT 遮罩。'],
         ['crop_padding_px','組合圖周邊範圍',32,0,512,1,'各原圖 px。'],
-        ['bomb_tolerance_product_px','炸彈容許誤差',50,0,500,1,'產品 px；比對正拍炸彈。'],
+        ['bomb_tolerance_product_px','炸彈容許誤差',50,0,500,1,'產品 px。側拍在此範圍比對炸彈，CSJBL 屏蔽取正拍與側拍容差較小值。'],
     ];
     const sideWhiteSwitches = [['apply_exclusions','套用產品不檢測區域',true],['bomb_check_enabled','比對 W0F00000 炸彈座標',true],['bomb_force_detection_enabled','炸彈區域強制檢測',false]];

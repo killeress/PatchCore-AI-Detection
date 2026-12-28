@@ -7,6 +7,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from capi_config import BombDefect
+from capi_image_naming import canonical_image_prefix
+
 
 REVIEW_DECISIONS = {
     "unreviewed": "待驗證", "confirmed": "檢出正確", "correct_clear": "無缺陷確認",
@@ -90,16 +93,19 @@ def _omit_edge_gap(candidate, contour_gap, product_point, to_product):
 CONVERSION_FILTERS = {
     "mark": "含 MARK 可轉 OK 點", "omit": "含貼紙／表面異物可轉 OK 點", "tape": "含易撕貼可轉 OK 點",
     "both": "同時含 MARK 與貼紙可轉 OK 點", "mixed": "含多類可轉 OK 點",
-    "clear": "含無異常可轉 OK 點",
-    "either": "含任一類可轉 OK 點", "eligible": "四類合併可整筆轉 OK",
+    "clear": "含無異常可轉 OK 點", "bomb": "含炸彈屏蔽可轉 OK 點",
+    "either": "含任一類可轉 OK 點", "eligible": "全部類型合併可整筆轉 OK",
     "eligible_mark": "僅靠 MARK 可整筆轉 OK", "eligible_omit": "僅靠 OMIT 可整筆轉 OK",
     "eligible_tape": "僅靠易撕貼可整筆轉 OK",
     "eligible_clear": "僅靠無異常可整筆轉 OK",
+    "eligible_bomb": "僅靠炸彈屏蔽可整筆轉 OK",
     "blocked": "有可轉 OK 點，但整筆仍需保留",
 }
 
 
-SIDE_RELEASE_STATUSES = frozenset({"mark_suppressed", "omit_suppressed", "tape_suppressed", "no_anomaly"})
+SIDE_RELEASE_KINDS = {"mark": "mark_suppressed", "omit": "omit_suppressed", "tape": "tape_suppressed",
+                      "clear": "no_anomaly", "bomb": "bomb_suppressed"}
+SIDE_RELEASE_STATUSES = frozenset(SIDE_RELEASE_KINDS.values())
 
 
 def remaining_csjbl_records(records, points):
@@ -131,7 +137,6 @@ def _active_ng_details(row):
 
 def _covered_csjbl_ng(defect, points):
     """Match a formal NG reason to a saved AOI point from the same screen."""
-    from capi_image_naming import canonical_image_prefix
     if (not isinstance(defect, dict) or defect.get("type") != "aoi_passthrough"
             or str(defect.get("defect_code", "")).upper() != "CSJBL"):
         return False
@@ -148,14 +153,11 @@ def _covered_csjbl_ng(defect, points):
 def record_conversion(row, comparison):
     """A point suggestion only removes a rejection when every formal NG is covered."""
     points = comparison["points"]
-    mark = sum(p["status"] == "mark_suppressed" for p in points)
-    omit = sum(p["status"] == "omit_suppressed" for p in points)
-    tape = sum(p["status"] == "tape_suppressed" for p in points)
-    clear = sum(p["status"] == "no_anomaly" for p in points)
-    kinds = [kind for kind, count in (("mark", mark), ("omit", omit), ("tape", tape), ("clear", clear)) if count]
-    result = {"mark_points": mark, "omit_points": omit, "tape_points": tape, "clear_points": clear, "eligible": False,
+    counts = {kind: sum(p["status"] == status for p in points) for kind, status in SIDE_RELEASE_KINDS.items()}
+    kinds = [kind for kind, count in counts.items() if count]
+    result = {**{f"{kind}_points": count for kind, count in counts.items()}, "eligible": False,
               "category": "mixed" if len(kinds) > 1 else kinds[0] if kinds else "none",
-              "state": "none", "reason": "沒有 MARK／貼紙／易撕貼／無異常可轉 OK 點"}
+              "state": "none", "reason": "沒有符合側拍放行條件的 CSJBL 點"}
     if not kinds:
         return result
     judgment = str(row.get("ai_judgment") or "")
@@ -165,8 +167,8 @@ def record_conversion(row, comparison):
         result.update(state="already_ok", reason="正式結果已是 OK，不重複計算排片減少")
     elif not judgment.startswith("NG"):
         result["reason"] = "正式結果不是有效 NG，不納入排片減少"
-    elif mark + omit + tape + clear != len(points):
-        result["reason"] = "仍有 CSJBL 點未符合 MARK／貼紙／易撕貼／無異常轉 OK 條件"
+    elif sum(counts.values()) != len(points):
+        result["reason"] = "仍有 CSJBL 點未符合側拍放行條件"
     elif row.get("review_decision") in {"confirmed", "missed", "mapping_error", "uncertain"}:
         result["reason"] = "既有紀錄仍有缺陷、定位疑慮或尚無法確認，暫不計入整筆轉 OK"
     elif front.get("judgment", "OK") not in {"OK", "OK-i"}:
@@ -176,7 +178,7 @@ def record_conversion(row, comparison):
         covered = isinstance(details, list) and bool(details) and all(
             _covered_csjbl_ng(defect, points) for defect in details)
         if covered:
-            result.update(eligible=True, state="eligible", reason="全部 CSJBL 點及正式 NG 原因均由 MARK／貼紙／易撕貼／無異常涵蓋")
+            result.update(eligible=True, state="eligible", reason="全部 CSJBL 點及正式 NG 原因均已符合側拍放行條件")
         else:
             result["reason"] = "另有正式 NG 原因，或 NG 明細不足以確認全部已涵蓋"
     return result
@@ -190,6 +192,7 @@ def side_inference_decision(row):
     converted = conversion["eligible"]
     original = str(row.get("ai_judgment") or "")
     points = [{key: point[key] for key in ("id", "image_prefix", "status", "reason", "retained_candidate_ids",
+                                          "bomb_ids", "bomb_tolerance_product_px",
                                           "guard_candidate_ids", "product_xy", "nearest_retained_distance_product_px",
                                           "nearest_retained_candidate_id", "retained_candidate_distances") if key in point}
               for point in comparison["points"]]
@@ -209,8 +212,6 @@ def side_inference_decision(row):
 
 def _remaining_ng_rows(details, points):
     """Describe saved rejections without guessing report codes or coordinate spaces."""
-    from capi_image_naming import canonical_image_prefix
-
     def number(value):
         try:
             value = float(value)
@@ -289,13 +290,14 @@ def matches_conversion_filter(result, value):
     return not value or {
         "mark": result["mark_points"] > 0, "omit": result["omit_points"] > 0,
         "tape": result["tape_points"] > 0,
-        "clear": result["clear_points"] > 0,
+        "clear": result["clear_points"] > 0, "bomb": result.get("bomb_points", 0) > 0,
         "both": result["mark_points"] > 0 and result["omit_points"] > 0,
         "mixed": result["category"] == "mixed", "either": result["category"] != "none",
         "eligible": result["eligible"], "eligible_mark": result["eligible"] and result["category"] == "mark",
         "eligible_omit": result["eligible"] and result["category"] == "omit", "blocked": result["state"] == "blocked",
         "eligible_tape": result["eligible"] and result["category"] == "tape",
         "eligible_clear": result["eligible"] and result["category"] == "clear",
+        "eligible_bomb": result["eligible"] and result["category"] == "bomb",
     }.get(value, False)
 
 
@@ -312,10 +314,8 @@ def conversion_rate_projection(counts, eligible):
         "relative_drop_pct": round(100 * converted / before_ng, 6) if before_ng else None,
     }
     scenarios = {}
-    for key, removed in (("mark", eligible["mark"]), ("omit", eligible["omit"]),
-                         ("tape", eligible.get("tape", 0)),
-                         ("clear", eligible.get("clear", 0)),
-                         ("combined", sum(eligible.values()))):
+    for key in (*SIDE_RELEASE_KINDS, "combined"):
+        removed = sum(eligible.values()) if key == "combined" else eligible.get(key, 0)
         scenarios[key] = {"converted": removed, "remaining_ng": counts["ng"] - removed,
                           "after_pct": percentage(counts["ng"] - removed), "drop_pp": percentage(removed),
                           "relative_drop_pct": round(100 * removed / counts["ng"], 6) if counts["ng"] else None}
@@ -643,6 +643,36 @@ def peel_tape_regions(payload):
     return regions
 
 
+def _verified_side_bombs(payload, resolution):
+    """Only same-screen bombs with side detection evidence may release a CSJBL."""
+    params = payload.get("parameters", {})
+    if params.get("bomb_check_enabled") is not True or not payload.get("bombs"):
+        return {}, None
+    # Older observations saved only the side tolerance. New runs also capture
+    # the front limit so a wider side search cannot extend the AOI exclusion.
+    side_limit = params.get("bomb_tolerance_product_px")
+    front_limit = payload.get("evidence_context", {}).get("bomb_match_tolerance", side_limit)
+    if not all(type(v) in (int, float) and np.isfinite(v) and v >= 0 for v in (side_limit, front_limit)):
+        return {}, None
+    candidates = {c["id"]: c for c in payload.get("candidates", []) if "id" in c}
+    verified = {}
+    for bomb in payload["bombs"]:
+        prefix = canonical_image_prefix(bomb.get("image_prefix", "")).upper()
+        if prefix != "W0F00000" or bomb.get("status") != "matched" or "id" not in bomb:
+            continue
+        if not any(bomb["id"] in candidates.get(i, {}).get("bomb_ids", [])
+                   for i in bomb.get("candidate_ids", [])):
+            continue
+        kind = bomb.get("type")
+        expected = {"point": 1, "line": 2}.get(kind)
+        coordinates = np.asarray(bomb.get("product_coordinates", []), np.float64)
+        if (coordinates.shape != (expected, 2)
+                or not np.isfinite(coordinates).all() or np.any(coordinates < 0) or np.any(coordinates > resolution)):
+            continue
+        verified[bomb["id"]] = BombDefect(prefix, bomb.get("defect_code", ""), kind, coordinates.tolist())
+    return verified, min(front_limit, side_limit)
+
+
 def compare_side_record(row, tolerance=50):
     """Map front product coordinates to the saved side-camera detection orientation.
 
@@ -665,10 +695,9 @@ def compare_side_record(row, tolerance=50):
     if not np.isfinite(guard_radius) or not match_tolerance <= guard_radius <= 500:
         raise ValueError("CSJBL 放行保護範圍須介於判定距離容錯與 500 產品 px 之間")
     result = {"has_csjbl": bool(points), "source": source, "points": [],
-              "match_tolerance": match_tolerance, "no_anomaly": 0,
+              "match_tolerance": match_tolerance,
               "release_guard_radius": guard_radius, "release_guard_enabled": guard_enabled, "guarded": 0,
-              "tolerance": tolerance, "matched": 0, "mapped": 0, "mark_suppressed": 0, "omit_suppressed": 0,
-              "tape_suppressed": 0,
+              "tolerance": tolerance, "matched": 0, "mapped": 0, **dict.fromkeys(SIDE_RELEASE_STATUSES, 0),
               "incomplete": bool(payload.get("truncated")), "reason": ""}
     if not points:
         return result
@@ -694,6 +723,7 @@ def compare_side_record(row, tolerance=50):
         to_front = cv2.getPerspectiveTransform(product_quad, front_quad)
         to_side = np.linalg.inv(side_to_front) @ to_front
         to_product = np.linalg.inv(to_side)
+        verified_bombs, bomb_tolerance = _verified_side_bombs(payload, [width, height])
     except (ValueError, TypeError, cv2.error, np.linalg.LinAlgError) as exc:
         result["reason"] = str(exc)
         to_side = None
@@ -718,7 +748,6 @@ def compare_side_record(row, tolerance=50):
                 product_xy = np.array([point.get("product_x"), point.get("product_y")], np.float32)
             elif item["coordinate_space"] == "image":
                 # Image coordinates belong to a specific exposure, unlike product coordinates.
-                from capi_image_naming import canonical_image_prefix
                 if canonical_image_prefix(item["image_prefix"]).upper() != "W0F00000":
                     raise ValueError("此 CSJBL 為其他正拍畫面的像素座標，無法套用白畫面映射")
                 front_xy = np.array(item["source_xy"], np.float32)
@@ -862,35 +891,20 @@ def compare_side_record(row, tolerance=50):
                     item["reason"] = f"{reason}，超出 {limit:g} 產品 px 容錯，保留 NG"
             if point_tapes:
                 item["tape_regions"] = [t["id"] for t in point_tapes]
-                bomb_overlap = any(c.get("bomb_ids") for c in nearby if c["id"] in item["aoi_candidate_ids"]) or any(
-                    len(b.get("side_tolerance_polygon", [])) >= 3 and cv2.pointPolygonTest(
-                        np.asarray(b["side_tolerance_polygon"], np.float32), tuple(map(float, side_xy)), False) >= 0
-                    for b in payload.get("bombs", []))
-                if not item["retained_candidate_ids"] and not bomb_overlap:
+                if not item["retained_candidate_ids"]:
                     item["status"] = "tape_suppressed"
                     item["reason"] = "AOI 點命中已辨識的右下角易撕貼範圍，該點可轉 OK（側拍建議）"
                 else:
-                    if bomb_overlap:
-                        item["status"] = "unverified"
-                    item["reason"] = ("AOI 點位於易撕貼，但涉及炸彈驗證範圍，保留檢查" if bomb_overlap else
-                                      "AOI 報點仍命中易撕貼範圍外的保留候選，保留檢查")
+                    item["reason"] = "AOI 報點仍命中易撕貼範圍外的保留候選，保留檢查"
             if roi_marks and (point_marks or item["status"] not in {"omit_suppressed", "tape_suppressed"}):
                 item["mark_regions"] = [m["name"] for m in roi_marks]
                 item["mark_match_basis"] = "point" if point_marks else "roi"
-                bomb_overlap = any(c.get("bomb_ids") for c in nearby if c["id"] in item["aoi_candidate_ids"]) or any(
-                    len(b.get("side_tolerance_polygon", [])) >= 3 and (
-                        cv2.pointPolygonTest(np.asarray(b["side_tolerance_polygon"], np.float32),
-                                             tuple(map(float, side_xy)), False) >= 0)
-                    for b in payload.get("bombs", []))
-                if not item["retained_candidate_ids"] and not bomb_overlap:
+                if not item["retained_candidate_ids"]:
                     item["status"] = "mark_suppressed"
                     item["reason"] = ("AOI 點位於已確認的 MARK 範圍，該點可轉 OK（側拍建議）" if point_marks else
                                       "AOI ROI 內的 MARK 已屏蔽，報點未命中其他保留候選，該點可轉 OK（側拍建議）")
                 else:
-                    if bomb_overlap:
-                        item["status"] = "unverified"
-                    item["reason"] = ("AOI ROI 內有 MARK，但涉及炸彈驗證範圍，保留檢查" if bomb_overlap else
-                                      "AOI ROI 內的 MARK 已屏蔽，但報點仍命中 MARK 範圍外的保留候選，保留檢查")
+                    item["reason"] = "AOI ROI 內的 MARK 已屏蔽，但報點仍命中 MARK 範圍外的保留候選，保留檢查"
             if item["status"] == "unmatched":
                 item.update(status="no_anomaly", reason=f"AOI 位置 {guard_radius:g} 產品 px 放行保護範圍內未發現保留異常，該點可轉 OK"
                             if guard_enabled else f"AOI 位置 {match_tolerance:g} 產品 px 容錯內未發現異常，該點可轉 OK")
@@ -900,27 +914,29 @@ def compare_side_record(row, tolerance=50):
                     f"最近保留候選 #{item['nearest_retained_candidate_id']} 距離 {item['nearest_retained_distance_product_px']:.2f} 產品 px，"
                     f"超出 {match_tolerance:g} 產品 px 命中容錯，但仍在 {guard_radius:g} 產品 px 放行保護範圍內；"
                     "報點與候選位置待確認，保留 NG"))
-            # Bombs are verification evidence even if the detector found nothing.
-            bomb_nearby = any(c.get("bomb_ids") for c in nearby if c["id"] in item["aoi_candidate_ids"]) or any(
-                len(b.get("side_tolerance_polygon", [])) >= 3 and cv2.pointPolygonTest(
-                    _transform(b["side_tolerance_polygon"], to_product), tuple(map(float, product_xy)), True)
-                    >= -match_tolerance for b in payload.get("bombs", []))
-            if bomb_nearby:
-                item.update(status="unverified", reason="AOI 容錯範圍涉及炸彈驗證，保留檢查")
             if incomplete_ids:
                 item["incomplete_candidate_ids"] = incomplete_ids
-                if item["status"] not in {"matched", "guarded", "unverified"}:
+                if item["status"] not in {"matched", "guarded"}:
                     ids = "、".join(f"#{i}" for i in incomplete_ids)
                     item.update(status="unverified", reason=f"AOI 已定位，候選 {ids} 輪廓不完整，保留檢查")
             if row.get("status") not in {"CANDIDATES", "NO_CANDIDATES", "FILTERED"} or payload.get("truncated"):
-                item["status"] = "unverified"
-                item["reason"] = "檢測未完成或候選資料曾截斷，僅供位置對照"
-            result["matched"] += item["status"] == "matched"
-            result["guarded"] += item["status"] == "guarded"
-            result["mark_suppressed"] += item["status"] == "mark_suppressed"
-            result["omit_suppressed"] += item["status"] == "omit_suppressed"
-            result["tape_suppressed"] += item["status"] == "tape_suppressed"
-            result["no_anomaly"] += item["status"] == "no_anomaly"
+                item.update(status="unverified", reason="檢測未完成或候選資料曾截斷，僅供位置對照")
+            # A nearby bomb alone cannot clear a different AOI anchor or a residual.
+            elif item["status"] not in {"matched", "guarded", "unverified"}:
+                prefix = canonical_image_prefix(item["image_prefix"]).upper()
+                bomb_ids = [bid for bid, bomb in verified_bombs.items()
+                            if prefix == bomb.image_prefix and bomb.matches_product_point(*product_point, bomb_tolerance)]
+                if bomb_ids:
+                    labels = "、".join(f"B{bid}" for bid in bomb_ids)
+                    item.update(status="bomb_suppressed", bomb_ids=bomb_ids, bomb_tolerance_product_px=bomb_tolerance,
+                                reason=f"AOI 座標命中側拍已驗證的炸彈 {labels}（容差 {bomb_tolerance:g} 產品 px），已屏蔽")
+                elif any(c.get("bomb_ids") for c in nearby if c["id"] in item["aoi_candidate_ids"]) or any(
+                        len(b.get("side_tolerance_polygon", [])) >= 3 and cv2.pointPolygonTest(
+                            _transform(b["side_tolerance_polygon"], to_product), product_point, True)
+                        >= -match_tolerance for b in payload.get("bombs", [])):
+                    item.update(status="unverified", reason="AOI 容錯範圍涉及炸彈驗證，未符合屏蔽條件，保留檢查")
+            if item["status"] in SIDE_RELEASE_STATUSES or item["status"] in {"matched", "guarded"}:
+                result[item["status"]] += 1
         except (ValueError, TypeError, KeyError, cv2.error, np.linalg.LinAlgError) as exc:
             item["status"] = "unverified"
             item["reason"] = str(exc)
@@ -971,7 +987,7 @@ def side_white_view(row, detail=None):
     mark_ids = {i for point in points for i in point.get("mark_candidate_ids", [])}
     nearby = [c for c in candidates if c["id"] in aoi_ids] if points else []
     omit = _point_omit_evidence(payload, [c for c in nearby if c["id"] not in mark_ids])
-    closed = comparison["mark_suppressed"] + comparison["omit_suppressed"] + comparison["tape_suppressed"] + comparison["no_anomaly"]
+    closed = sum(point["status"] in SIDE_RELEASE_STATUSES for point in points)
     statuses = {"CANDIDATES": "保留可疑區域", "FILTERED": "候選已排除", "NO_CANDIDATES": "未發現候選",
                 "NO_IMAGE": "無側拍白畫面", "ERROR": "檢測失敗", "NOT_RUN": "尚未檢測"}
     headline, tone = statuses.get(source.get("status"), "尚無結論"), "neutral"
@@ -1051,7 +1067,8 @@ def side_white_view(row, detail=None):
     for candidate in candidates:
         dust = candidate.get("dust", {})
         sticker_match = omit_sticker_candidate(payload, candidate)
-        candidate_rows.append({"id": candidate["id"], "label": "MARK 已屏蔽" if candidate["id"] in mark_ids else
+        candidate_rows.append({"id": candidate["id"], "label": "炸彈驗證候選" if candidate.get("bomb_ids") else
+            "MARK 已屏蔽" if candidate["id"] in mark_ids else
             "易撕貼已排除" if candidate["id"] in tape_ids else
             "貼紙已排除" if sticker_match else
             "放行保護範圍內 · 位置待確認，保留 NG" if candidate["id"] in guard_ids else

@@ -563,6 +563,7 @@ def snapshot_context(config, edge_config, parsed):
              [b.to_dict() for b in getattr(config, "bomb_defects", [])])
     return {"config": copy.deepcopy(config), "zones": zones, "zone_warning": warning,
             "bombs": bombs, "bomb_source": "client" if parsed.get("bomb_info") is not None else "config",
+            "bomb_match_tolerance": getattr(config, "bomb_match_tolerance", None),
             "zone_coordinate_space": "front_detection_pixels", "bomb_coordinate_space": "product_detection_coordinates",
             "product_resolution": list(parsed.get("_resolved_product_resolution") or
                                        resolve_product_resolution(model_id, getattr(config, "model_resolution_map", None)))}

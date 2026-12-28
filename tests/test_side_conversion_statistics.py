@@ -80,7 +80,7 @@ def test_rates_cover_whole_scope_and_mixed_records_are_counted_once(db):
     assert s["omit"] == {"points": 2, "records": 2}
     assert s["both_records"] == 1 and s["any_records"] == 7
     assert s["clear"] == {"points": 1, "records": 1}
-    assert s["eligible"] == {"mark": 1, "omit": 1, "tape": 0, "clear": 0, "mixed": 2}
+    assert s["eligible"] == {"mark": 1, "omit": 1, "tape": 0, "clear": 0, "bomb": 0, "mixed": 2}
     assert s["eligible_records"] == 4 and s["blocked_records"] == 2 and s["already_ok_records"] == 1
     assert s["scope"]["denominator"] == s["scope"]["total"] == 13 and s["scope"]["other"] == 2
     assert s["scope"]["err"] == 1

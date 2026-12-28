@@ -96,6 +96,7 @@
                             <li><b>OMIT 比對</b>：每個 AOI 點提供正拍、側拍與 SPINIGBI 對照及候選重疊比例。貼紙／灰塵過濾固定啟用；報點候選已排除且未命中其他保留候選，該點才可轉 OK。</li>
                             <li>AOI 命中<b>貼紙或表面異物</b>且 OMIT 完整覆蓋暗色本體時，該點可轉 OK。報點在輪廓外時，須整個候選都由 OMIT 覆蓋且無殘留，最多允許偏差 2 產品 px，並以判定距離容錯為上限。保護範圍內仍有保留異常、報點落在遮罩空洞、缺圖或檢測未完成時，無法靠此規則放行。</li>
                             <li><b>易撕貼</b>：獨立使用側拍已辨識的右下角易撕貼範圍（含 180 度旋轉對應位置）。AOI 點須命中實際範圍，未命中其他保留候選與炸彈驗證範圍，才列為可轉 OK；不以整個角落或比對容許距離放行。</li>
+                            <li><b>炸彈屏蔽</b>需側拍已驗證白畫面炸彈，且同畫面 CSJBL 座標命中炸彈、保護範圍內無其他保留異常。座標比對取正拍與側拍容差較小值，舊紀錄僅存側拍容差時以該值試算。</li>
                         </ul>
                     </div>
                 </details>
@@ -135,14 +136,16 @@
                     <option value="omit">含貼紙／表面異物可轉 OK 點</option>
                     <option value="tape">含易撕貼可轉 OK 點</option>
                     <option value="clear">含無異常可轉 OK 點</option>
+                    <option value="bomb">含炸彈屏蔽可轉 OK 點</option>
                     <option value="both">同時含 MARK 與貼紙可轉 OK 點</option>
                     <option value="mixed">含多類可轉 OK 點</option>
                     <option value="either">含任一類可轉 OK 點</option>
-                    <option value="eligible">四類合併可整筆轉 OK</option>
+                    <option value="eligible">全部類型合併可整筆轉 OK</option>
                     <option value="eligible_mark">僅靠 MARK 可整筆轉 OK</option>
                     <option value="eligible_omit">僅靠 OMIT 可整筆轉 OK</option>
                     <option value="eligible_tape">僅靠易撕貼可整筆轉 OK</option>
                     <option value="eligible_clear">僅靠無異常可整筆轉 OK</option>
+                    <option value="eligible_bomb">僅靠炸彈屏蔽可整筆轉 OK</option>
                     <option value="blocked">有可轉 OK 點，但整筆仍需保留</option>
                 </select></label>
                 <label>比對範圍 <input name="tolerance" type="number" min="0" max="500" step="1" value="50" required style="width:80px">產品 px</label>

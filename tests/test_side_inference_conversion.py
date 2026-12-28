@@ -26,6 +26,142 @@ def clear_row():
     return row
 
 
+@pytest.mark.parametrize("other_point", [False, True])
+def test_live_side_bomb_suppression_filters_only_verified_csjbl(tmp_path, other_point):
+    import cv2
+    import numpy as np
+    from capi_server import apply_side_white_inference, resolve_front_judgment
+    from test_qjpg_report_response import _image_result, _tile
+
+    image = np.zeros((500, 700), np.uint8)
+    cv2.rectangle(image, (50, 50), (650, 450), 90, -1)
+    cv2.imwrite(str(tmp_path / "W0F00000_090850.tif"), image)
+    cv2.circle(image, (165, 165), 8, 120, -1)
+    cv2.imwrite(str(tmp_path / "SW0F00000_090851.tif"), image)
+    config = CAPIConfig(side_white_detection_enabled=True, bomb_match_tolerance=20)
+    parsed = {"image_dir": str(tmp_path), "glass_id": "SIDE-BOMB", "model_id": "MODEL",
+              "machine_no": "CAPI10", "machine_judgment": "OK", "_resolved_product_resolution": [600, 400],
+              "bomb_info": {"image_prefix": "W0F00000", "defect_type": "point", "coordinates": [[115, 115]]}}
+    defects = [AOIReportDefect("CSJBL", 113, 132, "W0F00000")]
+    if other_point:
+        defects.append(AOIReportDefect("CSJBL", 113, 136, "W0F00000"))
+    original, details, _ = resolve_front_judgment(parsed, [], "OK", "[]", defects, None)
+    judgment = apply_side_white_inference(parsed, [], original, details, {"W0F00000": defects},
+                                          config, tmp_path / "evidence")
+    payload = parsed["_side_white_payload"]
+    assert payload["bombs"][0]["status"] == "matched"
+    assert payload["evidence_context"]["bomb_match_tolerance"] == 20
+    decision = payload["inference_decision"]
+    assert decision["points"][0]["status"] == "bomb_suppressed"
+    assert decision["points"][0]["bomb_ids"] == [1]
+    assert decision["conversion"]["bomb_points"] == 1
+    assert judgment == ("NG" if other_point else "OK-s")
+    response = build_dual_protocol_response(parsed, judgment, [], config)
+    assert "CSJBL0011300132W0F00000" not in response
+    if other_point:
+        assert decision["points"][1]["status"] == "unverified"
+        assert "CSJBL0011300136W0F00000" in response
+    else:
+        assert ";OK;OK" in response and response.endswith(";OK,")
+
+    # Front verification records still go to QJPG even when AOI receives OK.
+    front = _image_result("W0F00000_090850.tif", mark_text="R5")
+    tile = _tile(0, 165, 165)
+    tile.is_bomb = tile.is_aoi_coord_tile = True
+    tile.aoi_product_x, tile.aoi_product_y = 114, 117
+    front.tiles = [tile]
+    front.anomaly_tiles = [(tile, 1.0, None)]
+    response = build_dual_protocol_response(parsed, judgment, [front], config)
+    assert "NGPCDK30011400117W0F00000" in response
+    assert "CSJBL0011300132W0F00000" not in response
+
+
+def bomb_row():
+    row = clear_row()
+    row["status"] = row["payload"]["status"] = "CANDIDATES"
+    payload = row["payload"]
+    payload["parameters"].update(bomb_check_enabled=True, bomb_tolerance_product_px=50,
+                                 csjbl_release_guard_radius_product_px=10)
+    payload["evidence_context"]["bomb_match_tolerance"] = 20
+    payload["bombs"] = [{"id": 1, "image_prefix": "W0F00000", "type": "point", "status": "matched",
+                         "product_coordinates": [[430, 80]], "candidate_ids": [1],
+                         "side_tolerance_polygon": [[380, 30], [480, 30], [480, 130], [380, 130]]}]
+    payload["candidates"] = [{"id": 1, "disposition": "retained", "bomb_ids": [1],
+                              "side_contour": [[425, 75], [435, 75], [435, 85], [425, 85]]}]
+    return row
+
+
+@pytest.mark.parametrize("problem", ["missed", "disabled", "unverified_candidate", "screen", "side_limit",
+                                     "incomplete", "truncated", "other_ng", "retained", "guard"])
+def test_bomb_suppression_needs_matching_evidence_and_no_residual(problem):
+    row = bomb_row()
+    payload = row["payload"]
+    if problem == "missed":
+        payload["bombs"][0]["status"] = "missed"
+    elif problem == "disabled":
+        payload["parameters"]["bomb_check_enabled"] = False
+    elif problem == "unverified_candidate":
+        payload["candidates"] = []
+    elif problem == "screen":
+        row["aoi_machine_coords"]["R0F00000"] = row["aoi_machine_coords"].pop("W0F00000")
+        row["ng_details"][0]["image"] = "R0F00000"
+    elif problem == "side_limit":
+        payload["parameters"]["bomb_tolerance_product_px"] = 19
+    elif problem == "incomplete":
+        payload["candidates"][0]["side_contour"] = []
+    elif problem == "truncated":
+        payload["truncated"] = True
+    elif problem == "other_ng":
+        row["ng_details"].append({"image": "B0F00000", "type": "ai_defect"})
+    else:
+        x = 455 if problem == "retained" else 460
+        payload["candidates"].append({"id": 2, "disposition": "retained",
+                                      "side_contour": [[x, 90], [x + 3, 90], [x + 3, 110], [x, 110]]})
+    decision = side_inference_decision(row)
+    assert not decision["converted"] and decision["final_judgment"] == "NG"
+    assert decision["conversion"]["bomb_points"] == int(problem == "other_ng")
+
+
+def test_side_line_bomb_uses_finite_segment_and_inclusive_distance():
+    row = bomb_row()
+    bomb = row["payload"]["bombs"][0]
+    bomb.update(type="line", product_coordinates=[[380, 80], [450, 80]])
+    assert side_inference_decision(row)["converted"]
+    bomb["product_coordinates"][1][0] = 449
+    assert not side_inference_decision(row)["converted"]
+
+
+def test_side_bomb_historical_projection_uses_saved_side_tolerance_and_counts_mixed_once():
+    row = bomb_row()
+    payload = row["payload"]
+    del payload["evidence_context"]["bomb_match_tolerance"]
+    payload["bombs"][0]["product_coordinates"] = [[429, 80]]
+    second = {"defect_code": "CSJBL", "product_x": 50, "product_y": 50}
+    row["aoi_machine_coords"]["W0F00000"].append(second)
+    row["ng_details"].append({**second, "image": "W0F00000", "type": "aoi_passthrough"})
+    before = copy.deepcopy(row)
+    comparison = compare_side_record(row, tolerance=0)
+    assert [point["status"] for point in comparison["points"]] == ["bomb_suppressed", "no_anomaly"]
+    assert comparison["points"][0]["bomb_tolerance_product_px"] == 50
+    assert record_conversion(row, comparison)["category"] == "mixed"
+    assert row == before
+
+
+def test_bomb_release_is_distinct_from_clear_in_statistics_and_detail(tmp_path):
+    db = CAPIDatabase(str(tmp_path / "bomb.db"))
+    row = bomb_row()
+    record_id, _ = save(db, row)
+    report = query(db, conversion="eligible_bomb")
+    assert report["total"] == 1
+    summary = report["conversion_summary"]
+    assert summary["bomb"] == {"points": 1, "records": 1}
+    assert summary["scope"]["scenarios"]["bomb"]["converted"] == 1
+    assert summary["clear"]["points"] == 0
+    CAPIWebHandler.init_jinja()
+    html = CAPIWebHandler.jinja_env.get_template("_side_white_result.html").render(detail=db.get_record_detail(record_id))
+    assert "炸彈屏蔽 → OK" in html and "B1（容差 20 產品 px）" in html
+
+
 @pytest.mark.parametrize("distance,blocked", [(0, True), (4, True), (5, True), (5.1, False), (6, False)])
 @pytest.mark.parametrize("preview_radius", [0, 50])
 def test_distance_to_contour_is_inclusive_and_independent_of_reference_radius(distance, blocked, preview_radius):

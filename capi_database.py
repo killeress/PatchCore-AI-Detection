@@ -2452,7 +2452,7 @@ class CAPIDatabase:
         Default to the dashboard's current shift, using created_at and all inputs
         (including ERR). Explicit day/night dates refer to the shift's starting day.
         """
-        from capi_side_report import (REVIEW_DECISIONS, CONVERSION_FILTERS, has_csjbl, compare_side_record,
+        from capi_side_report import (REVIEW_DECISIONS, CONVERSION_FILTERS, SIDE_RELEASE_KINDS, has_csjbl, compare_side_record,
                                       record_conversion, matches_conversion_filter, conversion_rate_projection)
         if group != "with_csjbl":
             raise ValueError("側拍統計僅提供 AOI 有 CSJBL 的資料")
@@ -2540,12 +2540,11 @@ class CAPIDatabase:
                 "FROM inference_records r" + scope_where, summary_params).fetchone())
             scope_counts["other"] = scope_counts["total"] - scope_counts["ok"] - scope_counts["ng"]
             csjbl_counts = {key: 0 for key in ("total", "ok", "ok_s", "ng", "err", "other")}
-            conversions = {"mark": {"points": 0, "records": 0}, "omit": {"points": 0, "records": 0},
-                           "tape": {"points": 0, "records": 0},
-                           "clear": {"points": 0, "records": 0}, "converted_records": 0,
+            conversions = {**{kind: {"points": 0, "records": 0} for kind in SIDE_RELEASE_KINDS},
+                           "converted_records": 0,
                            "both_records": 0, "mixed_records": 0, "any_records": 0, "eligible_records": 0,
                            "blocked_records": 0, "already_ok_records": 0,
-                           "eligible": {"mark": 0, "omit": 0, "tape": 0, "clear": 0, "mixed": 0}}
+                           "eligible": dict.fromkeys((*SIDE_RELEASE_KINDS, "mixed"), 0)}
             cursor = conn.execute(
                 "SELECT s.*, r.id AS inference_record_id, r.glass_id, r.model_id, r.machine_no, r.request_time, "
                 "r.created_at AS inference_created_at, r.ai_judgment, r.aoi_machine_coords, r.ng_details, r.resolution_x, r.resolution_y"
@@ -2577,7 +2576,7 @@ class CAPIDatabase:
                     csjbl_counts["err"] += judgment.startswith("ERR")
                     csjbl_counts["ok_s"] += judgment == "OK-s"
                     conversions["converted_records"] += judgment == "OK-s"
-                    for kind in ("mark", "omit", "tape", "clear"):
+                    for kind in SIDE_RELEASE_KINDS:
                         count = converted[kind + "_points"]
                         conversions[kind]["points"] += count
                         conversions[kind]["records"] += bool(count)

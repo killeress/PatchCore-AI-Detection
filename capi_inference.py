@@ -8007,33 +8007,6 @@ class CAPIInferencer:
         stats["ok_reason"] = reason
         return [], stats
 
-    @staticmethod
-    def _point_within_line_segment_tolerance(
-        point_x: float,
-        point_y: float,
-        pt1: Tuple[int, int],
-        pt2: Tuple[int, int],
-        tolerance: float,
-    ) -> bool:
-        """判斷產品座標點是否位於有限線段的容忍帶內。"""
-        x1, y1 = float(pt1[0]), float(pt1[1])
-        x2, y2 = float(pt2[0]), float(pt2[1])
-        dx = x2 - x1
-        dy = y2 - y1
-        length_squared = dx * dx + dy * dy
-
-        if length_squared == 0:
-            nearest_x, nearest_y = x1, y1
-        else:
-            projection = ((point_x - x1) * dx + (point_y - y1) * dy) / length_squared
-            projection = max(0.0, min(1.0, projection))
-            nearest_x = x1 + projection * dx
-            nearest_y = y1 + projection * dy
-
-        offset_x = point_x - nearest_x
-        offset_y = point_y - nearest_y
-        return offset_x * offset_x + offset_y * offset_y <= float(tolerance) ** 2
-
     def _check_heatmap_line_shape(
         self,
         anomaly_map: np.ndarray,
@@ -8151,8 +8124,6 @@ class CAPIInferencer:
             
             if bomb.defect_type == "line" and len(bomb.coordinates) >= 2:
                 # 線型: 將 tile 位置轉回產品座標，判斷是否在線段容忍帶內
-                pt1 = bomb.coordinates[0]
-                pt2 = bomb.coordinates[1]
                 if product_coords is not None:
                     product_x, product_y = product_coords
                 else:
@@ -8161,9 +8132,7 @@ class CAPIInferencer:
                     product_x = (tile_center_x - x_start) * product_width / (x_end - x_start)
                     product_y = (tile_center_y - y_start) * product_height / (y_end - y_start)
 
-                if self._point_within_line_segment_tolerance(
-                    product_x, product_y, pt1, pt2, tolerance
-                ):
+                if bomb.matches_product_point(product_x, product_y, tolerance):
                     # 額外驗證：heatmap 是否呈現線狀形態
                     if anomaly_map is not None and not skip_shape_check:
                         is_line, aspect_ratio = self._check_heatmap_line_shape(
@@ -8178,11 +8147,8 @@ class CAPIInferencer:
             elif bomb.defect_type == "point":
                 # 點型: 判斷 tile 中心是否在任一炸彈點座標 ± tolerance 範圍內
                 if product_coords is not None:
-                    product_x, product_y = product_coords
-                    for coord in bomb.coordinates:
-                        if (abs(product_x - coord[0]) <= tolerance and
-                            abs(product_y - coord[1]) <= tolerance):
-                            return True, bomb.defect_code
+                    if bomb.matches_product_point(*product_coords, tolerance):
+                        return True, bomb.defect_code
                     continue
 
                 product_width, product_height = product_resolution
@@ -9115,30 +9081,13 @@ class CAPIInferencer:
                             tile.bomb_defect_code = bomb_code
                         # 無逐區域證據時，仍需驗證原始 AOI 產品座標。
                         elif is_bomb and tile.is_aoi_coord_tile and tile.aoi_product_x >= 0:
-                            aoi_matches_bomb = False
-                            tolerance = self.config.bomb_match_tolerance
-                            for bomb in active_bombs:
-                                if not self._aoi_prefix_matches(img_prefix, bomb.image_prefix):
-                                    continue
-                                if bomb.defect_type == "point":
-                                    for coord in bomb.coordinates:
-                                        if (abs(tile.aoi_product_x - coord[0]) <= tolerance and
-                                            abs(tile.aoi_product_y - coord[1]) <= tolerance):
-                                            aoi_matches_bomb = True
-                                            break
-                                elif bomb.defect_type == "line" and len(bomb.coordinates) >= 2:
-                                    # line 型: 檢查 AOI 座標是否在線段緩衝帶內
-                                    pt1, pt2 = bomb.coordinates[0], bomb.coordinates[1]
-                                    if self._point_within_line_segment_tolerance(
-                                        tile.aoi_product_x,
-                                        tile.aoi_product_y,
-                                        pt1,
-                                        pt2,
-                                        tolerance,
-                                    ):
-                                        aoi_matches_bomb = True
-                                if aoi_matches_bomb:
-                                    break
+                            aoi_matches_bomb = any(
+                                self._aoi_prefix_matches(img_prefix, bomb.image_prefix)
+                                and bomb.matches_product_point(
+                                    tile.aoi_product_x, tile.aoi_product_y, self.config.bomb_match_tolerance,
+                                )
+                                for bomb in active_bombs
+                            )
                             if not aoi_matches_bomb:
                                 is_bomb = False
                                 aoi_suffix = self._format_aoi_tile_log_suffix(tile)
@@ -10480,29 +10429,13 @@ class CAPIInferencer:
                         tile.bomb_defect_code = bomb_code
                     # 無逐區域證據時，仍需驗證原始 AOI 產品座標。
                     elif is_bomb and tile.is_aoi_coord_tile and tile.aoi_product_x >= 0:
-                        aoi_matches_bomb = False
-                        tolerance = self.config.bomb_match_tolerance
-                        for bomb in active_bombs:
-                            if not self._aoi_prefix_matches(img_prefix, bomb.image_prefix):
-                                continue
-                            if bomb.defect_type == "point":
-                                for coord in bomb.coordinates:
-                                    if (abs(tile.aoi_product_x - coord[0]) <= tolerance and
-                                        abs(tile.aoi_product_y - coord[1]) <= tolerance):
-                                        aoi_matches_bomb = True
-                                        break
-                            elif bomb.defect_type == "line" and len(bomb.coordinates) >= 2:
-                                pt1, pt2 = bomb.coordinates[0], bomb.coordinates[1]
-                                if self._point_within_line_segment_tolerance(
-                                    tile.aoi_product_x,
-                                    tile.aoi_product_y,
-                                    pt1,
-                                    pt2,
-                                    tolerance,
-                                ):
-                                    aoi_matches_bomb = True
-                            if aoi_matches_bomb:
-                                break
+                        aoi_matches_bomb = any(
+                            self._aoi_prefix_matches(img_prefix, bomb.image_prefix)
+                            and bomb.matches_product_point(
+                                tile.aoi_product_x, tile.aoi_product_y, self.config.bomb_match_tolerance,
+                            )
+                            for bomb in active_bombs
+                        )
                         if not aoi_matches_bomb:
                             is_bomb = False
                             aoi_suffix = self._format_aoi_tile_log_suffix(tile)
