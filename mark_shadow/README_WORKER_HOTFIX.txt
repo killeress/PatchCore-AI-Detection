@@ -1,7 +1,12 @@
-CAPI MARK PaddleOCR Worker Update (Worker API v6)
+CAPI MARK PaddleOCR Worker Update (Worker API v7)
 ================================================
 
 Changes:
+  Add a conditional anti-aliased (cv2.INTER_AREA to height 48) retry inside
+  PaddleRecognizer.predict when a crop taller than 48 px fails to produce a
+  valid two-character MARK or has confidence below 0.75. High-confidence
+  crops still take the original single-call path unchanged, and saved crops
+  remain at original resolution.
   CAPI rectifies diagonal MARK glyphs before submitting the crop. For these
   rectified diagonal crops only, the worker compares the supplied direction
   with one 180-degree alternative. It prefers a valid two-character Paddle
@@ -15,7 +20,7 @@ Changes:
   priority over the final temporal result. The default U/V rule remains enabled until an
   administrator edits or removes it in Mark PPOCR inspection settings.
   Preserve raw PaddleOCR results and record the applied rule and positions.
-  Worker API version is now v6. Update both CAPI and this worker for the new
+  Worker API version is now v7. Update both CAPI and this worker for the new
   output selector; older workers may reject equal-input rules.
 
 For a MARK that must use letter O when DotMatrixCV reads digit 0, save both:
@@ -34,6 +39,6 @@ Verify:
   curl http://127.0.0.1:8765/health
 
 Existing error rows are preserved. After a new panel is collected, verify that
-the health response reports version 6. A diagonal MARK should have a horizontal
+the health response reports version 7. A diagonal MARK should have a horizontal
 saved crop and orientation_attempts = 2 in the database. Configured character
 conflicts continue to report forced_char_conversion in adoption_reason.

@@ -34,6 +34,9 @@ from mark_shadow.paddle_shadow_worker import (
     ShadowStore,
     normalize_mark_text,
     normalize_forced_char_conversions as normalize_worker_conversions,
+    AREA_RETRY_CONFIDENCE_THRESHOLD,
+    PADDLE_REC_TARGET_HEIGHT,
+    downsample_for_paddle_rec,
     prepare_paddle_image,
     rescue_paddle_u_with_dotmatrix_v,
 )
@@ -498,8 +501,136 @@ def test_paddle_recognizer_sends_three_channel_image_to_model():
     assert result["paddle_text"] == "EJ"
     assert result["paddle_confidence"] == pytest.approx(0.93)
     assert result["technique"] == "PaddleOCR"
-    assert result["worker_version"] == "6"
+    assert result["worker_version"] == "7"
     assert result["error"] == ""
+
+
+def test_downsample_for_paddle_rec_uses_inter_area_only_above_target_height():
+    small = np.full((PADDLE_REC_TARGET_HEIGHT, 96), 180, dtype=np.uint8)
+    assert downsample_for_paddle_rec(small) is None
+
+    yy, xx = np.indices((176, 354))
+    tall = ((yy * 3 + xx * 5) % 256).astype(np.uint8)
+    downsampled = downsample_for_paddle_rec(tall)
+
+    assert downsampled is not None
+    assert downsampled.shape == (48, 97, 3)
+    assert downsampled.flags.c_contiguous
+    expected = cv2.resize(
+        prepare_paddle_image(tall),
+        (97, 48),
+        interpolation=cv2.INTER_AREA,
+    )
+    np.testing.assert_array_equal(downsampled, expected)
+
+
+def test_paddle_recognizer_skips_area_retry_for_high_confidence_tall_crop():
+    import threading
+
+    seen_shapes = []
+
+    class FakeResult:
+        json = {"res": {"rec_text": "MA", "rec_score": AREA_RETRY_CONFIDENCE_THRESHOLD}}
+
+    class FakeModel:
+        def predict(self, *, input, batch_size):
+            seen_shapes.append(input.shape)
+            return iter([FakeResult()])
+
+    recognizer = PaddleRecognizer.__new__(PaddleRecognizer)
+    recognizer.model_name = "fake"
+    recognizer._lock = threading.Lock()
+    recognizer._model = FakeModel()
+
+    result = recognizer.predict(np.full((175, 350), 70, dtype=np.uint8))
+
+    assert seen_shapes == [(175, 350, 3)]
+    assert result["paddle_text"] == "MA"
+    assert result["paddle_confidence"] == pytest.approx(AREA_RETRY_CONFIDENCE_THRESHOLD)
+
+
+@pytest.mark.parametrize(
+    ("primary", "retry", "expected_raw", "expected_text", "expected_conf"),
+    [
+        (("", 0.0), ("MA", 0.999), "MA", "MA", 0.999),
+        (("PA", 0.359), ("MA", 0.999), "MA", "MA", 0.999),
+        (("MA", 0.68), ("NA", 0.51), "MA", "MA", 0.68),
+        (("MA", 0.62), ("", 0.0), "MA", "MA", 0.62),
+        (("PMA", 0.365), ("1", 0.80), "PMA", "", 0.365),
+    ],
+)
+def test_paddle_recognizer_conditional_area_retry_selection(
+    primary, retry, expected_raw, expected_text, expected_conf,
+):
+    import threading
+
+    seen_shapes = []
+    responses = iter((primary, retry))
+
+    class FakeResult:
+        def __init__(self, text, score):
+            self.json = {"res": {"rec_text": text, "rec_score": score}}
+
+    class FakeModel:
+        def predict(self, *, input, batch_size):
+            seen_shapes.append(input.shape)
+            text, score = next(responses)
+            return iter([FakeResult(text, score)])
+
+    recognizer = PaddleRecognizer.__new__(PaddleRecognizer)
+    recognizer.model_name = "fake"
+    recognizer._lock = threading.Lock()
+    recognizer._model = FakeModel()
+
+    result = recognizer.predict(np.full((176, 354), 70, dtype=np.uint8))
+
+    assert seen_shapes == [(176, 354, 3), (48, 97, 3)]
+    assert result["paddle_raw_text"] == expected_raw
+    assert result["paddle_text"] == expected_text
+    assert result["paddle_confidence"] == pytest.approx(expected_conf)
+
+
+def test_paddle_recognizer_preserves_primary_when_short_or_retry_errors():
+    import threading
+
+    short_calls = []
+
+    class FakeResult:
+        def __init__(self, text, score):
+            self.json = {"res": {"rec_text": text, "rec_score": score}}
+
+    class ShortModel:
+        def predict(self, *, input, batch_size):
+            short_calls.append(input.shape)
+            return iter([FakeResult("", 0.0)])
+
+    short_rec = PaddleRecognizer.__new__(PaddleRecognizer)
+    short_rec.model_name = "fake"
+    short_rec._lock = threading.Lock()
+    short_rec._model = ShortModel()
+
+    short_result = short_rec.predict(np.full((48, 96), 70, dtype=np.uint8))
+    assert short_calls == [(48, 96, 3)]
+    assert short_result["paddle_text"] == ""
+
+    error_calls = []
+
+    class FailingRetryModel:
+        def predict(self, *, input, batch_size):
+            error_calls.append(input.shape)
+            if len(error_calls) == 1:
+                return iter([FakeResult("PA", 0.359)])
+            raise RuntimeError("retry failed")
+
+    err_rec = PaddleRecognizer.__new__(PaddleRecognizer)
+    err_rec.model_name = "fake"
+    err_rec._lock = threading.Lock()
+    err_rec._model = FailingRetryModel()
+
+    err_result = err_rec.predict(np.full((175, 350), 70, dtype=np.uint8))
+    assert error_calls == [(175, 350, 3), (48, 96, 3)]
+    assert err_result["paddle_text"] == "PA"
+    assert err_result["paddle_confidence"] == pytest.approx(0.359)
 
 
 @pytest.mark.parametrize(("primary", "alternative", "expected", "rotation"), [
@@ -620,7 +751,7 @@ def test_shadow_application_saves_comparison_and_disagreement_crop(tmp_path):
 
     assert result["agreed"] is False
     assert result["technique"] == "PaddleOCR"
-    assert result["worker_version"] == "6"
+    assert result["worker_version"] == "7"
     assert store.stats()["total"] == 1
     assert store.stats()["disagreed"] == 1
     assert len(list((tmp_path / "disagreements").rglob("*.png"))) == 1

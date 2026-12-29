@@ -9,6 +9,7 @@ from collections import Counter, deque
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import threading
@@ -23,11 +24,14 @@ import cv2
 import numpy as np
 
 
-VERSION = "6"
+VERSION = "7"
 TECHNIQUE = "PaddleOCR"
 LOGGER = logging.getLogger("mark_shadow.worker")
 VALID_MARK = re.compile(r"[A-Z0-9]{2}")
 DEFAULT_FORCED_CHAR_CONVERSIONS = (("U", "V", "V"),)
+PADDLE_REC_TARGET_HEIGHT = 48
+PADDLE_REC_MAX_WIDTH = 3200
+AREA_RETRY_CONFIDENCE_THRESHOLD = 0.75
 
 
 def installed_package_version(package_name: str) -> str:
@@ -129,6 +133,43 @@ def prepare_paddle_image(image: np.ndarray) -> np.ndarray:
     elif image.ndim != 3 or image.shape[2] != 3:
         raise ValueError(f"unsupported MARK crop shape: {image.shape}")
     return np.ascontiguousarray(image)
+
+
+def downsample_for_paddle_rec(
+    image: np.ndarray,
+    target_height: int = PADDLE_REC_TARGET_HEIGHT,
+) -> np.ndarray | None:
+    """Downsample tall crops with INTER_AREA to avoid INTER_LINEAR moire aliasing."""
+    prepared = prepare_paddle_image(image)
+    height, width = prepared.shape[:2]
+    if target_height <= 0 or height <= target_height or width <= 0:
+        return None
+    resized_width = min(
+        PADDLE_REC_MAX_WIDTH,
+        max(1, int(math.ceil(target_height * width / float(height)))),
+    )
+    resized = cv2.resize(
+        prepared,
+        (resized_width, target_height),
+        interpolation=cv2.INTER_AREA,
+    )
+    return np.ascontiguousarray(resized)
+
+
+def _prefer_paddle_prediction(
+    candidate: tuple[str, str, float],
+    baseline: tuple[str, str, float],
+) -> bool:
+    """Prefer a valid two-character result, then strictly higher confidence."""
+    _cand_raw, cand_text, cand_conf = candidate
+    _base_raw, base_text, base_conf = baseline
+    cand_valid = bool(cand_text)
+    base_valid = bool(base_text)
+    if cand_valid != base_valid:
+        return cand_valid
+    if not cand_valid:
+        return False
+    return cand_conf > base_conf
 
 
 def percentile(values: list[float], fraction: float) -> float:
@@ -592,19 +633,43 @@ class PaddleRecognizer:
         nested = data.get("res")
         return nested if isinstance(nested, dict) else data
 
-    def predict(self, image: np.ndarray) -> Dict[str, Any]:
-        started = time.perf_counter()
-        model_input = prepare_paddle_image(image)
+    def _predict_once(self, model_input: np.ndarray) -> tuple[str, str, float]:
         with self._lock:
             outputs = self._model.predict(input=model_input, batch_size=1)
             output = next(iter(outputs), None)
-        latency_ms = (time.perf_counter() - started) * 1000.0
         data = self._result_dict(output) if output is not None else {}
         raw_text = str(data.get("rec_text") or "")
+        text = normalize_mark_text(raw_text)
+        confidence = float(data.get("rec_score") or 0.0)
+        if not np.isfinite(confidence):
+            confidence = 0.0
+        return raw_text, text, confidence
+
+    def predict(self, image: np.ndarray) -> Dict[str, Any]:
+        started = time.perf_counter()
+        model_input = prepare_paddle_image(image)
+        raw_text, text, confidence = self._predict_once(model_input)
+        if (
+            (not text or confidence < AREA_RETRY_CONFIDENCE_THRESHOLD)
+            and model_input.shape[0] > PADDLE_REC_TARGET_HEIGHT
+        ):
+            downsampled = downsample_for_paddle_rec(model_input)
+            if downsampled is not None:
+                try:
+                    alternative = self._predict_once(downsampled)
+                except Exception as exc:
+                    LOGGER.warning("MARK anti-aliased retry failed: %s", exc)
+                else:
+                    if _prefer_paddle_prediction(
+                        alternative,
+                        (raw_text, text, confidence),
+                    ):
+                        raw_text, text, confidence = alternative
+        latency_ms = (time.perf_counter() - started) * 1000.0
         return {
             "paddle_raw_text": raw_text,
-            "paddle_text": normalize_mark_text(raw_text),
-            "paddle_confidence": float(data.get("rec_score") or 0.0),
+            "paddle_text": text,
+            "paddle_confidence": confidence,
             "latency_ms": latency_ms,
             "model_name": self.model_name,
             "technique": TECHNIQUE,
