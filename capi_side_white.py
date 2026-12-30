@@ -485,7 +485,11 @@ def _candidates(gray, quad, params, *, limit=100, force_mask=None, panel_boundar
             kind = "line"
         contours, _ = cv2.findContours(region.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         contour = max(contours, key=cv2.contourArea)
-        contour = cv2.approxPolyDP(contour, 1.5, True).reshape(-1, 2) + [bx, by]
+        # Simplification can collapse a thin component to a two-point segment.
+        simplified = cv2.approxPolyDP(contour, 1.5, True)
+        if cv2.contourArea(simplified) > 0:
+            contour = simplified
+        contour = contour.reshape(-1, 2) + [bx, by]
         found.append({"kind": kind, "side_xy": center, "side_bbox": [bx, by, bw, bh],
                       "side_contour": contour.tolist(), "area_px": area,
                       "contrast_gray": round(float(np.abs(local[region]).max()), 2)})

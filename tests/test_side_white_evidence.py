@@ -8,7 +8,7 @@ import pytest
 
 from capi_config import normalize_side_white_params
 from capi_side_white import (
-    _bomb_geometry, _candidate_evidence, _match_bombs, _zone_mask,
+    _bomb_geometry, _candidate_evidence, _candidates, _match_bombs, _zone_mask,
     inspect_side_white_image,
 )
 
@@ -27,6 +27,21 @@ def evaluate(item, *, zones=None, marks=None, mode="observe", detector=None, omi
     return _candidate_evidence(item, image, image, omit, detector,
                                {"reason":"test"}, np.eye(3),
                                np.zeros_like(image) if zones is None else zones, residual, options, mark_mask=marks)
+
+
+def test_thin_candidate_keeps_measured_outline_when_simplification_collapses_it():
+    gray = np.zeros((200, 320), np.uint8)
+    gray[20:181, 20:301] = 90
+    gray[100:102, 140:180] = 97
+    quad = np.float32([[20, 20], [300, 20], [300, 180], [20, 180]])
+    items, *_ = _candidates(gray, quad, normalize_side_white_params(), limit=None)
+    item, = items
+    outline = np.int32(item["side_contour"])
+    assert cv2.contourArea(outline) > 0
+    assert cv2.boundingRect(outline) == tuple(item["side_bbox"])
+    restored = np.zeros_like(item["_mask"])
+    cv2.fillPoly(restored, [outline - np.int32(item["side_bbox"][:2])], 1)
+    np.testing.assert_array_equal(restored, item["_mask"])
 
 
 def test_partial_exclusion_keeps_outside_evidence():

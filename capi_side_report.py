@@ -571,6 +571,12 @@ def _candidate_contours(candidate):
     if not isinstance(saved, (list, tuple)):
         return outline, [], False
     remaining = [c for c in saved if is_candidate_polygon(c)]
+    # Older runs could simplify a thin outline to a segment. Filtering only
+    # removes pixels, so one intact remainder with unchanged area is the original.
+    area = candidate.get("area_px")
+    if (not outline and len(saved) == len(remaining) == 1 and candidate.get("disposition") == "retained"
+            and type(area) is int and area > 0 and candidate.get("remaining_area_px") == area):
+        outline = remaining
     return outline, remaining, bool(outline) and len(remaining) == len(saved)
 
 

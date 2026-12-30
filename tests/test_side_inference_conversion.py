@@ -91,6 +91,29 @@ def bomb_row():
     return row
 
 
+@pytest.mark.parametrize("left, remaining_area, status", [
+    (200, 35, "bomb_suppressed"), (455, 35, "matched"), (460, 35, "guarded"),
+    (200, 34, "unverified"), (200, None, "unverified"),
+])
+def test_bomb_with_collapsed_side_outline_uses_only_intact_measured_support(left, remaining_area, status):
+    row = bomb_row()
+    # T3661DD4NE18 #24, with its left tip translated to (left, 100).
+    measured = [[left + 11, 98], [left + 10, 99], [left + 1, 99], [left, 100],
+                [left + 15, 100], [left + 15, 99], [left + 14, 98]]
+    row["payload"]["candidates"].append({
+        "id": 24, "disposition": "retained", "side_bbox": [left, 98, 16, 3],
+        "side_contour": [[left + 15, 99], [left, 100]], "area_px": 35,
+        "remaining_contours": [measured], "remaining_area_px": remaining_area,
+    })
+    before = copy.deepcopy(row)
+    decision = side_inference_decision(row)
+    point = decision["points"][0]
+    assert point["status"] == status
+    assert point.get("bomb_ids", []) == ([1] if status == "bomb_suppressed" else [])
+    assert decision["final_judgment"] == ("OK-s" if status == "bomb_suppressed" else "NG")
+    assert row == before
+
+
 @pytest.mark.parametrize("problem", ["missed", "disabled", "unverified_candidate", "screen", "side_limit",
                                      "incomplete", "truncated", "other_ng", "retained", "guard"])
 def test_bomb_suppression_needs_matching_evidence_and_no_residual(problem):
